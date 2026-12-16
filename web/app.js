@@ -1,0 +1,587 @@
+// Evolve Drive web app. All crypto is in the WASM core; this file draws the page and talks to the node.
+// The spreadsheet screen (Evolve Grid) is web/sheet.js.
+// Page text is only ever set with textContent: file names are user data.
+import { openSheet } from './sheet.js';
+import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask } from './menu.js';
+import { LocalStore } from './localstore.js';
+import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from './pkg/evolve_drive_wasm.js';
+
+const CHUNK = 256 * 1024;
+const LS = { node: 'evd.node', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount' };
+const $app = document.getElementById('app');
+const $status = document.getElementById('status');
+
+let engine = null;
+let node = '';
+let mode = 'node'; // 'node', or 'local' (this browser only, see localstore.js)
+let local = null; // the LocalStore in local mode
+let cwd = ''; // current folder id, '' is the top level
+let pollTimer = null;
+let activeSheet = null; // the open spreadsheet screen, if any
+const pollMs = () => Number(localStorage.getItem('evd.pollMs')) || 5000; // tests shorten it
+
+// ---- tiny DOM helper ----
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith('on')) e[k] = v;
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids.flat()) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return e;
+}
+function show(...nodes) { $app.replaceChildren(...nodes); }
+function say(msg, isError = false) { $status.textContent = msg; $status.className = isError ? 'error' : ''; }
+async function guarded(fn) {
+  try { return await fn(); } catch (e) { say(String(e && e.message ? e.message : e), true); console.error(e); }
+}
+
+// ---- node calls ----
+const enc = new TextEncoder();
+// Raw call to a node over HTTP(S). Signed unless the endpoint is one of the unauthenticated ones.
+async function nodeCall(method, path, body, { signed = true, raw = false, headers = {} } = {}) {
+  const bytes = body == null ? new Uint8Array(0) : body instanceof Uint8Array ? body : enc.encode(JSON.stringify(body));
+  const hd = { ...headers };
+  if (signed) {
+    const a = JSON.parse(engine.sign(method, path, bytes, Math.floor(Date.now() / 1000)));
+    Object.assign(hd, { 'x-evd-account': a.account, 'x-evd-device': a.device, 'x-evd-time': a.time, 'x-evd-sig': a.sig });
+  }
+  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || method === 'DELETE' ? undefined : bytes });
+  if (!res.ok) {
+    let msg = res.status;
+    try { msg = (await res.json()).error || msg; } catch { /* not json */ }
+    const e = new Error(`node: ${msg}`);
+    e.status = res.status;
+    throw e;
+  }
+  return raw ? new Uint8Array(await res.arrayBuffer()) : res.json();
+}
+// All sync traffic goes through here. In "this browser" mode the same endpoints are answered by IndexedDB.
+async function call(method, path, body, opts = {}) {
+  if (mode !== 'local') return nodeCall(method, path, body, opts);
+  const bytes = body == null ? new Uint8Array(0) : body instanceof Uint8Array ? body : enc.encode(JSON.stringify(body));
+  return local.call(method, path, bytes, opts.raw);
+}
+const acct = () => `/v1/accounts/${engine.accountId()}`;
+
+let chain = Promise.resolve();
+const sync = () => (chain = chain.then(doSync, doSync));
+async function flushBlobs() {
+  for (const id of engine.pendingBlobIds()) {
+    await call('PUT', `${acct()}/blobs/${id}`, engine.pendingBlob(id));
+    engine.ackBlob(id);
+  }
+}
+async function doSync() {
+  await flushBlobs();
+  const u = engine.prepareUpdate();
+  if (u) { await call('POST', `${acct()}/updates`, u); engine.ackUpdate(); }
+  for (let s = engine.prepareSheetUpdate(); s; s = engine.prepareSheetUpdate()) { await call('POST', `${acct()}/updates`, s); engine.ackSheetUpdate(); }
+  for (;;) {
+    const r = await call('GET', `${acct()}/updates?after=${engine.cursor()}`);
+    if (!r.updates.length) break;
+    for (const it of r.updates) engine.applyUpdate(Uint8Array.from(atob(it.data), (c) => c.charCodeAt(0)));
+    engine.setCursor(r.next);
+  }
+}
+
+// ---- storage ----
+function saveDevice(passphrase) {
+  localStorage.setItem(LS.node, node);
+  localStorage.setItem(LS.mode, mode);
+  localStorage.setItem(LS.secret, engine.secretKey());
+  localStorage.setItem(LS.state, engine.sealState(passphrase));
+}
+// Only this app's own keys: the page may share an origin with other tools.
+const forgetDevice = () => { for (const k of Object.values(LS)) localStorage.removeItem(k); };
+
+// ---- node address ----
+// https:// anywhere, or http:// on this computer only (an https page may not call plain http elsewhere).
+function checkNodeUrl(u) {
+  if (!u) throw new Error('Enter the address of your node, for example https://drive.example.org or http://localhost:8787.');
+  let url;
+  try { url = new URL(u); } catch { throw new Error('That is not a web address. Use https://... or http://localhost:8787.'); }
+  const here = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && here)) throw new Error('Use https:// (or http://localhost for a node on this computer). Browsers block plain http to other machines.');
+  if (url.username || url.password || url.search || url.hash || (url.pathname && url.pathname !== '/')) throw new Error('Give only the address, like https://drive.example.org');
+  return url.origin;
+}
+// Asks a node for its public status. Resolves to the info, or null if nothing like a node answers.
+async function probeNode(url) {
+  try {
+    const r = await fetch(`${url}/v1/health`, { signal: AbortSignal.timeout(4000) });
+    const j = await r.json();
+    return j && j.app === 'evolve-drive-node' ? j : null;
+  } catch { return null; }
+}
+
+// ---- screens ----
+// Said next to every passphrase field that protects this device.
+const DEVICE_NOTE = 'This device keeps your Secret Key next to your encrypted data, so on this device your passphrase is what protects your files: make it a strong one.';
+
+function start() {
+  node = localStorage.getItem(LS.node) || '';
+  mode = localStorage.getItem(LS.mode) === 'local' ? 'local' : 'node';
+  if (localStorage.getItem(LS.state)) return unlockScreen();
+  welcomeScreen();
+}
+
+// The node address field. Starts empty unless a node answers on this page's own address.
+function nodeField() {
+  const input = h('input', { id: 'node', type: 'text', value: node, placeholder: 'https://drive.example.org', autocomplete: 'off', spellcheck: 'false' });
+  const note = h('p', { class: 'muted', id: 'node-note' }, 'Your own node, as https://... (or http://localhost:8787 if it runs on this computer; browsers block plain http to other machines).');
+  if (!node && location.protocol.startsWith('http')) {
+    probeNode(location.origin).then((info) => {
+      if (info && !input.value) { input.value = location.origin; note.textContent = 'This page is served by a node, so its address is filled in.'; }
+    });
+  }
+  return h('div', {}, h('label', { for: 'node' }, 'Your node'), input, note);
+}
+function readNode() { node = checkNodeUrl(document.getElementById('node').value.trim()); return node; }
+
+function welcomeScreen() {
+  mode = 'node';
+  show(h('section', {},
+    h('p', {}, 'Encrypted file sharing and spreadsheets. Everything is encrypted in this page before it is stored; whoever stores it only ever sees ciphertext.'),
+    h('div', { class: 'choice' },
+      h('button', { id: 'btn-start-local', class: 'primary', onclick: localScreen }, 'Start in this browser (no setup)'),
+      h('p', { class: 'muted' }, 'Try it now. Your drive lives only in this browser, encrypted. Other devices cannot join until you move it to a node.')),
+    h('div', { class: 'choice' },
+      h('button', { id: 'btn-connect-node', onclick: nodeScreen }, 'Connect to your node'),
+      h('p', { class: 'muted' }, 'Run your own storage node (',
+        h('a', { href: 'https://github.com/anthony-firn/evolve-drive#run-your-own-node', target: '_blank', rel: 'noopener noreferrer' }, 'setup guide'),
+        '), then use it from all your devices.'))));
+}
+
+function localScreen() {
+  show(h('section', {},
+    h('h2', {}, 'Start in this browser'),
+    h('p', { class: 'muted' }, 'Clearing this site\'s data in your browser deletes the drive. Keep the Emergency Kit and use "Move to a node" when you want backups or a second device.'),
+    h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
+    h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
+    h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+    h('div', {}, h('button', { id: 'btn-create-local', onclick: () => guarded(createLocal) }, 'Create drive'), h('button', { onclick: welcomeScreen }, 'Back'))));
+}
+
+function nodeScreen() {
+  show(h('section', {},
+    h('h2', {}, 'Connect to your node'),
+    nodeField(),
+    h('h3', {}, 'New here'),
+    h('label', { for: 'setup-code' }, 'Setup code of the node'),
+    h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+    h('p', { class: 'muted' }, 'The node prints it in its log when it first starts (and keeps it in its data folder as setup-code). It is asked once, to create the drive.'),
+    h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
+    h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
+    h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+    h('div', {}, h('button', { id: 'btn-create', onclick: () => guarded(createAccount) }, 'Create drive')),
+    h('h3', {}, 'Already have a drive'),
+    h('div', {},
+      h('button', { id: 'btn-pair-new', onclick: () => guarded(pairNewDevice) }, 'Add this device with a code'),
+      h('button', { id: 'btn-recover', onclick: recoverScreen }, 'Use my Emergency Kit'),
+      h('button', { onclick: welcomeScreen }, 'Back'))));
+}
+
+function newEngine(pass) {
+  if (pass.trim().length < 8) throw new Error('Use a passphrase of at least 8 characters.');
+  say('Creating keys (this takes a moment)...');
+  return Engine.createAccount(pass);
+}
+
+async function createAccount() {
+  readNode();
+  const code = document.getElementById('setup-code').value.trim();
+  const pass = document.getElementById('pass').value;
+  if (!code) throw new Error('Enter the node\'s setup code (see its log).');
+  say('Checking the node...');
+  const info = await probeNode(node);
+  if (!info) throw new Error('No Evolve Drive node answers at that address.');
+  if (info.registration !== 'setup-code') throw new Error('This node is not accepting new drives (a personal node holds one account).');
+  engine = newEngine(pass);
+  await nodeCall('PUT', `/v1/accounts/${engine.accountId()}`, JSON.parse(engine.registrationJson()), { headers: { 'x-evd-setup': code } });
+  saveDevice(pass);
+  say('');
+  kitScreen();
+}
+
+async function createLocal() {
+  const pass = document.getElementById('pass').value;
+  mode = 'local';
+  engine = newEngine(pass);
+  local = await LocalStore.open(engine.accountId());
+  await local.call('PUT', `/v1/accounts/${engine.accountId()}`, enc.encode(engine.registrationJson()));
+  localStorage.setItem(LS.local, engine.accountId());
+  node = '';
+  saveDevice(pass);
+  // Ask the browser not to evict this drive under storage pressure (or Safari's 7-day cleanup).
+  let kept = false;
+  try { kept = !!(navigator.storage && navigator.storage.persist && await navigator.storage.persist()); } catch { /* not available */ }
+  persistNote = kept ? '' : 'Your browser did not promise to keep this drive, so it may be cleared if the device runs low on space. Keep your Emergency Kit and move the drive to a node soon.';
+  say('');
+  kitScreen();
+}
+
+let persistNote = '';
+function kitScreen() {
+  const where = mode === 'local' ? 'none (this browser only)' : node;
+  const text = `Evolve Drive Emergency Kit\nAccount: ${engine.accountId()}\nSecret Key: ${engine.secretKey()}\nNode: ${where}\n\nKeep this somewhere safe and offline. With your passphrase it is the only way back in if you lose every device.\n`;
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  show(h('section', {},
+    h('h2', {}, 'Your Emergency Kit'),
+    h('p', {}, 'Without your passphrase and this Secret Key nobody can open your files, including us. We cannot reset them.'),
+    persistNote ? h('p', { id: 'persist-note', class: 'muted' }, persistNote) : '',
+    h('div', { class: 'kit' },
+      h('div', {}, 'Account ', h('code', { id: 'kit-account' }, engine.accountId())),
+      h('div', {}, 'Secret Key ', h('code', { id: 'kit-secret', class: 'big' }, engine.secretKey()))),
+    h('p', {}, h('a', { href: url, download: 'evolve-drive-emergency-kit.txt', id: 'kit-download' }, 'Download the kit')),
+    h('label', {}, h('input', { type: 'checkbox', id: 'kit-saved' }), ' I have saved my Emergency Kit'),
+    h('button', { id: 'btn-kit-continue', onclick: () => { if (document.getElementById('kit-saved').checked) driveScreen(); else say('Tick the box once you have saved the kit.', true); } }, 'Continue')));
+}
+
+function unlockScreen() {
+  show(h('section', {},
+    h('p', {}, mode === 'local' ? 'Locked. Stored in this browser only.' : ['Locked. Node: ', h('code', {}, node)]),
+    h('label', { for: 'pass' }, 'Passphrase'),
+    h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),
+    h('div', {}, h('button', { id: 'btn-unlock', onclick: () => guarded(async () => {
+      say('Unlocking...');
+      engine = Engine.unlock(localStorage.getItem(LS.state), document.getElementById('pass').value, localStorage.getItem(LS.secret));
+      if (mode === 'local') local = await LocalStore.open(engine.accountId());
+      say('');
+      await driveScreen();
+    }) }, 'Unlock'),
+    h('button', { id: 'btn-forget', onclick: () => {
+      const msg = mode === 'local'
+        ? 'Remove this device\'s keys? The encrypted drive stays in this browser, but you will not be able to open it without the keys. Only do this if you have your Emergency Kit.'
+        : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
+      if (confirm(msg)) { forgetDevice(); node = ''; welcomeScreen(); }
+    } }, 'Remove this device'))));
+}
+
+function recoverScreen() {
+  show(h('section', {},
+    h('h2', {}, 'Sign in with the Emergency Kit'),
+    nodeField(),
+    h('label', { for: 'rec-account' }, 'Account'), h('input', { id: 'rec-account', type: 'text' }),
+    h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text' }),
+    h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
+    h('div', {}, h('button', { id: 'btn-recover-go', onclick: () => guarded(async () => {
+      readNode();
+      const acc = document.getElementById('rec-account').value.trim();
+      const secret = document.getElementById('rec-secret').value;
+      const pass = document.getElementById('rec-pass').value;
+      say('Opening keyring...');
+      // The node hands out the sealed keyring only against a token derived from the Secret Key.
+      const token = recoveryTokenFor(secret);
+      const sealed = await nodeCall('GET', `/v1/accounts/${acc}/keyring`, null, { signed: false, headers: { 'x-evd-recovery': token } });
+      engine = Engine.recover(acc, JSON.stringify(sealed), pass, secret);
+      const d = JSON.parse(engine.recoveredDeviceJson());
+      await nodeCall('POST', `/v1/accounts/${acc}/devices`, d, { signed: false, headers: { 'x-evd-recovery': engine.recoveryToken() } });
+      saveDevice(pass);
+      say('');
+      await driveScreen();
+    }) }, 'Sign in'), h('button', { onclick: nodeScreen }, 'Back'))));
+}
+
+// ---- pairing a new device (PAKE, see docs/DESIGN.md) ----
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const PAIR_FAIL = 'The code did not match, or the messages were changed on the way. Nothing was shared. Start again.';
+let pairRun = 0; // a newer pairing (or Cancel) stops the older polling loop
+
+async function pairNewDevice() {
+  readNode();
+  const me = ++pairRun;
+  clearInterval(pollTimer);
+  let p;
+  for (let tries = 0; ; tries++) { // a taken code is rare (about 1 in a million per live code): pick another
+    p = new Pairing();
+    try { await nodeCall('PUT', `/v2/pair/${p.nameplate()}`, JSON.parse(p.requestJson()), { signed: false, headers: { 'x-evd-pair-owner': p.ownerToken() } }); break; }
+    catch (e) { if (e.status !== 409 || tries > 5) throw e; }
+  }
+  const np = p.nameplate();
+  const fail = async (msg) => { pairRun++; try { await nodeCall('DELETE', `/v2/pair/${np}`, null, { signed: false, headers: { 'x-evd-pair-owner': p.ownerToken() } }); } catch { /* already gone */ } say(msg, true); nodeScreen(); };
+  show(h('section', {},
+    h('h2', {}, 'Add this device'),
+    h('p', {}, 'On a device that is already signed in, choose "Add a device" and type this code. It works once and expires in 10 minutes.'),
+    h('div', { id: 'pair-code', class: 'big' }, p.code()),
+    h('p', { class: 'muted', id: 'pair-wait' }, 'Waiting for the other device...'),
+    h('div', { id: 'pair-confirm' }),
+    h('button', { id: 'btn-pair-cancel', onclick: () => { pairRun++; nodeCall('DELETE', `/v2/pair/${np}`, null, { signed: false, headers: { 'x-evd-pair-owner': p.ownerToken() } }).catch(() => {}); nodeScreen(); } }, 'Cancel')));
+  const deadline = Date.now() + 10 * 60 * 1000;
+  // poll for a step: resolves with its JSON, null when the attempt is over
+  const wait = async (path) => {
+    while (pairRun === me) {
+      if (Date.now() > deadline) { await fail('The code expired. Start again.'); return null; }
+      try { return await nodeCall('GET', path, null, { signed: false }); }
+      catch (e) { if (e.status === 410) { pairRun++; say('Pairing was cancelled or failed on the other device. Start again.', true); nodeScreen(); return null; } if (e.status !== 404) throw e; }
+      await sleep(1500);
+    }
+    return null;
+  };
+  guarded(async () => {
+    const resp = await wait(`/v2/pair/${np}/response`);
+    if (!resp) return;
+    let mac;
+    try { mac = p.confirm(JSON.stringify(resp)); } catch { await fail(PAIR_FAIL); return; }
+    document.getElementById('pair-wait').textContent = 'Code accepted. Waiting for the other device to finish...';
+    await nodeCall('PUT', `/v2/pair/${np}/confirm`, { mac }, { signed: false, headers: { 'x-evd-pair-owner': p.ownerToken() } });
+    const grant = await wait(`/v2/pair/${np}/grant`);
+    if (!grant) return;
+    let e;
+    try { e = p.accept(JSON.stringify(grant)); } catch { await fail(PAIR_FAIL); return; }
+    pairRun++;
+    document.getElementById('pair-wait').textContent = 'Paired. This device now has the keys.';
+    document.getElementById('pair-confirm').replaceChildren(
+      h('label', { for: 'pair-pass' }, 'Choose a passphrase for this device (8 or more characters)'),
+      h('input', { id: 'pair-pass', type: 'password', autocomplete: 'new-password' }),
+      h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+      h('div', {}, h('button', { id: 'btn-pair-confirm', onclick: () => guarded(async () => {
+        const pass = document.getElementById('pair-pass').value;
+        if (pass.trim().length < 8) { say('Use at least 8 characters.', true); return; }
+        engine = e;
+        saveDevice(pass);
+        await driveScreen();
+      }) }, 'Finish')));
+  });
+}
+
+// ---- drive ----
+function allFolders(parent = '', prefix = '', out = []) {
+  for (const e of JSON.parse(engine.list(parent || undefined))) {
+    if (e.kind !== 'folder') continue;
+    out.push({ id: e.id, label: `${prefix}${e.name}` });
+    allFolders(e.id, `${prefix}${e.name} / `, out);
+  }
+  return out;
+}
+
+async function driveScreen() {
+  clearInterval(pollTimer);
+  closeSheet();
+  await guarded(sync);
+  render();
+  pollTimer = setInterval(() => guarded(async () => {
+    await sync();
+    if (activeSheet) activeSheet.refresh();
+    else if (!document.querySelector('[data-editing], .menu')) render();
+  }), pollMs());
+}
+
+function closeSheet() {
+  if (activeSheet) activeSheet.destroy();
+  activeSheet = null;
+  document.body.classList.remove('wide');
+}
+
+function openSheetEntry(e) {
+  closeSheet();
+  activeSheet = openSheet({ engine: () => engine, id: e.id, name: e.name, h, say, sync: () => sync(), mount: (root) => show(root),
+    back: () => { activeSheet = null; document.body.classList.remove('wide'); render(); } });
+}
+
+function crumbs() {
+  const parts = [];
+  for (let id = cwd; id;) { const e = JSON.parse(engine.get(id)); parts.unshift(e); id = e.parent; }
+  return h('nav', { id: 'crumbs' }, h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); cwd = ''; render(); } }, 'Drive'),
+    ...parts.flatMap((e) => [' / ', h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); cwd = e.id; render(); } }, e.name)]));
+}
+
+const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+const fmtDate = (ms) => (ms ? new Date(ms).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '');
+
+const doRename = (e) => guarded(async () => {
+  const n = await ask(`Rename ${e.kind === 'folder' ? 'folder' : 'item'}`, e.name, 'Rename');
+  if (n == null || !n.trim() || n === e.name) return;
+  engine.rename(e.id, n); await sync(); render();
+});
+const doDelete = (e) => guarded(async () => { if (confirm(`Delete ${e.name}?`)) { engine.remove(e.id); await sync(); render(); } });
+const doMove = (e, to) => guarded(async () => { engine.move(e.id, to || undefined); await sync(); render(); });
+const doOpen = (e) => { if (e.kind === 'folder') { cwd = e.id; render(); } else if (e.kind === 'sheet') openSheetEntry(e); else guarded(() => download(e)); };
+const doNewFolder = () => guarded(async () => {
+  const n = await ask('New folder', '', 'Create'); if (n == null) return;
+  engine.mkdir(cwd || undefined, n); await sync(); render();
+});
+const doNewSheet = () => guarded(async () => {
+  const n = await ask('New spreadsheet', 'Untitled spreadsheet', 'Create'); if (n == null) return;
+  const sid = engine.newSheet(cwd || undefined, n || 'Untitled spreadsheet');
+  await sync(); openSheetEntry(JSON.parse(engine.get(sid)));
+});
+const doUpload = () => document.getElementById('file-input').click();
+
+// the "new here" items, shared by the New button and the menu on empty space
+const newItems = () => [
+  { id: 'mi-newfolder', label: 'New folder', icon: 'folder', run: doNewFolder },
+  { id: 'mi-newsheet', label: 'New spreadsheet', icon: 'sheet', run: doNewSheet },
+  { id: 'mi-upload', label: 'Upload files', icon: 'upload', run: doUpload }];
+function itemMenu(e) {
+  const dests = [{ label: 'Drive (top level)', icon: 'folder', run: () => doMove(e, '') }, ...allFolders().filter((f) => f.id !== e.id).map((f) => ({ label: f.label, icon: 'folder', run: () => doMove(e, f.id) }))];
+  return [
+    { id: 'mi-open', label: e.kind === 'file' ? 'Download' : 'Open', icon: e.kind === 'file' ? 'download' : e.kind === 'folder' ? 'folder' : 'sheet', run: () => doOpen(e) },
+    { id: 'mi-rename', label: 'Rename', icon: 'edit', hint: 'F2', run: () => doRename(e) },
+    { id: 'mi-move', label: 'Move to...', icon: 'move', sub: dests },
+    '-', ...newItems(), '-',
+    { id: 'mi-delete', label: 'Delete', icon: 'trash', danger: true, hint: 'Del', run: () => doDelete(e) }];
+}
+
+function row(e) {
+  const open = (ev) => { ev.preventDefault(); doOpen(e); };
+  const cls = e.kind === 'folder' ? 'name' : e.kind === 'sheet' ? 'name sheet-link' : 'name';
+  const nameCell = e.kind === 'file' ? h('span', { class: cls }, e.name) : h('a', { href: '#', class: cls, onclick: open }, e.name);
+  const more = h('button', { type: 'button', class: 'iconbtn rowmenu', title: `Actions for ${e.name}`, 'aria-label': `Actions for ${e.name}`, 'aria-haspopup': 'menu', onclick: () => openMenuAt(more, itemMenu(e)) }, icon('more'));
+  return h('tr', { 'data-id': e.id, 'data-kind': e.kind },
+    h('td', { class: 'ic', title: e.kind === 'folder' ? 'Folder' : e.kind === 'sheet' ? 'Spreadsheet' : 'File' }, icon(e.kind === 'folder' ? 'folder' : e.kind === 'sheet' ? 'sheet' : 'file', `ico k-${e.kind}`)),
+    h('td', { class: 'nm' }, nameCell),
+    h('td', { class: 'sz muted' }, e.kind === 'file' ? fmtSize(e.size) : ''),
+    h('td', { class: 'dt muted' }, e.kind === 'file' ? fmtDate(e.mtime) : ''),
+    h('td', { class: 'ac' }, more));
+}
+
+function render() {
+  const entries = JSON.parse(engine.list(cwd || undefined));
+  const byId = (tr) => { const id = tr && tr.dataset.id; return id ? entries.find((x) => x.id === id) : null; };
+  const wrap = h('div', { id: 'listwrap' },
+    entries.length
+      ? h('table', { id: 'list' }, h('tbody', {}, entries.map(row)))
+      : h('div', { id: 'empty', class: 'empty' }, icon('folder', 'ico big'), h('p', {}, cwd ? 'This folder is empty.' : 'Your drive is empty.'), h('p', { class: 'muted' }, 'Right-click, or use New, to add a folder, a spreadsheet or files.')));
+  onContext(wrap, (ev) => { const e = byId(ev.target.closest && ev.target.closest('tr')); return e ? itemMenu(e) : newItems(); });
+  wrap.addEventListener('keydown', (ev) => {
+    const e = byId(ev.target.closest && ev.target.closest('tr'));
+    if (isMenuKey(ev)) { ev.preventDefault(); const r = (ev.target.closest('tr') || ev.target).getBoundingClientRect(); openMenu(r.left + 24, r.bottom, e ? itemMenu(e) : newItems(), { returnTo: ev.target }); }
+    else if (e && ev.key === 'F2') { ev.preventDefault(); doRename(e); }
+  });
+  const newBtn = h('button', { id: 'btn-new', type: 'button', class: 'primary', 'aria-haspopup': 'menu', onclick: () => openMenuAt(newBtn, newItems()) }, icon('plus'), 'New');
+  show(
+    h('section', {},
+      h('div', { class: 'dbar' }, crumbs(), newBtn),
+      h('input', { type: 'file', id: 'file-input', multiple: true, hidden: true, onchange: (ev) => guarded(() => upload(ev.target.files)) }),
+      wrap),
+    h('section', { class: 'foot' },
+      mode === 'local'
+        ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.')]
+        : h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'),
+      h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await sync(); render(); say('Synced.'); }) }, 'Sync now'),
+      h('button', { id: 'btn-lock', onclick: () => { clearInterval(pollTimer); closeSheet(); engine = null; unlockScreen(); } }, 'Lock')));
+}
+
+async function upload(files) {
+  for (const f of files) {
+    say(`Encrypting ${f.name}...`);
+    const up = new Upload();
+    for (let off = 0; off < f.size; off += CHUNK) {
+      up.push(engine, new Uint8Array(await f.slice(off, off + CHUNK).arrayBuffer()));
+      await flushBlobs();
+    }
+    up.finish(engine, cwd || undefined, f.name, f.lastModified);
+    await sync();
+  }
+  say(`Uploaded ${files.length} file(s).`);
+  render();
+}
+
+async function download(e) {
+  say(`Downloading ${e.name}...`);
+  const dl = engine.openFile(e.manifest, await call('GET', `${acct()}/blobs/${e.manifest}`, null, { raw: true }));
+  const parts = [];
+  const ids = dl.chunkIds();
+  for (let i = 0; i < ids.length; i++) parts.push(dl.decryptChunk(i, await call('GET', `${acct()}/blobs/${ids[i]}`, null, { raw: true })));
+  const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
+  const a = h('a', { href: url, download: e.name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  say(`Downloaded ${e.name}.`);
+}
+
+function approveScreen() {
+  clearInterval(pollTimer);
+  show(h('section', {},
+    h('h2', {}, 'Add a device'),
+    h('p', {}, 'On the new device choose "Connect to your node", then "Add this device with a code", and type the code it shows here. Only that code lets it in; it is checked on both devices before anything is shared.'),
+    h('label', { for: 'approve-code' }, 'Code'), h('input', { id: 'approve-code', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'ABCD-EFGH-JKLM' }),
+    h('p', { class: 'muted' }, 'A lost or stolen device keeps the keys it already has. Treat it as compromising the whole account until key rotation exists (not built yet).'),
+    h('div', { id: 'approve-result' }),
+    h('div', {}, h('button', { id: 'btn-approve-lookup', onclick: () => guarded(approveLookup) }, 'Continue'), h('button', { onclick: () => driveScreen() }, 'Back'))));
+}
+
+async function approveLookup() {
+  const code = document.getElementById('approve-code').value;
+  const np = pairNameplate(code);
+  const result = document.getElementById('approve-result');
+  const req = await call('GET', `/v2/pair/${np}`, null, { signed: false });
+  const approval = engine.beginPairing(code, JSON.stringify(req));
+  await call('PUT', `/v2/pair/${np}/response`, JSON.parse(approval.responseJson()));
+  result.replaceChildren(h('p', { id: 'approve-wait', class: 'muted' }, 'Checking the code with the new device...'));
+  const burn = () => call('DELETE', `/v2/pair/${np}`, null).catch(() => {});
+  for (const deadline = Date.now() + 90000; ;) {
+    if (Date.now() > deadline) { await burn(); throw new Error('The new device did not answer. Start again.'); }
+    try {
+      const c = await call('GET', `/v2/pair/${np}/confirm`, null, { signed: false });
+      let grant;
+      try { grant = engine.completePairing(approval, c.mac); } catch { await burn(); throw new Error(PAIR_FAIL); }
+      await call('PUT', `/v2/pair/${np}/grant`, JSON.parse(grant));
+      break;
+    } catch (e) {
+      if (e.status === 410) throw new Error('The new device did not accept the code. Nothing was shared. Start again with a new code.');
+      if (e.status !== 404) throw e;
+    }
+    await sleep(1000);
+  }
+  say('Device added.');
+  await driveScreen();
+}
+
+// ---- move this browser's drive to a node ----
+function moveScreen() {
+  clearInterval(pollTimer);
+  show(h('section', {},
+    h('h2', {}, 'Move to a node'),
+    h('p', {}, 'Copies this encrypted drive (keys sealed as before, every file and every change, in order) to your node, then uses the node from now on. Nothing is decrypted on the way.'),
+    nodeField(),
+    h('label', { for: 'setup-code' }, 'Setup code of the node'),
+    h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+    h('p', { id: 'move-progress', class: 'muted' }),
+    h('div', {}, h('button', { id: 'btn-move-go', onclick: () => guarded(moveToNode) }, 'Move'), h('button', { onclick: () => driveScreen() }, 'Back'))));
+}
+
+async function moveToNode() {
+  readNode();
+  const code = document.getElementById('setup-code').value.trim();
+  if (!code) throw new Error('Enter the node\'s setup code (see its log).');
+  const progress = document.getElementById('move-progress');
+  const info = await probeNode(node);
+  if (!info) throw new Error('No Evolve Drive node answers at that address.');
+  await sync(); // everything pending is in the local store first
+  const aid = engine.accountId();
+  // A retry after a failure finds the account already there (409): the id is the hash of this drive's own
+  // account key, and a signed request below proves this device is registered, so the upload resumes.
+  let have = 0;
+  try {
+    await nodeCall('PUT', `/v1/accounts/${aid}`, await local.registration(), { headers: { 'x-evd-setup': code } });
+  } catch (e) {
+    if (e.status !== 409) {
+      if (e.status === 403 && info.registration !== 'setup-code') throw new Error('This node is not accepting new drives (a personal node holds one account).');
+      throw e;
+    }
+    try { have = (await nodeCall('GET', `/v1/accounts/${aid}/updates/head`, null)).seq; }
+    catch { throw new Error('This node already has an account with this id that this device cannot use, so the move cannot continue.'); }
+    progress.textContent = `Resuming: the node already has ${have} changes...`;
+  }
+  let n = 0;
+  for await (const [id, bytes] of local.blobs()) { await nodeCall('PUT', `/v1/accounts/${aid}/blobs/${id}`, bytes); progress.textContent = `Copied ${++n} files and chunks...`; }
+  let seq = 0;
+  for await (const [key, bytes] of local.updates()) {
+    if (key <= have) { seq = key; continue; } // already on the node
+    const r = await nodeCall('POST', `/v1/accounts/${aid}/updates`, bytes);
+    if (r.seq !== ++seq || r.seq !== key) throw new Error('The node numbered the changes differently; stopped. Your browser copy is untouched.');
+    progress.textContent = `Copied ${n} files and ${seq} changes...`;
+  }
+  mode = 'node';
+  local = null;
+  localStorage.setItem(LS.node, node);
+  localStorage.setItem(LS.mode, 'node');
+  say('Moved. This device now uses your node. The copy in this browser is kept as a backup.');
+  await driveScreen();
+}
+
+await init();
+say('');
+start();

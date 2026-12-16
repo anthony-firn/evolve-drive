@@ -1,0 +1,7 @@
+.git
+target
+node-data
+web/pkg
+spikes
+docs/shots
+*.tmp*

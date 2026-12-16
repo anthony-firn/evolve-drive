@@ -1,0 +1,490 @@
+//! The drive: folder tree CRDT plus the queue of things to upload.
+//!
+//! The tree is one Loro movable tree. Each node's metadata map holds `kind` ("file" or "folder"),
+//! `name`, and for files `size`, `mtime` and `manifest` (the manifest blob id). Renames set `name`
+//! (last writer wins per field), moves are tree moves (Loro resolves concurrent moves and refuses
+//! cycles), deletes move the node to Loro's deleted root.
+//!
+//! A spreadsheet is a tree node of kind "sheet" (its name lives in the tree) whose content is a separate Loro
+//! document (`sheet.rs`), kept by node id. Its updates travel in the same encrypted log: the sealed plaintext is
+//! `EVSH`, one length byte, the sheet id, then the Loro bytes. The tree's updates are plain Loro bytes.
+//!
+//! Local changes leave as encrypted updates: the ops this device created since the last
+//! acknowledged upload, padded to a size bucket and sealed with a subkey of the drive key.
+
+use crate::crypto::{blake3_hex, open, pad_prefixed, seal, unpad_prefixed};
+use crate::error::{err, Error, Result};
+use crate::files::{encrypt_file, Blob};
+use crate::keys::*;
+use crate::sheet::SheetDoc;
+use loro::{CounterSpan, ExportMode, IdSpan, LoroDoc, LoroValue, TreeID, TreeParentId, ValueOrContainer};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    pub id: String,
+    pub parent: String,
+    pub name: String,
+    /// "file" or "folder"
+    pub kind: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub manifest: String,
+}
+
+/// What a node needs to register an account.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Registration {
+    pub account_id: String,
+    pub account_pub: String,
+    pub device_pub: String,
+    pub cert: String,
+    pub sealed_keyring: Sealed,
+    /// BLAKE3 of the recovery token (see `SecretKey::recovery_token`).
+    pub recovery_hash: String,
+}
+
+/// Secrets of one signed-in device, sealed for local storage.
+#[derive(Serialize, Deserialize)]
+struct DeviceState {
+    keyring: Keyring,
+    device: DeviceKeys,
+}
+
+const SHEET_MAGIC: &[u8] = b"EVSH";
+
+pub struct Drive {
+    pub(crate) keyring: Keyring,
+    pub(crate) device: DeviceKeys,
+    pub(crate) secret_key: SecretKey,
+    doc: LoroDoc,
+    acked_counter: i32,
+    inflight_counter: i32,
+    pending: BTreeMap<String, Vec<u8>>,
+    pub cursor: u64,
+    sheets: BTreeMap<String, SheetDoc>,
+    sheet_inflight: Option<String>,
+}
+
+fn parse_id(s: &str) -> Result<TreeID> {
+    TreeID::try_from(s).map_err(|_| Error("bad node id".into()))
+}
+
+impl Drive {
+    pub(crate) fn from_parts(keyring: Keyring, device: DeviceKeys, secret_key: SecretKey) -> Drive {
+        Drive {
+            keyring,
+            device,
+            secret_key,
+            doc: LoroDoc::new(),
+            acked_counter: 0,
+            inflight_counter: 0,
+            pending: BTreeMap::new(),
+            cursor: 0,
+            sheets: BTreeMap::new(),
+            sheet_inflight: None,
+        }
+    }
+
+    // ---- accounts and devices ----
+
+    /// Creates keys for a new account and its first device.
+    pub fn create_account(passphrase: &str, kdf: KdfParams) -> Result<(Drive, Registration)> {
+        if passphrase.trim().chars().count() < 8 {
+            return err("passphrase must have at least 8 characters");
+        }
+        let (keyring, device, sk) = (Keyring::generate(), DeviceKeys::generate(), SecretKey::generate());
+        let account_id = keyring.account_id();
+        let sealed = seal_with_passphrase(passphrase, &sk, kdf, &account_id, &serde_json::to_vec(&keyring)?)?;
+        let reg = Registration {
+            account_id,
+            account_pub: hex::encode(keyring.sign_pub()),
+            device_pub: hex::encode(device.sign_pub()),
+            cert: make_cert(&keyring, &device.sign_pub()),
+            sealed_keyring: sealed,
+            recovery_hash: blake3_hex(sk.recovery_token().as_bytes()),
+        };
+        Ok((Drive::from_parts(keyring, device, sk), reg))
+    }
+
+    /// Signs in on a new device with the Emergency Kit (sealed keyring from the node, passphrase,
+    /// Secret Key). Returns the drive and a certificate for the new device for the node to store.
+    pub fn recover(account_id: &str, sealed_keyring: &Sealed, passphrase: &str, secret_key: &str) -> Result<(Drive, String, String)> {
+        let sk = SecretKey::parse(secret_key)?;
+        let keyring: Keyring = serde_json::from_slice(&open_with_passphrase(passphrase, &sk, account_id, sealed_keyring)?)?;
+        if keyring.account_id() != account_id {
+            return err("keyring belongs to a different account");
+        }
+        let device = DeviceKeys::generate();
+        let (pubhex, cert) = (hex::encode(device.sign_pub()), make_cert(&keyring, &device.sign_pub()));
+        Ok((Drive::from_parts(keyring, device, sk), pubhex, cert))
+    }
+
+    pub fn account_id(&self) -> String {
+        self.keyring.account_id()
+    }
+    pub fn device_pub(&self) -> String {
+        hex::encode(self.device.sign_pub())
+    }
+    pub fn secret_key_display(&self) -> String {
+        self.secret_key.display()
+    }
+    pub fn recovery_token(&self) -> String {
+        self.secret_key.recovery_token()
+    }
+
+    /// Seals this device's keys for local storage (browser storage, a file).
+    pub fn seal_state(&self, passphrase: &str, kdf: KdfParams) -> Result<Sealed> {
+        let st = DeviceState { keyring: self.keyring.clone(), device: self.device.clone() };
+        seal_with_passphrase(passphrase, &self.secret_key, kdf, "evolve-drive/v1/device-state", &serde_json::to_vec(&st)?)
+    }
+
+    pub fn unlock(sealed: &Sealed, passphrase: &str, secret_key: &str) -> Result<Drive> {
+        let sk = SecretKey::parse(secret_key)?;
+        let st: DeviceState = serde_json::from_slice(&open_with_passphrase(passphrase, &sk, "evolve-drive/v1/device-state", sealed)?)?;
+        Ok(Drive::from_parts(st.keyring, st.device, sk))
+    }
+
+    pub fn sign(&self, method: &str, path: &str, body: &[u8], time: u64) -> RequestAuth {
+        sign_request(&self.device, &self.account_id(), method, path, body, time)
+    }
+
+    // ---- tree ----
+
+    fn tree(&self) -> loro::LoroTree {
+        self.doc.get_tree("tree")
+    }
+
+    fn parent_of(&self, parent: Option<&str>) -> Result<TreeParentId> {
+        match parent {
+            None | Some("") => Ok(TreeParentId::Root),
+            Some(p) => {
+                let id = parse_id(p)?;
+                if !self.tree().contains(id) || self.tree().is_node_deleted(&id).unwrap_or(true) {
+                    return err("parent folder not found");
+                }
+                if self.meta_str(id, "kind").as_deref() != Some("folder") {
+                    return err("parent is not a folder");
+                }
+                Ok(TreeParentId::Node(id))
+            }
+        }
+    }
+
+    fn meta_val(&self, id: TreeID, key: &str) -> Option<LoroValue> {
+        match self.tree().get_meta(id).ok()?.get(key)? {
+            ValueOrContainer::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn meta_str(&self, id: TreeID, key: &str) -> Option<String> {
+        match self.meta_val(id, key)? {
+            LoroValue::String(s) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+    fn meta_i64(&self, id: TreeID, key: &str) -> i64 {
+        match self.meta_val(id, key) {
+            Some(LoroValue::I64(n)) => n,
+            _ => 0,
+        }
+    }
+
+    fn entry(&self, id: TreeID) -> Entry {
+        let parent = match self.tree().parent(id) {
+            Some(TreeParentId::Node(p)) => p.to_string(),
+            _ => String::new(),
+        };
+        Entry {
+            id: id.to_string(),
+            parent,
+            name: self.meta_str(id, "name").unwrap_or_default(),
+            kind: self.meta_str(id, "kind").unwrap_or_else(|| "file".into()),
+            size: self.meta_i64(id, "size") as u64,
+            mtime: self.meta_i64(id, "mtime"),
+            manifest: self.meta_str(id, "manifest").unwrap_or_default(),
+        }
+    }
+
+    fn check_name(name: &str) -> Result<()> {
+        let n = name.trim();
+        if n.is_empty() || n.len() > 255 || n.contains('/') || n.contains('\0') {
+            return err("invalid name");
+        }
+        Ok(())
+    }
+
+    /// Children of a folder (`None` is the top level), folders first, then by name.
+    pub fn list(&self, parent: Option<&str>) -> Result<Vec<Entry>> {
+        let p = self.parent_of(parent)?;
+        let mut v: Vec<Entry> = self.tree().children(p).unwrap_or_default().into_iter().map(|id| self.entry(id)).collect();
+        v.sort_by(|a, b| (a.kind != "folder", a.name.to_lowercase(), &a.id).cmp(&(b.kind != "folder", b.name.to_lowercase(), &b.id)));
+        Ok(v)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Entry> {
+        let id = parse_id(id)?;
+        if !self.tree().contains(id) || self.tree().is_node_deleted(&id).unwrap_or(true) {
+            return err("not found");
+        }
+        Ok(self.entry(id))
+    }
+
+    pub fn mkdir(&self, parent: Option<&str>, name: &str) -> Result<String> {
+        Self::check_name(name)?;
+        let id = self.tree().create(self.parent_of(parent)?)?;
+        let m = self.tree().get_meta(id)?;
+        m.insert("kind", "folder")?;
+        m.insert("name", name.trim())?;
+        self.doc.commit();
+        Ok(id.to_string())
+    }
+
+    /// Adds a file whose blobs are already queued with [`Drive::queue_blobs`].
+    pub fn add_file(&self, parent: Option<&str>, name: &str, size: u64, mtime: i64, manifest: &str) -> Result<String> {
+        Self::check_name(name)?;
+        let id = self.tree().create(self.parent_of(parent)?)?;
+        let m = self.tree().get_meta(id)?;
+        m.insert("kind", "file")?;
+        m.insert("name", name.trim())?;
+        m.insert("size", size as i64)?;
+        m.insert("mtime", mtime)?;
+        m.insert("manifest", manifest)?;
+        self.doc.commit();
+        Ok(id.to_string())
+    }
+
+    /// Encrypts `bytes` and adds the file. Convenience for tests and native use.
+    pub fn put_file(&mut self, parent: Option<&str>, name: &str, bytes: &[u8], mtime: i64) -> Result<String> {
+        let (mut blobs, manifest, _) = encrypt_file(&self.keyring, bytes)?;
+        let mid = manifest.id.clone();
+        blobs.push(manifest);
+        self.queue_blobs(blobs);
+        self.add_file(parent, name, bytes.len() as u64, mtime, &mid)
+    }
+
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        Self::check_name(name)?;
+        let id = self.live(id)?;
+        self.tree().get_meta(id)?.insert("name", name.trim())?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn mv(&self, id: &str, new_parent: Option<&str>) -> Result<()> {
+        let id = self.live(id)?;
+        let p = self.parent_of(new_parent)?;
+        self.tree().mov(id, p)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let id = self.live(id)?;
+        self.tree().delete(id)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    fn live(&self, id: &str) -> Result<TreeID> {
+        let id = parse_id(id)?;
+        if !self.tree().contains(id) || self.tree().is_node_deleted(&id).unwrap_or(true) {
+            return err("not found");
+        }
+        Ok(id)
+    }
+
+    // ---- upload queue ----
+
+    pub fn queue_blobs(&mut self, blobs: Vec<Blob>) {
+        for b in blobs {
+            self.pending.insert(b.id, b.data);
+        }
+    }
+    pub fn pending_blob_ids(&self) -> Vec<String> {
+        self.pending.keys().cloned().collect()
+    }
+    pub fn pending_blob(&self, id: &str) -> Option<&Vec<u8>> {
+        self.pending.get(id)
+    }
+    pub fn ack_blob(&mut self, id: &str) {
+        self.pending.remove(id);
+    }
+
+    // ---- encrypted updates ----
+
+    fn update_aad(&self) -> Vec<u8> {
+        format!("evolve-drive/v1/update\n{}", self.account_id()).into_bytes()
+    }
+
+    /// Ciphertext of the ops this device made since the last `ack_update`, or `None`.
+    /// Safe to call again after a failed upload: it is rebuilt from the same range.
+    pub fn prepare_update(&mut self) -> Result<Option<Vec<u8>>> {
+        self.doc.commit();
+        let peer = self.doc.peer_id();
+        let end = self.doc.oplog_vv().get(&peer).copied().unwrap_or(0);
+        if end <= self.acked_counter {
+            return Ok(None);
+        }
+        let span = IdSpan { peer, counter: CounterSpan { start: self.acked_counter, end } };
+        let bytes = self.doc.export(ExportMode::updates_in_range(vec![span])).map_err(|e| Error(format!("export: {e}")))?;
+        self.inflight_counter = end;
+        Ok(Some(seal(&self.keyring.subkey("update"), &self.update_aad(), &pad_prefixed(&bytes))))
+    }
+
+    pub fn ack_update(&mut self) {
+        self.acked_counter = self.inflight_counter;
+    }
+
+    pub fn apply_update(&mut self, ciphertext: &[u8]) -> Result<()> {
+        let plain = unpad_prefixed(&open(&self.keyring.subkey("update"), &self.update_aad(), ciphertext)?)?;
+        if let Some(rest) = plain.strip_prefix(SHEET_MAGIC) {
+            let n = *rest.first().ok_or_else(|| Error("bad sheet update".into()))? as usize;
+            if rest.len() < 1 + n {
+                return err("bad sheet update");
+            }
+            let id = std::str::from_utf8(&rest[1..1 + n]).map_err(|_| Error("bad sheet update".into()))?.to_string();
+            self.sheets.entry(id).or_insert_with(SheetDoc::empty).import(&rest[1 + n..])?;
+            return Ok(());
+        }
+        self.doc.import(&plain)?;
+        Ok(())
+    }
+
+    // ---- spreadsheets ----
+
+    /// A new spreadsheet with one tab, as a node of the folder tree. Returns its id.
+    pub fn new_sheet(&mut self, parent: Option<&str>, name: &str) -> Result<String> {
+        Self::check_name(name)?;
+        let id = self.tree().create(self.parent_of(parent)?)?;
+        let m = self.tree().get_meta(id)?;
+        m.insert("kind", "sheet")?;
+        m.insert("name", name.trim())?;
+        self.doc.commit();
+        let sid = id.to_string();
+        self.sheets.insert(sid.clone(), SheetDoc::create("Sheet1")?);
+        Ok(sid)
+    }
+
+    /// The content document of a spreadsheet node. It may still be empty if its updates have not arrived.
+    pub fn sheet(&mut self, id: &str) -> Result<&mut SheetDoc> {
+        let tid = self.live(id)?;
+        if self.meta_str(tid, "kind").as_deref() != Some("sheet") {
+            return err("not a spreadsheet");
+        }
+        Ok(self.sheets.entry(id.to_string()).or_insert_with(SheetDoc::empty))
+    }
+
+    /// Ciphertext of the next unsent spreadsheet update (any sheet), or `None`. Call `ack_sheet_update`
+    /// after the node stored it, then call this again until it returns `None`.
+    pub fn prepare_sheet_update(&mut self) -> Result<Option<Vec<u8>>> {
+        let aad = self.update_aad();
+        let key = self.keyring.subkey("update");
+        for (id, s) in self.sheets.iter_mut() {
+            if let Some(bytes) = s.prepare_update()? {
+                if id.len() > 255 {
+                    return err("sheet id too long");
+                }
+                let mut plain = Vec::with_capacity(bytes.len() + id.len() + 8);
+                plain.extend_from_slice(SHEET_MAGIC);
+                plain.push(id.len() as u8);
+                plain.extend_from_slice(id.as_bytes());
+                plain.extend_from_slice(&bytes);
+                self.sheet_inflight = Some(id.clone());
+                return Ok(Some(seal(&key, &aad, &pad_prefixed(&plain))));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn ack_sheet_update(&mut self) {
+        if let Some(id) = self.sheet_inflight.take() {
+            if let Some(s) = self.sheets.get_mut(&id) {
+                s.ack();
+            }
+        }
+    }
+
+    pub fn read_key(&self) -> &Keyring {
+        &self.keyring
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drive() -> Drive {
+        Drive::create_account("a long passphrase", KdfParams::FAST).unwrap().0
+    }
+
+    #[test]
+    fn tree_basics() {
+        let mut d = drive();
+        let docs = d.mkdir(None, "Documents").unwrap();
+        let f = d.put_file(Some(&docs), "notes.txt", b"hello", 5).unwrap();
+        assert_eq!(d.list(None).unwrap().len(), 1);
+        let l = d.list(Some(&docs)).unwrap();
+        assert_eq!((l[0].name.as_str(), l[0].size, l[0].parent.as_str()), ("notes.txt", 5, docs.as_str()));
+        d.rename(&f, "renamed.txt").unwrap();
+        d.mv(&f, None).unwrap();
+        assert_eq!(d.list(None).unwrap().iter().map(|e| e.name.clone()).collect::<Vec<_>>(), ["Documents", "renamed.txt"]);
+        assert!(d.mv(&docs, Some(&f)).is_err(), "files are not folders");
+        let sub = d.mkdir(Some(&docs), "Sub").unwrap();
+        assert!(d.mv(&docs, Some(&sub)).is_err(), "no cycles");
+        assert!(d.mkdir(None, "a/b").is_err());
+        d.delete(&f).unwrap();
+        assert_eq!(d.list(None).unwrap().len(), 1);
+        assert!(d.get(&f).is_err());
+    }
+
+    #[test]
+    fn updates_are_encrypted_and_converge() {
+        let mut a = drive();
+        let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));
+        let d = a.mkdir(None, "Reports").unwrap();
+        let u1 = a.prepare_update().unwrap().unwrap();
+        assert!(!u1.windows(7).any(|w| w == b"Reports"));
+        b.apply_update(&u1).unwrap();
+        a.ack_update();
+        assert!(a.prepare_update().unwrap().is_none());
+        // Concurrent: A renames, B moves into a new folder.
+        let f = a.add_file(Some(&d), "x.bin", 1, 0, "m").unwrap();
+        let u2 = a.prepare_update().unwrap().unwrap();
+        a.ack_update();
+        b.apply_update(&u2).unwrap();
+        a.rename(&f, "from-a").unwrap();
+        let other = b.mkdir(None, "Archive").unwrap();
+        b.mv(&f, Some(&other)).unwrap();
+        let (ua, ub) = (a.prepare_update().unwrap().unwrap(), b.prepare_update().unwrap().unwrap());
+        a.apply_update(&ub).unwrap();
+        b.apply_update(&ua).unwrap();
+        for dr in [&a, &b] {
+            let e = dr.get(&f).unwrap();
+            assert_eq!((e.name.as_str(), e.parent.as_str()), ("from-a", other.as_str()));
+        }
+        // Tampering and wrong key are rejected.
+        let mut bad = ua.clone();
+        bad[40] ^= 1;
+        assert!(b.apply_update(&bad).is_err());
+        assert!(drive().apply_update(&ua).is_err());
+    }
+
+    #[test]
+    fn device_state_and_recovery() {
+        let (d, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
+        let sealed = d.seal_state("local pass phrase", KdfParams::FAST).unwrap();
+        let sk = d.secret_key_display();
+        assert!(Drive::unlock(&sealed, "nope nope nope", &sk).is_err());
+        let again = Drive::unlock(&sealed, "local pass phrase", &sk).unwrap();
+        assert_eq!(again.account_id(), d.account_id());
+        let (r, devpub, cert) = Drive::recover(&reg.account_id, &reg.sealed_keyring, "a long passphrase", &sk).unwrap();
+        assert_eq!(r.account_id(), d.account_id());
+        assert_ne!(devpub, reg.device_pub);
+        let devpub: [u8; 32] = hex::decode(devpub).unwrap().try_into().unwrap();
+        assert!(verify_cert(&d.keyring.sign_pub(), &devpub, &cert).is_ok());
+        assert!(Drive::recover(&reg.account_id, &reg.sealed_keyring, "wrong wrong", &sk).is_err());
+        assert!(Drive::create_account("short", KdfParams::FAST).is_err());
+    }
+}

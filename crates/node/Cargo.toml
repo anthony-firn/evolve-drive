@@ -1,0 +1,24 @@
+[package]
+name = "evolve-drive-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Small storage node for Evolve Drive: stores ciphertext only"
+
+[dependencies]
+evolve-drive-core = { path = "../core" }
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "json", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "set-header", "timeout"] }
+tower = { version = "0.5", default-features = false, features = ["limit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+blake3 = "1"
+ed25519-dalek = "2"
+ureq = { version = "2", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

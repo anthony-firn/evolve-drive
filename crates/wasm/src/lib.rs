@@ -1,0 +1,418 @@
+//! wasm-bindgen bindings for the web app. Thin: JSON strings and byte arrays in and out.
+//! All network calls stay in JavaScript (web/app.js); this module never touches the network.
+
+use evolve_drive_core as core;
+use evolve_drive_core::keys::{KdfParams, Sealed};
+use wasm_bindgen::prelude::*;
+
+fn js<T>(r: core::Result<T>) -> Result<T, JsError> {
+    r.map_err(|e| JsError::new(&e.0))
+}
+fn json<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).expect("serializable")
+}
+fn opt(s: Option<String>) -> Option<String> {
+    s.filter(|s| !s.is_empty())
+}
+
+#[wasm_bindgen]
+pub struct Engine {
+    d: core::Drive,
+    registration: Option<core::Registration>,
+    recovered: Option<(String, String)>,
+}
+
+#[wasm_bindgen]
+pub struct Pairing {
+    n: core::NewDevice,
+}
+
+/// The existing device's side of a pairing between its answer and the new device's confirmation.
+#[wasm_bindgen]
+pub struct Approval {
+    a: core::Approval,
+}
+
+#[wasm_bindgen]
+pub struct Upload {
+    enc: Option<core::FileEncryptor>,
+    size: f64,
+}
+
+#[wasm_bindgen]
+pub struct Download {
+    r: core::FileReader,
+}
+
+/// What the node wants to see before it hands out the sealed keyring.
+#[wasm_bindgen(js_name = recoveryTokenFor)]
+pub fn recovery_token_for(secret_key: &str) -> Result<String, JsError> {
+    Ok(js(core::keys::SecretKey::parse(secret_key))?.recovery_token())
+}
+
+/// The public slot name inside a pairing code (also validates the code's shape).
+#[wasm_bindgen(js_name = pairNameplate)]
+pub fn pair_nameplate(code: &str) -> Result<String, JsError> {
+    js(core::pair::nameplate(code))
+}
+
+#[wasm_bindgen]
+impl Engine {
+    /// New account and first device. Argon2id with the default (64 MiB, 3 passes) cost.
+    #[wasm_bindgen(js_name = createAccount)]
+    pub fn create_account(passphrase: &str) -> Result<Engine, JsError> {
+        let (d, reg) = js(core::Drive::create_account(passphrase, KdfParams::DEFAULT))?;
+        Ok(Engine { d, registration: Some(reg), recovered: None })
+    }
+
+    #[wasm_bindgen(js_name = unlock)]
+    pub fn unlock(sealed_json: &str, passphrase: &str, secret_key: &str) -> Result<Engine, JsError> {
+        let sealed: Sealed = serde_json::from_str(sealed_json)?;
+        Ok(Engine { d: js(core::Drive::unlock(&sealed, passphrase, secret_key))?, registration: None, recovered: None })
+    }
+
+    /// Sign in with the Emergency Kit: the sealed keyring comes from the node.
+    pub fn recover(account_id: &str, sealed_keyring_json: &str, passphrase: &str, secret_key: &str) -> Result<Engine, JsError> {
+        let sealed: Sealed = serde_json::from_str(sealed_keyring_json)?;
+        let (d, dev, cert) = js(core::Drive::recover(account_id, &sealed, passphrase, secret_key))?;
+        Ok(Engine { d, registration: None, recovered: Some((dev, cert)) })
+    }
+
+    #[wasm_bindgen(js_name = registrationJson)]
+    pub fn registration_json(&self) -> Option<String> {
+        self.registration.as_ref().map(json)
+    }
+    /// `{device_pub, cert}` after `recover`.
+    #[wasm_bindgen(js_name = recoveredDeviceJson)]
+    pub fn recovered_device_json(&self) -> Option<String> {
+        self.recovered.as_ref().map(|(d, c)| json(&serde_json::json!({ "device_pub": d, "cert": c })))
+    }
+    #[wasm_bindgen(js_name = sealState)]
+    pub fn seal_state(&self, passphrase: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.seal_state(passphrase, KdfParams::DEFAULT))?))
+    }
+    #[wasm_bindgen(js_name = accountId)]
+    pub fn account_id(&self) -> String {
+        self.d.account_id()
+    }
+    #[wasm_bindgen(js_name = devicePub)]
+    pub fn device_pub(&self) -> String {
+        self.d.device_pub()
+    }
+    #[wasm_bindgen(js_name = secretKey)]
+    pub fn secret_key(&self) -> String {
+        self.d.secret_key_display()
+    }
+    #[wasm_bindgen(js_name = recoveryToken)]
+    pub fn recovery_token(&self) -> String {
+        self.d.recovery_token()
+    }
+
+    /// Request signature headers as JSON: `{account, device, time, sig}`.
+    pub fn sign(&self, method: &str, path: &str, body: &[u8], time_secs: f64) -> String {
+        let a = self.d.sign(method, path, body, time_secs as u64);
+        json(&serde_json::json!({ "account": a.account, "device": a.device, "time": a.time.to_string(), "sig": a.sig }))
+    }
+
+    // ---- tree ----
+    pub fn list(&self, parent: Option<String>) -> Result<String, JsError> {
+        Ok(json(&js(self.d.list(opt(parent).as_deref()))?))
+    }
+    pub fn get(&self, id: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.get(id))?))
+    }
+    pub fn mkdir(&self, parent: Option<String>, name: &str) -> Result<String, JsError> {
+        js(self.d.mkdir(opt(parent).as_deref(), name))
+    }
+    pub fn rename(&self, id: &str, name: &str) -> Result<(), JsError> {
+        js(self.d.rename(id, name))
+    }
+    #[wasm_bindgen(js_name = move)]
+    pub fn mv(&self, id: &str, parent: Option<String>) -> Result<(), JsError> {
+        js(self.d.mv(id, opt(parent).as_deref()))
+    }
+    pub fn remove(&self, id: &str) -> Result<(), JsError> {
+        js(self.d.delete(id))
+    }
+
+    // ---- files ----
+    #[wasm_bindgen(js_name = openFile)]
+    pub fn open_file(&self, manifest_id: &str, manifest_ct: &[u8]) -> Result<Download, JsError> {
+        Ok(Download { r: js(core::FileReader::open(self.d.read_key(), manifest_id, manifest_ct))? })
+    }
+
+    // ---- sync ----
+    #[wasm_bindgen(js_name = pendingBlobIds)]
+    pub fn pending_blob_ids(&self) -> Vec<String> {
+        self.d.pending_blob_ids()
+    }
+    #[wasm_bindgen(js_name = pendingBlob)]
+    pub fn pending_blob(&self, id: &str) -> Option<Vec<u8>> {
+        self.d.pending_blob(id).cloned()
+    }
+    #[wasm_bindgen(js_name = ackBlob)]
+    pub fn ack_blob(&mut self, id: &str) {
+        self.d.ack_blob(id)
+    }
+    #[wasm_bindgen(js_name = prepareUpdate)]
+    pub fn prepare_update(&mut self) -> Result<Option<Vec<u8>>, JsError> {
+        js(self.d.prepare_update())
+    }
+    #[wasm_bindgen(js_name = ackUpdate)]
+    pub fn ack_update(&mut self) {
+        self.d.ack_update()
+    }
+    #[wasm_bindgen(js_name = applyUpdate)]
+    pub fn apply_update(&mut self, ct: &[u8]) -> Result<(), JsError> {
+        js(self.d.apply_update(ct))
+    }
+    pub fn cursor(&self) -> f64 {
+        self.d.cursor as f64
+    }
+    #[wasm_bindgen(js_name = setCursor)]
+    pub fn set_cursor(&mut self, c: f64) {
+        self.d.cursor = c as u64;
+    }
+
+    // ---- spreadsheets (see core/src/sheet.rs). Cell positions are zero based. ----
+    #[wasm_bindgen(js_name = newSheet)]
+    pub fn new_sheet(&mut self, parent: Option<String>, name: &str) -> Result<String, JsError> {
+        js(self.d.new_sheet(opt(parent).as_deref(), name))
+    }
+    #[wasm_bindgen(js_name = prepareSheetUpdate)]
+    pub fn prepare_sheet_update(&mut self) -> Result<Option<Vec<u8>>, JsError> {
+        js(self.d.prepare_sheet_update())
+    }
+    #[wasm_bindgen(js_name = ackSheetUpdate)]
+    pub fn ack_sheet_update(&mut self) {
+        self.d.ack_sheet_update()
+    }
+    /// True once if the sheet changed through an update from another device.
+    #[wasm_bindgen(js_name = sheetChanged)]
+    pub fn sheet_changed(&mut self, id: &str) -> bool {
+        self.d.sheet(id).map(|s| s.take_changed()).unwrap_or(false)
+    }
+    #[wasm_bindgen(js_name = sheetTabs)]
+    pub fn sheet_tabs(&mut self, id: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.sheet(id))?.tabs()))
+    }
+    #[wasm_bindgen(js_name = sheetTabSize)]
+    pub fn sheet_tab_size(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
+        Ok(json(&js(js(self.d.sheet(id))?.tab_size(tab))?))
+    }
+    /// Cells of a window as JSON rows of `{d, i, f, k}`: shown text, input, format, kind.
+    #[wasm_bindgen(js_name = sheetView)]
+    pub fn sheet_view(&mut self, id: &str, tab: &str, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<String, JsError> {
+        Ok(json(&js(js(self.d.sheet(id))?.view(tab, r0 as usize, r1 as usize, c0 as usize, c1 as usize))?))
+    }
+    #[wasm_bindgen(js_name = sheetSet)]
+    pub fn sheet_set(&mut self, id: &str, tab: &str, row: u32, col: u32, text: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_cell(tab, row as usize, col as usize, text))
+    }
+    /// Pastes tab separated text with its top left corner at (row, col). Returns `{rows, cols}` pasted.
+    #[wasm_bindgen(js_name = sheetPaste)]
+    pub fn sheet_paste(&mut self, id: &str, tab: &str, row: u32, col: u32, tsv: &str, from_row: i32, from_col: i32) -> Result<String, JsError> {
+        let mut data = core::csv::parse(tsv, '\t');
+        if from_row >= 0 && from_col >= 0 {
+            // text copied inside this app: relative references move with the paste
+            let (dr, dc) = (row as i64 - from_row as i64, col as i64 - from_col as i64);
+            for t in data.iter_mut().flatten() {
+                *t = core::sheet::shift_formula(t, dr, dc);
+            }
+        }
+        let (rows, cols) = (data.len(), data.iter().map(|r| r.len()).max().unwrap_or(0));
+        js(js(self.d.sheet(id))?.set_cells(tab, row as usize, col as usize, &data))?;
+        Ok(json(&serde_json::json!({ "rows": rows, "cols": cols })))
+    }
+    #[wasm_bindgen(js_name = sheetCopy)]
+    pub fn sheet_copy(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.copy_text(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize))
+    }
+    #[wasm_bindgen(js_name = sheetClear)]
+    pub fn sheet_clear(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.clear_range(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize))
+    }
+    #[wasm_bindgen(js_name = sheetFormat)]
+    pub fn sheet_format(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, op: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.format_range(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize, op))
+    }
+    #[wasm_bindgen(js_name = sheetFill)]
+    pub fn sheet_fill(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, down: bool) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.fill(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize, down))
+    }
+    /// `axis` is "row" or "col".
+    #[wasm_bindgen(js_name = sheetInsert)]
+    pub fn sheet_insert(&mut self, id: &str, tab: &str, axis: &str, at: u32, n: u32) -> Result<(), JsError> {
+        let axis = js(core::sheet::Axis::parse(axis))?;
+        js(js(self.d.sheet(id))?.insert_lines(tab, axis, at as usize, n as usize))
+    }
+    #[wasm_bindgen(js_name = sheetDelete)]
+    pub fn sheet_delete(&mut self, id: &str, tab: &str, axis: &str, at: u32, n: u32) -> Result<(), JsError> {
+        let axis = js(core::sheet::Axis::parse(axis))?;
+        js(js(self.d.sheet(id))?.delete_lines(tab, axis, at as usize, n as usize))
+    }
+    #[wasm_bindgen(js_name = sheetEnsureSize)]
+    pub fn sheet_ensure_size(&mut self, id: &str, tab: &str, rows: u32, cols: u32) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.ensure_size(tab, rows as usize, cols as usize))
+    }
+    #[wasm_bindgen(js_name = sheetColWidth)]
+    pub fn sheet_col_width(&mut self, id: &str, tab: &str, col: u32, width: f64) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_col_width(tab, col as usize, width))
+    }
+    #[wasm_bindgen(js_name = sheetAddTab)]
+    pub fn sheet_add_tab(&mut self, id: &str, name: &str) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.add_tab(name))
+    }
+    #[wasm_bindgen(js_name = sheetRenameTab)]
+    pub fn sheet_rename_tab(&mut self, id: &str, tab: &str, name: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.rename_tab(tab, name))
+    }
+    #[wasm_bindgen(js_name = sheetDeleteTab)]
+    pub fn sheet_delete_tab(&mut self, id: &str, tab: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.delete_tab(tab))
+    }
+    #[wasm_bindgen(js_name = sheetUndo)]
+    pub fn sheet_undo(&mut self, id: &str) -> Result<bool, JsError> {
+        js(js(self.d.sheet(id))?.undo())
+    }
+    #[wasm_bindgen(js_name = sheetRedo)]
+    pub fn sheet_redo(&mut self, id: &str) -> Result<bool, JsError> {
+        js(js(self.d.sheet(id))?.redo())
+    }
+    /// `[canUndo, canRedo]`
+    #[wasm_bindgen(js_name = sheetUndoState)]
+    pub fn sheet_undo_state(&mut self, id: &str) -> Result<String, JsError> {
+        let s = js(self.d.sheet(id))?;
+        Ok(json(&[s.can_undo(), s.can_redo()]))
+    }
+    #[wasm_bindgen(js_name = sheetExportCsv)]
+    pub fn sheet_export_csv(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.export_csv(tab))
+    }
+    /// Imports CSV text into a new tab. Returns the tab id.
+    #[wasm_bindgen(js_name = sheetImportCsv)]
+    pub fn sheet_import_csv(&mut self, id: &str, name: &str, text: &str) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.import_csv(name, text))
+    }
+
+    /// Whether this build can read and write .xlsx files.
+    #[wasm_bindgen(js_name = hasXlsx)]
+    pub fn has_xlsx(&self) -> bool {
+        cfg!(feature = "xlsx")
+    }
+    /// Imports an .xlsx file as new tabs. Returns the tab ids as JSON.
+    #[cfg(feature = "xlsx")]
+    #[wasm_bindgen(js_name = sheetImportXlsx)]
+    pub fn sheet_import_xlsx(&mut self, id: &str, name: &str, bytes: &[u8]) -> Result<String, JsError> {
+        Ok(json(&js(js(self.d.sheet(id))?.import_xlsx(bytes, name))?))
+    }
+    #[cfg(feature = "xlsx")]
+    #[wasm_bindgen(js_name = sheetExportXlsx)]
+    pub fn sheet_export_xlsx(&mut self, id: &str) -> Result<Vec<u8>, JsError> {
+        js(js(self.d.sheet(id))?.export_xlsx())
+    }
+
+    // ---- pairing, approving side ----
+    /// Answers the new device's request. Seals nothing yet; call `completePairing` with its confirmation.
+    #[wasm_bindgen(js_name = beginPairing)]
+    pub fn begin_pairing(&self, code: &str, request_json: &str) -> Result<Approval, JsError> {
+        let req: core::PairRequest = serde_json::from_str(request_json)?;
+        Ok(Approval { a: js(self.d.begin_pairing(code, &req))? })
+    }
+    /// Checks the new device's confirmation and returns the grant JSON to post.
+    #[wasm_bindgen(js_name = completePairing)]
+    pub fn complete_pairing(&self, approval: &Approval, confirmation: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.complete_pairing(&approval.a, confirmation))?))
+    }
+}
+
+#[wasm_bindgen]
+impl Approval {
+    #[wasm_bindgen(js_name = responseJson)]
+    pub fn response_json(&self) -> String {
+        json(self.a.response())
+    }
+}
+
+#[wasm_bindgen]
+impl Pairing {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Pairing {
+        Pairing { n: core::NewDevice::begin() }
+    }
+    pub fn code(&self) -> String {
+        self.n.code()
+    }
+    pub fn nameplate(&self) -> String {
+        self.n.nameplate()
+    }
+    #[wasm_bindgen(js_name = ownerToken)]
+    pub fn owner_token(&self) -> String {
+        self.n.owner_token()
+    }
+    #[wasm_bindgen(js_name = requestJson)]
+    pub fn request_json(&self) -> String {
+        json(&self.n.request())
+    }
+    /// Checks the approver's answer. Throws if the code was wrong or anything was changed; otherwise
+    /// returns the confirmation to post.
+    pub fn confirm(&mut self, response_json: &str) -> Result<String, JsError> {
+        let r: core::PairResponse = serde_json::from_str(response_json)?;
+        js(self.n.confirm(&r))
+    }
+    /// Opens the grant (after `confirm`).
+    pub fn accept(&mut self, grant_json: &str) -> Result<Engine, JsError> {
+        let g: core::PairGrant = serde_json::from_str(grant_json)?;
+        Ok(Engine { d: js(self.n.accept(&g))?, registration: None, recovered: None })
+    }
+}
+
+impl Default for Pairing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl Upload {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Upload {
+        Upload { enc: Some(core::FileEncryptor::new()), size: 0.0 }
+    }
+    /// Encrypts one chunk (256 KiB, the last may be smaller) and queues it for upload.
+    pub fn push(&mut self, engine: &mut Engine, chunk: &[u8]) -> Result<(), JsError> {
+        let blob = js(self.enc.as_mut().ok_or_else(|| core::Error("upload finished".into())).and_then(|e| e.push(chunk)))?;
+        self.size += chunk.len() as f64;
+        engine.d.queue_blobs(vec![blob]);
+        Ok(())
+    }
+    /// Queues the manifest and adds the file to the tree. Returns the new node id.
+    pub fn finish(&mut self, engine: &mut Engine, parent: Option<String>, name: &str, mtime_ms: f64) -> Result<String, JsError> {
+        let enc = self.enc.take().ok_or_else(|| JsError::new("upload finished"))?;
+        let (mb, _) = js(enc.finish(engine.d.read_key()))?;
+        let mid = mb.id.clone();
+        engine.d.queue_blobs(vec![mb]);
+        js(engine.d.add_file(opt(parent).as_deref(), name, self.size as u64, mtime_ms as i64, &mid))
+    }
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl Download {
+    pub fn size(&self) -> f64 {
+        self.r.manifest.size as f64
+    }
+    #[wasm_bindgen(js_name = chunkIds)]
+    pub fn chunk_ids(&self) -> Vec<String> {
+        self.r.manifest.chunks.clone()
+    }
+    #[wasm_bindgen(js_name = decryptChunk)]
+    pub fn decrypt_chunk(&self, index: u32, ct: &[u8]) -> Result<Vec<u8>, JsError> {
+        js(self.r.decrypt_chunk(index as usize, ct))
+    }
+}

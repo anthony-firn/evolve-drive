@@ -1,0 +1,17 @@
+//! Evolve Drive core: account keys, device pairing, encrypted chunks and the folder-tree CRDT.
+//! Pure computation, no I/O, so it builds for native and `wasm32-unknown-unknown` alike.
+
+pub mod crypto;
+pub mod csv;
+pub mod drive;
+pub mod error;
+pub mod files;
+pub mod keys;
+pub mod pair;
+pub mod sheet;
+
+pub use drive::{Drive, Entry, Registration};
+pub use error::{Error, Result};
+pub use files::{Blob, FileEncryptor, FileReader, CHUNK};
+pub use keys::{KdfParams, RequestAuth, Sealed};
+pub use pair::{Approval, NewDevice, PairGrant, PairRequest, PairResponse};

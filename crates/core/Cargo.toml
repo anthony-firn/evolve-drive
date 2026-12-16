@@ -1,0 +1,31 @@
+[package]
+name = "evolve-drive-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Keys, encryption, chunking and the folder-tree CRDT for Evolve Drive"
+
+[dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+blake3 = { version = "1", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+getrandom = { version = "0.2", features = ["js"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = { version = "1", features = ["derive"] }
+loro = "1"
+ironcalc_base = "0.9.1"
+ironcalc = { version = "0.9.1", optional = true }
+# the same zip crate ironcalc parses with (one parser for the size check and the import)
+zip = { version = "9.0.5", default-features = false, features = ["deflate"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+spake2 = "0.4"
+
+[features]
+# xlsx import and export (adds the zip and XML code; see docs/DESIGN.md for the measured size)
+xlsx = ["dep:ironcalc", "dep:zip"]

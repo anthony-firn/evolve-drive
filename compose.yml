@@ -1,0 +1,35 @@
+# docker compose up -d                       the app and the node on http://localhost:8787 (this computer only)
+# docker compose logs evolve-drive           shows the setup code you type once when you create your drive
+# DOMAIN=drive.example.org docker compose --profile https up -d
+#                                            adds Caddy with automatic HTTPS for a public domain
+services:
+  evolve-drive:
+    build: .
+    restart: unless-stopped
+    environment:
+      # Optional. Empty: a random code is made on first start (see the log).
+      EVD_SETUP_CODE: ${EVD_SETUP_CODE:-}
+      # Optional. Web pages on other sites allowed to use this node, comma separated, e.g. https://www.evolvetech.dev
+      EVD_ORIGINS: ${EVD_ORIGINS:-}
+    volumes:
+      - evolve-drive-data:/data
+    ports:
+      - "127.0.0.1:8787:8787"
+
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on: [evolve-drive]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN to your node's public name}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+
+volumes:
+  evolve-drive-data:
+  caddy-data:

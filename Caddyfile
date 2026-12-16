@@ -1,0 +1,21 @@
+{
+	# slow clients cannot hold connections open
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 15s
+		}
+	}
+}
+
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy evolve-drive:8787
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	log {
+		output discard
+	}
+}

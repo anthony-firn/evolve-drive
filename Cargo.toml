@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/node", "crates/wasm"]
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The browser build (scripts/build-web.sh): smallest size; the page is loaded once and cached.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+
+# Tests run Argon2 and chacha in debug mode; keep them quick.
+[profile.dev.package."*"]
+opt-level = 2

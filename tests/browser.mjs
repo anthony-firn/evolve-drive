@@ -1,0 +1,632 @@
+// Headless browser test of the real page: two isolated browser contexts act as two devices.
+// Needs: google-chrome (or CHROME=path), a built web/pkg (scripts/build-web.sh) and the node binary
+// (cargo build -p evolve-drive-node). Run: node tests/browser.mjs
+// No dependencies: speaks the Chrome DevTools Protocol over Node's built-in WebSocket.
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from 'node:fs';
+import { join, resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const chromePath = process.env.CHROME || 'google-chrome';
+mkdirSync(join(root, 'target'), { recursive: true });
+const tmp = mkdtempSync(join(root, 'target', 'browser-test-'));
+const procs = [];
+const cleanup = () => { for (const p of procs) p.kill('SIGKILL'); try { rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* Chrome may still be writing; target/ is ignored */ } };
+process.on('exit', cleanup);
+
+const startOutput = (cmd, args, re, timeout = 20000) => new Promise((ok, fail) => {
+  const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  procs.push(p);
+  let buf = '';
+  const t = setTimeout(() => fail(new Error(`${cmd} did not start: ${buf}`)), timeout);
+  const on = (d) => { buf += d; const m = buf.match(re); if (m) { clearTimeout(t); ok({ p, m }); } };
+  p.stdout.on('data', on); p.stderr.on('data', on);
+  p.on('exit', (c) => fail(new Error(`${cmd} exited ${c}: ${buf}`)));
+});
+
+const SETUP = 'TEST-SETUP-CODE-0001';
+const nodeBin = join(root, 'target/debug/evolve-drive-node');
+const startNode = async (name, extra = []) => {
+  const { m } = await startOutput(nodeBin, ['--dir', join(tmp, name), '--bind', '127.0.0.1:0', '--setup-code', SETUP, ...extra], /listening on (http:\/\/127\.0\.0\.1:\d+)/);
+  return m[1];
+};
+// node 1 serves the web app (the production Content-Security-Policy comes from the node itself)
+const base = await startNode('node', ['--app', join(root, 'web')]);
+// node 3 also serves the app: the "this browser" device moves its drive there
+const base3 = await startNode('node3', ['--app', join(root, 'web')]);
+// "hosted" case: the app comes from a static file server with no node behind it (like evolvetech.dev),
+// the node is another origin that allows it with --origin. The static server sends the same CSP the node sends.
+const prodCsp = (await fetch(base + '/v1/health')).headers.get('content-security-policy');
+assert.ok(prodCsp && prodCsp.includes("require-trusted-types-for 'script'") && prodCsp.includes("trusted-types 'none'") && prodCsp.includes("default-src 'none'"), prodCsp);
+const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', json: 'application/json' };
+const webRoot = join(root, 'web');
+const staticServer = createServer((req, res) => {
+  const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '/index.html');
+  const file = resolve(webRoot, '.' + path);
+  if (!file.startsWith(webRoot + '/') || !existsSync(file)) { res.writeHead(404, { 'content-security-policy': prodCsp }); res.end('not found'); return; }
+  res.writeHead(200, { 'content-type': types[file.split('.').pop()] || 'application/octet-stream', 'content-security-policy': prodCsp });
+  res.end(readFileSync(file));
+});
+await new Promise((ok) => staticServer.listen(0, '127.0.0.1', ok));
+const hosted = `http://127.0.0.1:${staticServer.address().port}`;
+const base2 = await startNode('node2', ['--origin', hosted]);
+process.on('exit', () => staticServer.close());
+const { m: cm } = await startOutput(chromePath,
+  ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${join(tmp, 'chrome')}`, '--no-first-run', '--disable-gpu', '--disable-extensions', '--remote-debugging-address=127.0.0.1', 'about:blank'],
+  /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/\S+)/);
+
+// ---- minimal CDP client ----
+class Cdp {
+  constructor(url) { this.id = 0; this.pending = new Map(); this.ws = new WebSocket(url); this.ready = new Promise((r) => (this.ws.onopen = r));
+    this.listeners = []; this.ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.method) for (const l of this.listeners) l(d); const p = this.pending.get(d.id); if (p) { this.pending.delete(d.id); d.error ? p.reject(new Error(JSON.stringify(d.error))) : p.resolve(d.result); } }; }
+  send(method, params = {}, sessionId) { const id = ++this.id; this.ws.send(JSON.stringify({ id, method, params, sessionId })); return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject })); }
+}
+const cdp = new Cdp(cm[1]);
+await cdp.ready;
+const downloads = join(tmp, 'downloads');
+const SHIFT = 8, CTRL = 2;
+
+const devices = [];
+async function newDevice(name) {
+  const { browserContextId } = await cdp.send('Target.createBrowserContext');
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: join(downloads, name), browserContextId });
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const s = (m, p) => cdp.send(m, p, sessionId);
+  await s('Page.enable'); await s('Runtime.enable'); await s('DOM.enable'); await s('Log.enable');
+  const logs = [];
+  cdp.listeners.push((d) => {
+    if (d.sessionId !== sessionId) return;
+    if (d.method === 'Log.entryAdded' && ['error', 'warning'].includes(d.params.entry.level)) logs.push(`${d.params.entry.level}: ${d.params.entry.text} ${d.params.entry.url || ''}`);
+    if (d.method === 'Runtime.consoleAPICalled' && d.params.type === 'error') logs.push('console.error: ' + d.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
+    if (d.method === 'Runtime.exceptionThrown') logs.push('exception: ' + (d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text));
+  });
+  const dev = {
+    logs,
+    name,
+    async eval(expr) { const r = await s('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; },
+    async waitFor(expr, what, ms = 60000) { const t = Date.now(); for (;;) { const v = await dev.eval(`(() => { try { return ${expr}; } catch { return false; } })()`); if (v) return v; if (Date.now() - t > ms) throw new Error(`${name}: timed out waiting for ${what}. status="${await dev.eval('document.getElementById("status").textContent')}"`); await new Promise((r) => setTimeout(r, 150)); } },
+    click: (sel) => dev.eval(`document.querySelector(${JSON.stringify(sel)}).click()`),
+    async fill(sel, v) { await dev.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(v)}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`); },
+    text: (sel) => dev.eval(`document.querySelector(${JSON.stringify(sel)})?.textContent ?? null`),
+    async setFiles(sel, files) { const { root } = await s('DOM.getDocument'); const { nodeId } = await s('DOM.querySelector', { nodeId: root.nodeId, selector: sel }); await s('DOM.setFileInputFiles', { files, nodeId }); },
+    async open(url) { await s('Page.navigate', { url }); await dev.waitFor('document.readyState === "complete"', 'page load'); },
+    // real input events (keyboard and mouse) for the spreadsheet screen
+    async mouse(type, x, y, extra = {}) { await s('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...extra }); },
+    async clickAt(x, y, extra = {}) { await dev.mouse('mouseMoved', x, y); await dev.mouse('mousePressed', x, y, extra); await dev.mouse('mouseReleased', x, y, extra); },
+    async rclick(x, y) { await dev.mouse('mouseMoved', x, y); await dev.mouse('mousePressed', x, y, { button: 'right', buttons: 2 }); await dev.mouse('mouseReleased', x, y, { button: 'right', buttons: 0 }); },
+    async rclickSel(sel) { const p = await dev.eval(`(() => { const b = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`); await dev.rclick(p.x, p.y); },
+    async key(name, mods = 0) {
+      const codes = { Enter: 13, Tab: 9, Escape: 27, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Delete: 46, F2: 113, F10: 121, Backspace: 8 };
+      const vk = codes[name] ?? (/^[a-z0-9]$/i.test(name) ? name.toUpperCase().charCodeAt(0) : 0);
+      const text = name.length === 1 && !(mods & 6) ? name : undefined;
+      await s('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code: name.length === 1 ? 'Key' + name.toUpperCase() : name, windowsVirtualKeyCode: vk, modifiers: mods, text });
+      await s('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code: name.length === 1 ? 'Key' + name.toUpperCase() : name, windowsVirtualKeyCode: vk, modifiers: mods });
+    },
+    async type(str) {
+      if (str && (await dev.eval('document.activeElement.id')) === 'grid') { await dev.key(str[0]); str = str.slice(1); }
+      if (str) await s('Input.insertText', { text: str });
+    },
+    async shot(file) { const r = await s('Page.captureScreenshot', { format: 'png' }); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, Buffer.from(r.data, 'base64')); },
+    async view(w, h) { await s('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false }); await s('Emulation.setFocusEmulationEnabled', { enabled: true }); },
+  };
+  devices.push(dev);
+  return dev;
+}
+
+let failed = null;
+try {
+  const A = await newDevice('A');
+  const B = await newDevice('B');
+  // menu helpers: every menu is one component; items are found by id (or by text for the folder list)
+  const menuOpen = (d) => d.waitFor('document.querySelector(".menu")', 'a menu');
+  const menuGone = (d) => d.waitFor('!document.querySelector(".menu")', 'the menu to close');
+  const pick = async (d, id) => { await menuOpen(d); await d.click('#' + id); };
+  const pickText = (d, text) => d.eval(`[...document.querySelectorAll('.menu .mi')].find(b => b.textContent === ${JSON.stringify(text)}).click()`);
+  const askName = async (d, v) => { await d.waitFor('document.getElementById("ask-input")', 'name dialog'); await d.fill('#ask-input', v); await d.click('#ask-ok'); };
+
+  // fictional sample file: 600 KiB so it spans three chunks
+  const sample = Buffer.alloc(600 * 1024 + 123);
+  for (let i = 0; i < sample.length; i++) sample[i] = (i * 7 + (i >> 8)) & 255;
+  const samplePath = join(tmp, 'sample-report.bin');
+  writeFileSync(samplePath, sample);
+
+  const shots = process.env.SHOTS ? resolve(root, process.env.SHOTS) : null;
+  const connect = async (d, url, expectFilled) => {
+    await d.open(url + '/');
+    await d.waitFor('document.getElementById("btn-connect-node")', 'welcome screen');
+    await d.click('#btn-connect-node');
+    await d.waitFor('document.getElementById("node")', 'node screen');
+    return d;
+  };
+
+  // Welcome screen: two choices
+  await A.view(1000, 760);
+  await A.open(base + '/');
+  await A.waitFor('document.getElementById("btn-start-local") && document.getElementById("btn-connect-node")', 'welcome screen');
+  assert.match(await A.text('#btn-start-local'), /Start in this browser \(no setup\)/);
+  assert.match(await A.text('#btn-connect-node'), /Connect to your node/);
+  if (shots) await A.shot(join(shots, 'welcome.png'));
+
+  // Device A: connect to the node. Served by the node, so its address is filled in; a wrong setup code is refused.
+  await A.click('#btn-connect-node');
+  await A.waitFor(`document.getElementById("node").value === ${JSON.stringify(base)}`, 'node address filled in from the page origin');
+  if (shots) await A.shot(join(shots, 'connect-node.png'));
+  await A.fill('#pass', 'sample passphrase one');
+  await A.fill('#setup-code', 'WRONG-CODE');
+  await A.click('#btn-create');
+  await A.waitFor('document.getElementById("status").textContent.includes("wrong setup code")', 'wrong setup code refused');
+  await A.fill('#setup-code', SETUP.toLowerCase());
+  await A.click('#btn-create');
+  await A.waitFor('document.getElementById("kit-secret")', 'Emergency Kit');
+  const secret = await A.text('#kit-secret');
+  assert.match(secret, /^[A-Z2-7]{5}(-[A-Z2-7]{5}){4}-[A-Z2-7]$/);
+  await A.click('#kit-saved'); await A.click('#btn-kit-continue');
+  await A.waitFor('document.getElementById("file-input")', 'drive screen');
+
+  // The node holds one account: a second drive is refused with a clear message
+  { const X = await newDevice('X');
+    await connect(X, base);
+    await X.fill('#pass', 'another passphrase'); await X.fill('#setup-code', SETUP);
+    await X.click('#btn-create');
+    await X.waitFor('document.getElementById("status").textContent.includes("not accepting new drives")', 'closed node refused'); }
+
+  // Folder, upload, rename, move
+  await A.click('#btn-new'); await pick(A, 'mi-newfolder'); await askName(A, 'Sample Folder');
+  await A.waitFor('document.querySelector("#list .name")?.textContent === "Sample Folder"', 'folder row');
+  await A.setFiles('#file-input', [samplePath]);
+  await A.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "sample-report.bin")', 'uploaded file');
+  // rename from the row menu opened with the keyboard: Shift+F10, arrow down to Rename, Enter
+  await A.eval(`[...document.querySelectorAll('#list tr')].find(r => r.querySelector('.name').textContent === 'sample-report.bin').querySelector('.rowmenu').focus()`);
+  await A.key('F10', SHIFT); await menuOpen(A);
+  await A.key('ArrowDown'); await A.key('Enter');
+  await askName(A, 'renamed-report.bin');
+  await A.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "renamed-report.bin")', 'renamed file');
+  const folderId = await A.eval('document.querySelector("#list tr").dataset.id');
+  // move it into the folder from the right-click menu; Escape closes a menu
+  await A.rclickSel('#list tr[data-kind="file"] .nm');
+  await pick(A, 'mi-move'); await pickText(A, 'Sample Folder');
+  await A.waitFor('document.querySelectorAll("#list tr").length === 1', 'file moved into folder');
+
+  // Wrong code: the approver types a code that differs in the secret part. Both sides fail, nothing is shared.
+  { const D = await newDevice('D');
+    await D.view(1000, 760);
+    await connect(D, base);
+    await D.click('#btn-pair-new');
+    await D.waitFor('document.getElementById("pair-code")', 'pairing code on D');
+    const dcode = await D.text('#pair-code');
+    assert.match(dcode, /^[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$/);
+    const wrong = dcode.slice(0, -1) + (dcode.endsWith('A') ? 'B' : 'A');
+    await A.click('#btn-add-device');
+    await A.waitFor('document.getElementById("approve-code")', 'approve screen');
+    await A.fill('#approve-code', wrong); await A.click('#btn-approve-lookup');
+    await D.waitFor('document.getElementById("status").textContent.includes("did not match")', 'D refuses the wrong code');
+    await A.waitFor('document.getElementById("status").textContent.includes("did not accept the code")', 'A told the code failed');
+    assert.ok(await D.eval('!!document.getElementById("btn-connect-node") || !!document.getElementById("btn-create")'), 'D is back at the start');
+    assert.equal(await D.eval('Object.keys(localStorage).filter(k => k === "evd.sealedState").length'), 0, 'no keys stored on D');
+    if (shots) await D.shot(join(shots, 'pair-failed.png'));
+    // the burned slot cannot be answered again
+    const np = dcode.slice(0, 4);
+    assert.equal((await fetch(`${base}/v2/pair/${np}`)).status, 410, 'the slot is burned');
+    await A.eval(`[...document.querySelectorAll('button')].find(b => b.textContent === 'Back').click()`);
+    await A.waitFor('document.getElementById("btn-add-device")', 'back at the drive'); }
+
+  // Device B: pairs by code (PAKE, no digits to compare)
+  await B.view(1000, 760);
+  await connect(B, base);
+  await B.click('#btn-pair-new');
+  await B.waitFor('document.getElementById("pair-code")', 'pairing code');
+  const code = await B.text('#pair-code');
+  assert.match(code, /^[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$/);
+  if (shots) await B.shot(join(shots, 'pair-new-device.png'));
+  await A.click('#btn-add-device');
+  await A.waitFor('document.getElementById("approve-code")', 'approve screen');
+  await A.fill('#approve-code', code.toLowerCase());
+  if (shots) await A.shot(join(shots, 'pair-approve.png'));
+  await A.click('#btn-approve-lookup');
+  await B.waitFor('document.getElementById("pair-pass")', 'grant opened on B');
+  assert.equal(await B.eval('!!document.getElementById("pair-comparison")'), false, 'no digits to compare any more');
+  if (shots) await B.shot(join(shots, 'pair-paired.png'));
+  await B.fill('#pair-pass', 'device two passphrase'); await B.click('#btn-pair-confirm');
+  await B.waitFor('document.getElementById("file-input")', 'drive screen on B');
+  await A.waitFor('document.getElementById("btn-add-device") && document.getElementById("status").textContent.includes("Device added")', 'A finished approving');
+
+  // B sees the tree, opens the folder, downloads identical bytes
+  await B.waitFor('document.querySelector("#list .name")?.textContent === "Sample Folder"', 'folder on B');
+  await B.click('#list .name');
+  await B.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "renamed-report.bin")', 'renamed file on B');
+  await B.click('#list tr[data-kind="file"] .rowmenu'); await pick(B, 'mi-open');
+  const target = join(downloads, 'B', 'renamed-report.bin');
+  for (let i = 0; i < 100 && !existsSync(target); i++) await new Promise((r) => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(existsSync(target), `download missing; have ${existsSync(join(downloads, 'B')) ? readdirSync(join(downloads, 'B')) : 'none'}`);
+  assert.ok(readFileSync(target).equals(sample), 'downloaded bytes identical');
+
+  // B reloads and unlocks with its own passphrase
+  await B.open(base + '/');
+  await B.waitFor('document.getElementById("btn-unlock")', 'lock screen');
+  await B.fill('#pass', 'device two passphrase'); await B.click('#btn-unlock');
+  await B.waitFor('document.getElementById("file-input")', 'unlocked');
+  console.log('browser test: ok (node address and setup code, account, upload, rename, move, wrong-code pairing refused, PAKE pairing, download identical bytes, unlock)');
+
+  // ================= phase 2: the spreadsheet screen (Evolve Grid) =================
+  const cellSel = (r, c) => `#grid .c[data-r="${r}"][data-c="${c}"]`;
+  const cellText = (d, r, c) => d.eval(`document.querySelector('${cellSel(r, c)}')?.textContent ?? ''`);
+  const waitCell = (d, r, c, text, ms) => d.waitFor(`document.querySelector('${cellSel(r, c)}')?.textContent === ${JSON.stringify(text)}`, `cell ${r},${c} = ${text}`, ms);
+  // centre of a cell on screen, from the header cells (works after resizing and scrolling)
+  async function xy(d, r, c) {
+    return d.eval(`(() => { const ch = document.querySelector('.ch[data-col="${c}"]').getBoundingClientRect(); const rh = document.querySelector('.rh[data-row="${r}"]').getBoundingClientRect(); return { x: ch.left + ch.width / 2, y: rh.top + rh.height / 2 }; })()`);
+  }
+  const clickCell = async (d, r, c, extra = {}) => { const p = await xy(d, r, c); await d.clickAt(p.x, p.y, extra); };
+  const put = async (d, r, c, text) => { await clickCell(d, r, c); await d.type(text); await d.key('Enter'); };
+  const formulaBar = (d) => d.eval('document.getElementById("formula").value');
+  const tabNames = (d) => d.eval('[...document.querySelectorAll("#tabs .tab:not(.tabadd)")].map(t => t.textContent.replace(/[\\u00d7]|Delete\\?/g, ""))');
+
+  // both devices poll quickly from now on
+  for (const [d, pw] of [[A, 'sample passphrase one'], [B, 'device two passphrase']]) {
+    await d.eval(`localStorage.setItem('evd.pollMs', '400')`);
+    await d.open(base + '/');
+    await d.waitFor('document.getElementById("btn-unlock")', 'lock screen');
+    await d.fill('#pass', pw); await d.click('#btn-unlock');
+    await d.waitFor('document.getElementById("file-input")', 'unlocked');
+    await d.view(1280, 800);
+  }
+
+  // A creates a spreadsheet in the drive
+  await A.click('#btn-new'); await pick(A, 'mi-newsheet'); await askName(A, 'Sample Budget');
+  await A.waitFor('document.getElementById("vp")', 'grid');
+  assert.equal(await A.text('#sheet-title'), 'Sample Budget');
+  assert.equal(await A.text('.brand'), 'Evolve Grid');
+  assert.deepEqual(await tabNames(A), ['Sheet1']);
+
+  // typing, Tab, Enter, formulas
+  await clickCell(A, 0, 0);
+  await A.type('Item'); await A.key('Tab'); await A.type('Qty'); await A.key('Tab'); await A.type('Price'); await A.key('Tab'); await A.type('Total'); await A.key('Enter');
+  const rows = [['Tea', '3', '4.5', '=B2*C2'], ['Rice', '2', '3.25', '=B3*C3'], ['Salt', '10', '0.8', '=B4*C4']];
+  for (let i = 0; i < rows.length; i++) for (let j = 0; j < 4; j++) await put(A, i + 1, j, rows[i][j]);
+  await put(A, 4, 0, 'Total'); await put(A, 4, 3, '=SUM(D2:D4)');
+  await waitCell(A, 4, 3, '28');
+  assert.equal(await cellText(A, 1, 3), '13.5');
+  await clickCell(A, 4, 3);
+  assert.equal(await formulaBar(A), '=SUM(D2:D4)');
+  assert.equal(await A.text('#cellname'), 'D5');
+  // F2 edits in place, Esc cancels
+  await A.key('F2'); await A.type('9'); await A.key('Escape');
+  assert.equal(await formulaBar(A), '=SUM(D2:D4)');
+  assert.equal(await cellText(A, 4, 3), '28');
+  // arrows move, Delete clears, undo and redo
+  await clickCell(A, 1, 1);
+  await A.key('ArrowDown'); await A.key('ArrowUp');
+  assert.equal(await A.text('#cellname'), 'B2');
+  await A.key('Delete');
+  await waitCell(A, 1, 3, '0');
+  await A.key('z', CTRL);
+  await waitCell(A, 1, 3, '13.5');
+  await A.key('y', CTRL);
+  await waitCell(A, 1, 3, '0');
+  await A.key('z', CTRL);
+  await waitCell(A, 1, 3, '13.5');
+
+  // range selection by dragging and with shift, bold, number format
+  { const p = await xy(A, 1, 1), q = await xy(A, 2, 2);
+    await A.mouse('mousePressed', p.x, p.y); await A.mouse('mouseMoved', q.x, q.y); await A.mouse('mouseReleased', q.x, q.y);
+    const r = await A.eval(`(() => { const b = document.querySelector('.selrect').style; return [b.width, b.height]; })()`);
+    assert.deepEqual(r, ['200px', '48px'], 'dragged selection covers B2:C3'); }
+  await A.key('b', CTRL);
+  await A.waitFor('document.querySelectorAll("#grid .c.bold").length === 4', 'bold on the 4 filled cells of B2:C3');
+  await clickCell(A, 1, 3); await clickCell(A, 4, 3, { modifiers: SHIFT });
+  await A.eval(`(() => { const s = document.getElementById('fmt-select'); s.value = 'cur'; s.dispatchEvent(new Event('change')); })()`);
+  await waitCell(A, 4, 3, '$28.00');
+  assert.equal(await cellText(A, 1, 3), '$13.50');
+
+  // copy and paste as TSV; formulas keep working when pasted elsewhere
+  await clickCell(A, 0, 0); await clickCell(A, 1, 3, { modifiers: SHIFT });
+  const tsv = await A.eval(`(() => { const dt = new DataTransfer(); const ev = new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }); document.getElementById('grid').dispatchEvent(ev); return dt.getData('text/plain'); })()`);
+  assert.equal(tsv, 'Item\tQty\tPrice\tTotal\nTea\t3\t4.5\t=B2*C2\n');
+  await clickCell(A, 7, 0);
+  await A.eval(`(() => { const dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(tsv)}); document.getElementById('grid').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
+  await waitCell(A, 8, 3, '13.5');
+  await clickCell(A, 8, 3);
+  assert.equal(await formulaBar(A), '=B9*C9', 'relative references move with a paste inside the app');
+  // text from outside is pasted as is
+  await clickCell(A, 10, 0);
+  await A.eval(`(() => { const dt = new DataTransfer(); dt.setData('text/plain', 'x\\ty\\n1\\t2'); document.getElementById('grid').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
+  await waitCell(A, 11, 1, '2');
+
+  // insert a row above row 3: the total's range follows, and so does the total
+  await clickCell(A, 0, 0);
+  const rclickCell = async (d, r, c) => { const p = await xy(d, r, c); await d.rclick(p.x, p.y); };
+  await rclickCell(A, 2, 0); // right-click selects the cell under the pointer first
+  await menuOpen(A);
+  assert.equal(await A.text('#cellname'), 'A3');
+  if (shots) await A.shot(join(shots, 'grid-menu.png'));
+  await pick(A, 'mi-row-above');
+  await waitCell(A, 5, 0, 'Total');
+  await clickCell(A, 5, 3);
+  assert.equal(await formulaBar(A), '=SUM(D2:D5)');
+  assert.equal(await cellText(A, 5, 3), '$28.00');
+  // delete that row again: the range shrinks back
+  await clickCell(A, 2, 0);
+  await A.key('F10', SHIFT); await pick(A, 'mi-row-del'); // the same menu from the keyboard
+  await waitCell(A, 4, 0, 'Total');
+  await clickCell(A, 4, 3);
+  assert.equal(await formulaBar(A), '=SUM(D2:D4)');
+  // insert a column left of B: the formula in D2 moves to E2 and still reads the quantity and price
+  await clickCell(A, 1, 1); await A.key('ContextMenu'); await pick(A, 'mi-col-left');
+  await waitCell(A, 1, 4, '$13.50');
+  await clickCell(A, 1, 4);
+  assert.equal(await formulaBar(A), '=C2*D2');
+  await A.rclickSel('.ch[data-col="1"]'); // column header menu
+  await pick(A, 'mi-col-del');
+  await waitCell(A, 1, 3, '$13.50'); // the (empty) inserted column is gone again
+
+  // column width: drag the border of column A
+  { const r = await A.eval(`(() => { const b = document.querySelector('.ch[data-col="0"]').getBoundingClientRect(); return { x: b.right - 2, y: b.top + 10 }; })()`);
+    await A.mouse('mouseMoved', r.x, r.y); await A.mouse('mousePressed', r.x, r.y); await A.mouse('mouseMoved', r.x + 60, r.y); await A.mouse('mouseReleased', r.x + 60, r.y);
+    await A.waitFor(`document.querySelector('${cellSel(0, 0)}').style.width === '160px'`, 'column A is 160px wide'); }
+
+  // tabs: add, rename (references follow), delete
+  await A.click('#btn-addtab');
+  await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 2', 'second tab');
+  assert.deepEqual(await tabNames(A), ['Sheet1', 'Sheet2']);
+  await clickCell(A, 0, 0); await A.type('=Sheet1!D5*2'); await A.key('Enter');
+  await waitCell(A, 0, 0, '56');
+  await A.click('#tabs .tab[aria-selected="false"]'); // back to Sheet1
+  await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Sheet1")', 'Sheet1 active');
+  await A.rclickSel('#tabs .tab.active'); await pick(A, 'mi-tab-rename');
+  await A.waitFor('document.querySelector(".tab-rename")', 'rename box');
+  await A.eval(`(() => { const i = document.querySelector('.tab-rename'); i.value = 'Budget'; })()`);
+  await A.key('Enter');
+  await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'renamed tab');
+  await A.click('#tabs .tab[aria-selected="false"]');
+  await clickCell(A, 0, 0);
+  assert.equal(await formulaBar(A), '=Budget!D5*2', 'the reference follows the rename');
+  await A.click('#btn-addtab');
+  await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 3', 'third tab');
+  await A.click('.tabdel'); // first click arms it
+  await A.waitFor('document.querySelector(".tabdel")?.textContent === "Delete?"', 'armed');
+  await A.click('.tabdel');
+  await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 2', 'third tab deleted');
+  await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'back on Budget');
+  await clickCell(A, 1, 3);
+  await clickCell(A, 1, 1); await clickCell(A, 3, 3, { modifiers: SHIFT });
+  if (shots) await A.shot(join(shots, 'grid-sheet.png'));
+
+  // text that would run as a formula in another program is marked in the CSV (not on the clipboard)
+  await put(A, 20, 0, '@evil');
+
+  // CSV export, then import into a new tab: values round-trip
+  await A.click('#btn-file'); await pick(A, 'btn-csv-export');
+  const csvA = join(downloads, 'A', 'Sample Budget - Budget.csv');
+  for (let i = 0; i < 100 && !existsSync(csvA); i++) await new Promise((r) => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(existsSync(csvA), `csv missing; have ${existsSync(join(downloads, 'A')) ? readdirSync(join(downloads, 'A')) : 'none'}`);
+  const csvText = readFileSync(csvA, 'utf8');
+  assert.ok(csvText.startsWith('Item,Qty,Price,Total\nTea,3,4.5,13.5\nRice,2,3.25,6.5\nSalt,10,0.8,8\nTotal,,,28\n'), csvText);
+  assert.ok(csvText.includes("\n'@evil,"), 'a cell starting with @ is exported as text');
+  await A.setFiles('#csv-input', [csvA]);
+  await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 3', 'imported tab');
+  await waitCell(A, 4, 3, '28');
+  await A.click('#btn-file'); await pick(A, 'btn-csv-export');
+  const csvB = join(downloads, 'A', 'Sample Budget - Sample Budget - Budget.csv');
+  for (let i = 0; i < 100 && !existsSync(csvB); i++) await new Promise((r) => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.ok(existsSync(csvB), 'second csv exported');
+  assert.equal(readFileSync(csvB, 'utf8'), csvText, 'export, import and export again gives the same CSV');
+
+  // xlsx (only in builds with the `xlsx` feature): export everything, import it again as new tabs
+  await A.click('#btn-file'); await menuOpen(A);
+  const hasXlsx = await A.eval('!!document.getElementById("btn-xlsx-export")');
+  if (hasXlsx) {
+    await A.click('#btn-xlsx-export');
+    const xl = join(downloads, 'A', 'Sample Budget.xlsx');
+    for (let i = 0; i < 100 && !existsSync(xl); i++) await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(existsSync(xl), 'xlsx exported');
+    assert.equal(readFileSync(xl).subarray(0, 2).toString(), 'PK', 'an xlsx file is a zip');
+    await A.setFiles('#xlsx-input', [xl]);
+    await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 6', 'imported xlsx tabs');
+    await waitCell(A, 4, 3, '28');
+    await clickCell(A, 4, 3);
+    assert.equal(await formulaBar(A), '=SUM(D2:D4)', 'formulas survive an xlsx round trip');
+    console.log('  xlsx export and import: ok');
+  } else { await A.key('Escape'); }
+  await menuGone(A);
+
+  // hostile files are refused before anything is decompressed (xlsx is a zip; the directory is read first)
+  const forgeZip = (entries, size) => {
+    const names = [...Array(entries)].map((_, i) => Buffer.from(`xl/part${i}.xml`));
+    const parts = names.map((n) => { const h = Buffer.alloc(46); h.writeUInt32LE(0x02014b50, 0); h.writeUInt32LE(size, 24); h.writeUInt16LE(n.length, 28); return Buffer.concat([h, n]); });
+    const cd = Buffer.concat(parts); const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(entries, 8); eocd.writeUInt16LE(entries, 10); eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(0, 16);
+    return Buffer.concat([cd, eocd]);
+  };
+  if (hasXlsx) {
+    const tabsNow = await A.eval('document.querySelectorAll("#tabs .tab:not(.tabadd)").length');
+    for (const [name, buf, msg] of [['many.xlsx', forgeZip(501, 10), 'parts'], ['inflate.xlsx', forgeZip(3, 60e6), 'expand'], ['junk.xlsx', Buffer.from('not a zip at all, just text'), 'not a valid xlsx']]) {
+      const f = join(tmp, name); writeFileSync(f, buf);
+      await A.setFiles('#xlsx-input', [f]);
+      await A.waitFor(`document.getElementById("status").textContent.includes(${JSON.stringify(msg)}) && document.getElementById("status").className === "error"`, `${name} refused`);
+      assert.match(await A.text('#status'), /cannot be imported/);
+    }
+    // the reviewer's parser-differential file: a decoy directory (small sizes) where the end record points, and the
+    // real one (declares 4 GB) right before the end record. The JS first pass reads the decoy and lets it through;
+    // the Rust check reads it with the zip parser that does the import and refuses.
+    { const name = Buffer.from('xl/workbook.xml');
+      const cdRec = (declared) => { const h = Buffer.alloc(46); h.writeUInt32LE(0x02014b50, 0); h.writeUInt32LE(4, 20); h.writeUInt32LE(declared, 24); h.writeUInt16LE(name.length, 28); return Buffer.concat([h, name]); };
+      const decoy = cdRec(10), real = cdRec(0xF0000000);
+      const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt32LE(4, 18); lh.writeUInt32LE(4, 22); lh.writeUInt16LE(name.length, 26);
+      const body = Buffer.concat([Buffer.alloc(decoy.length), lh, name, Buffer.from('<a/>')]);
+      const eocd = Buffer.alloc(22); eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10); eocd.writeUInt32LE(real.length, 12); eocd.writeUInt32LE(body.length, 16);
+      const f = join(tmp, 'decoy.xlsx'); writeFileSync(f, Buffer.concat([body, decoy, real, eocd]));
+      await A.setFiles('#xlsx-input', [f]);
+      await A.waitFor('document.getElementById("status").textContent.includes("would expand to more than") && document.getElementById("status").className === "error"', 'decoy-directory xlsx refused by the Rust check'); }
+    assert.equal(await A.eval('document.querySelectorAll("#tabs .tab:not(.tabadd)").length'), tabsNow, 'no tab was added by hostile files');
+  }
+  { const f = join(tmp, 'huge.csv'); writeFileSync(f, '1,'.repeat(2_100_000) + '\n');
+    await A.setFiles('#csv-input', [f]);
+    await A.waitFor('document.getElementById("status").textContent.includes("the limit is 2,000,000")', 'huge CSV refused'); }
+
+  // 10,000 rows: the page only holds the cells on screen, and scrolling shows the end
+  { let big = 'n,label\n'; for (let i = 1; i <= 10000; i++) big += `${i},row ${i}\n`;
+    big += 'total,=SUM(A2:A10001)\n';
+    const bigPath = join(tmp, 'big-sample.csv'); writeFileSync(bigPath, big);
+    const tabsBefore = await A.eval('document.querySelectorAll("#tabs .tab:not(.tabadd)").length');
+    await A.setFiles('#csv-input', [bigPath]);
+    await A.waitFor(`document.querySelectorAll("#tabs .tab:not(.tabadd)").length === ${tabsBefore + 1}`, 'big tab', 120000);
+    assert.ok(Number(await A.eval('document.getElementById("grid").dataset.rendered')) < 400, 'only visible cells are drawn');
+    const t0 = Date.now();
+    await A.eval(`document.getElementById('grid').scrollTop = 10001 * 24 - 300`);
+    await waitCell(A, 10001, 0, 'total');
+    assert.equal(await cellText(A, 10001, 1), '50005000');
+    assert.ok(Number(await A.eval('document.querySelectorAll("#grid .c").length')) < 400, 'few cells in the page after scrolling');
+    console.log(`  10,000 rows: scrolled to the end and drew in ${Date.now() - t0} ms`);
+    // a burst of scroll positions stays responsive
+    const t1 = Date.now();
+    for (let i = 0; i < 40; i++) { await A.eval(`document.getElementById('grid').scrollTop = ${i * 5000}`); await A.waitFor(`document.querySelector('#grid .rh')?.dataset.row === String(Math.floor(${i * 5000} / 24))`, 'scroll render', 5000); }
+    console.log(`  40 scroll jumps: ${Date.now() - t1} ms`); }
+
+  // second device: opens the same sheet and sees the first device's cells
+  await B.waitFor('[...document.querySelectorAll("#list .sheet-link")].some(e => e.textContent === "Sample Budget")', 'sheet shows in the drive list on B', 30000);
+  if (shots) await B.shot(join(shots, 'drive-list.png'));
+  await B.rclickSel('#list .sheet-link'); await menuOpen(B);
+  if (shots) await B.shot(join(shots, 'drive-menu.png'));
+  await B.key('Escape'); await menuGone(B);
+  // right-click on empty space offers the New items
+  await B.rclickSel('#listwrap'); await menuOpen(B);
+  assert.ok(await B.eval('!!document.getElementById("mi-newfolder") && !!document.getElementById("mi-upload") && !document.getElementById("mi-rename")'));
+  await B.key('Escape'); await menuGone(B);
+  await B.eval(`[...document.querySelectorAll('#list .sheet-link')].find(e => e.textContent === 'Sample Budget').click()`);
+  await B.waitFor('document.getElementById("vp")', 'grid on B');
+  await B.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length >= 3', 'tabs on B', 60000);
+  await B.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'Budget tab on B');
+  await waitCell(B, 4, 3, '$28.00');
+  // edits travel both ways within the poll
+  await clickCell(B, 1, 1); await B.type('7'); await B.key('Enter');
+  await A.eval(`document.querySelector('#tabs .tab').click()`);
+  await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'Budget tab on A');
+  await waitCell(A, 1, 3, '$31.50', 20000); // 7 * 4.5
+  await put(A, 6, 6, 'from A');
+  await waitCell(B, 6, 6, 'from A', 20000);
+  if (shots) await B.shot(join(shots, 'grid-second-device.png'));
+  assert.equal(await B.eval('document.querySelector(".brand").textContent'), 'Evolve Grid');
+  await B.click('#btn-back');
+  await B.waitFor('document.querySelector("#list .sheet-link")', 'back to the drive list');
+
+  console.log('browser test: spreadsheet ok (create, type, formulas, undo, selection, bold and formats, TSV copy and paste, insert and delete rows and columns, column width, tabs, CSV round trip, 10,000 rows, two devices)');
+
+  // ================= this browser only, then "Move to a node" =================
+  { const L = await newDevice('L');
+    await L.view(1000, 760);
+    await L.open(base3 + '/');
+    await L.waitFor('document.getElementById("btn-start-local")', 'welcome');
+    await L.click('#btn-start-local');
+    await L.waitFor('document.getElementById("btn-create-local")', 'local screen');
+    if (shots) await L.shot(join(shots, 'start-local.png'));
+    await L.fill('#pass', 'short'); await L.click('#btn-create-local');
+    await L.waitFor('document.getElementById("status").textContent.includes("at least 8")', 'short passphrase refused');
+    await L.fill('#pass', 'local passphrase one'); await L.click('#btn-create-local');
+    await L.waitFor('document.getElementById("kit-secret")', 'kit (local)');
+    await L.click('#kit-saved'); await L.click('#btn-kit-continue');
+    await L.waitFor('document.getElementById("file-input")', 'local drive');
+    assert.equal(await L.eval('!!document.getElementById("btn-add-device")'), false, 'no pairing in this-browser mode');
+    assert.match(await L.text('#local-note'), /through a node/);
+    await L.click('#btn-new'); await pick(L, 'mi-newfolder'); await askName(L, 'Local Folder');
+    await L.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Local Folder")', 'folder (local)');
+    await L.setFiles('#file-input', [samplePath]);
+    await L.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "sample-report.bin")', 'upload (local)');
+    await L.click('#btn-new'); await pick(L, 'mi-newsheet'); await askName(L, 'Local Sheet');
+    await L.waitFor('document.getElementById("vp")', 'grid (local)');
+    await clickCell(L, 0, 0); await L.type('kept'); await L.key('Enter');
+    await waitCell(L, 0, 0, 'kept');
+    await L.click('#btn-back'); await L.waitFor('document.querySelector("#list .sheet-link")', 'list');
+    assert.equal(await L.eval('Object.keys(localStorage).includes("evd.sealedState") && localStorage.getItem("evd.mode")'), 'local');
+    // nothing went to a node: node3 has no account yet
+    assert.equal((await (await fetch(base3 + '/v1/health')).json()).registration, 'setup-code');
+    // reload: unlock from the browser's own storage
+    await L.open(base3 + '/');
+    await L.waitFor('document.getElementById("btn-unlock")', 'lock screen (local)');
+    await L.fill('#pass', 'local passphrase one'); await L.click('#btn-unlock');
+    await L.waitFor('document.getElementById("file-input")', 'unlocked (local)');
+    await L.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "sample-report.bin")', 'file survives reload');
+    // move to the node that served this page
+    await L.click('#btn-move');
+    await L.waitFor(`document.getElementById("node").value === ${JSON.stringify(base3)}`, 'node address filled in');
+    if (shots) await L.shot(join(shots, 'move-to-node.png'));
+    await L.fill('#setup-code', 'WRONG'); await L.click('#btn-move-go');
+    await L.waitFor('document.getElementById("status").textContent.includes("wrong setup code")', 'wrong code on move');
+    // the connection fails halfway (after the account was created): the move stops, the browser copy stays in charge
+    await L.eval(`window.__realFetch = window.fetch; window.fetch = (u, o) => (o && o.method === 'POST' && String(u).includes('/updates')) ? Promise.reject(new TypeError('simulated network failure')) : window.__realFetch(u, o);`);
+    await L.fill('#setup-code', SETUP); await L.click('#btn-move-go');
+    await L.waitFor('document.getElementById("status").className === "error" && document.getElementById("status").textContent.includes("simulated")', 'move interrupted');
+    assert.equal(await L.eval('localStorage.getItem("evd.mode")'), 'local', 'still in this-browser mode after a failed move');
+    assert.equal((await (await fetch(base3 + '/v1/health')).json()).registration, 'closed', 'the account is already on the node');
+    // retry: the account exists (409), the same device resumes and finishes
+    await L.eval('window.fetch = window.__realFetch');
+    await L.click('#btn-move-go');
+    await L.waitFor('document.getElementById("btn-add-device") && document.getElementById("status").textContent.includes("Moved")', 'moved');
+    assert.equal(await L.eval('localStorage.getItem("evd.mode")'), 'node');
+    // from here on the data comes from the node: reload, unlock, download identical bytes
+    await L.open(base3 + '/');
+    await L.waitFor('document.getElementById("btn-unlock")', 'lock screen (node)');
+    assert.match(await L.text('code'), /127\.0\.0\.1/);
+    await L.fill('#pass', 'local passphrase one'); await L.click('#btn-unlock');
+    await L.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "sample-report.bin")', 'file on the node');
+    await L.click('#list tr[data-kind="file"] .rowmenu'); await pick(L, 'mi-open');
+    const lt = join(downloads, 'L', 'sample-report.bin');
+    for (let i = 0; i < 100 && !existsSync(lt); i++) await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(existsSync(lt) && readFileSync(lt).equals(sample), 'bytes identical after the move');
+    await L.eval(`[...document.querySelectorAll('#list .sheet-link')].find(e => e.textContent === 'Local Sheet').click()`);
+    await L.waitFor('document.getElementById("vp")', 'sheet after move');
+    await waitCell(L, 0, 0, 'kept');
+    console.log('browser test: this-browser mode ok (create, no pairing, reload, move to a node, identical bytes and sheet from the node)'); }
+
+  // ================= hosted page (static origin) talking to a node on another origin =================
+  { const H = await newDevice('H');
+    await H.view(1000, 760);
+    await H.open(hosted + '/');
+    await H.waitFor('document.getElementById("btn-connect-node")', 'welcome (hosted)');
+    await H.click('#btn-connect-node');
+    await H.waitFor('document.getElementById("node")', 'node screen (hosted)');
+    await new Promise((r) => setTimeout(r, 1500)); // the page's own origin is probed; no node answers there
+    assert.equal(await H.eval('document.getElementById("node").value'), '', 'no node here: the address stays empty');
+    await H.fill('#pass', 'hosted passphrase one'); await H.fill('#setup-code', SETUP);
+    await H.fill('#node', ''); await H.click('#btn-create');
+    await H.waitFor('document.getElementById("status").textContent.includes("Enter the address")', 'empty address refused');
+    await H.fill('#node', 'http://example.com'); await H.click('#btn-create');
+    await H.waitFor('document.getElementById("status").textContent.includes("http://localhost")', 'plain http to another machine refused');
+    await H.fill('#node', base2); await H.click('#btn-create');
+    await H.waitFor('document.getElementById("kit-secret")', 'account on a node of another origin (CORS via --origin)');
+    await H.click('#kit-saved'); await H.click('#btn-kit-continue');
+    await H.waitFor('document.getElementById("file-input")', 'drive (hosted)');
+    await H.click('#btn-new'); await pick(H, 'mi-newfolder'); await askName(H, 'Hosted Folder');
+    await H.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Hosted Folder")', 'folder (hosted)');
+    // a node that does not list this page's origin cannot be used from it
+    await H.click('#btn-lock'); await H.waitFor('document.getElementById("btn-forget")', 'lock (hosted)');
+    console.log('browser test: hosted page ok (empty address, https/localhost rule, cross-origin node via --origin)'); }
+
+  // "Remove this device" removes this app's keys only
+  await B.open(base + '/');
+  await B.waitFor('document.getElementById("btn-forget")', 'lock screen');
+  await B.eval(`localStorage.setItem('other.tool', 'keep me'); window.confirm = (m) => { window.__confirmText = m; return true; };`);
+  await B.click('#btn-forget');
+  await B.waitFor('document.getElementById("btn-start-local")', 'welcome after removing');
+  assert.equal(await B.eval(`localStorage.getItem('other.tool')`), 'keep me', 'other tools on this origin keep their data');
+  assert.deepEqual(await B.eval(`Object.keys(localStorage).filter((k) => k.startsWith('evd.') && k !== 'evd.pollMs')`), []);
+  assert.match(await B.eval('window.__confirmText'), /compromised/);
+
+  // the production policy (default-src 'none', Trusted Types required) produced no violations anywhere
+  const all = devices.flatMap((d) => d.logs.map((l) => `${d.name}: ${l}`));
+  const policy = all.filter((l) => /Content.Security.Policy|Trusted ?Type|TrustedHTML|TrustedScript|require-trusted-types|Refused to/i.test(l));
+  if (process.env.VERBOSE) console.log(all.join('\n'));
+  assert.deepEqual(policy, [], 'CSP or Trusted Types violations');
+  console.log(`  console under the production CSP: 0 CSP or Trusted Types errors (${all.length} other error lines, all expected: refused requests and the app's own error messages)`);
+
+} catch (e) { failed = e; }
+cleanup();
+if (failed) { console.error('browser test FAILED:', failed.message); process.exit(1); }
+process.exit(0);

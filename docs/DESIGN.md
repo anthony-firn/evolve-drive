@@ -1,0 +1,261 @@
+# Evolve Drive design
+
+Phase 1 of a personal encrypted drive, with the spreadsheet screen of phase 2 described below. It is built from the ideas in the sibling project Evolve Health
+(sealed keyring, signed storage nodes, padded ciphertext, mergeable logs) and rewritten in Rust so the same
+core runs natively and in the browser as WebAssembly. Spreadsheets (phase 2) are one more document
+type inside the drive, on the same keys, sync and node. This is a hobby project and has had no independent
+security review.
+
+## Threat model
+
+The storage node and anyone who copies its disk or watches its traffic see:
+
+- account and device public keys, the sealed keyring (useless without the passphrase and the Secret Key);
+- opaque blobs and updates, with their **size bucket** (powers of two up to 1 MiB, then 1 MiB steps; chunks of
+  big files are all 256 KiB), their number, and when and from which device they arrive.
+
+They do not see file contents, file names, folder names, the tree shape, or the number of files in a folder.
+They can delete or withhold data (denial of service) and can serve old data (rollback) but cannot alter it
+undetected: blobs are named by their hash and every update is authenticated.
+
+Not covered: a compromised device or browser; someone who has your passphrase and the Secret Key; the web
+page's own code, which comes from whoever serves it (serve it yourself or pin a release); traffic analysis
+beyond sizes and timing; a revoked device that already holds the drive key (see Limits).
+
+## Keys
+
+- **Secret Key**: 128 random bits shown on the Emergency Kit. **Passphrase**: chosen by you.
+- Argon2id (64 MiB, 3 passes) over the passphrase, then BLAKE3 key derivation mixed with the Secret Key, gives
+  the key that seals the keyring (XChaCha20-Poly1305). The node cannot guess passphrases offline without the
+  Secret Key. The node gives out the sealed keyring only against a token derived from the Secret Key.
+- **Keyring** (shared by all devices): an Ed25519 signing key (its hash is the account id), an X25519 key
+  (reserved for sharing between accounts, unused in phase 1) and a random 256-bit drive key. Everything else
+  derives from the drive key with domain-separated BLAKE3: manifest key, update key.
+- **Device keys** (one set per device, never shared): Ed25519 and X25519. The account key signs a certificate
+  for each device key. The node keeps the certificates and accepts a request only if a certified device signed
+  it (method, path, time, body hash). Requests expire after 5 minutes.
+- A device stores its keys sealed under a local passphrase plus the Secret Key. KDF settings read from the node or from
+  storage are clamped (at most 256 MiB, 10 passes, 4 lanes) before use, so a hostile node cannot make the page hang.
+
+## Pairing a new device
+
+Pairing uses a password-authenticated key exchange (SPAKE2 on Ed25519, the RustCrypto `spake2` crate), as in
+magic-wormhole. The node is only a mailbox and never learns anything that lets it test guesses of the code.
+
+1. The new device makes device keys and a code like `ABCD-EFGH-JKLM`: a 4-character public **nameplate** (the slot
+   name on the node) and an 8-character secret **password** (40 bits). It posts its SPAKE2 message and its public
+   keys to the slot, with a random owner token that only it can use to confirm or cancel the slot.
+2. On an existing device you type the code. It fetches the request, finishes SPAKE2 (the whole code, nameplate
+   included, is the password) and posts its own message plus a **confirmation MAC** over the full transcript: both
+   SPAKE2 messages, the new device's signing and box public keys, the account id and the approving device's key.
+   The slot accepts one answer; a second one burns it.
+3. The new device finishes SPAKE2 and checks that MAC. A wrong code, or any message changed or replayed on the way,
+   fails here, and the device tells the node to burn the slot. It then posts its own MAC (different label).
+4. Only after the existing device has checked that second MAC does it seal the keyring and the Secret Key, under a
+   key derived from the SPAKE2 key, an X25519 agreement with the **confirmed** box key and the transcript hash. The
+   node registers the new device's certificate when that grant is posted, never before the confirmation exists.
+
+What this gives: the node (or anyone on the path) gets one online guess per slot, because a failed confirmation
+burns the slot, and never sees data for an offline attack. A hostile node that substitutes keys or messages cannot
+obtain a grant it could open: it cannot produce the confirmation without the password, so the existing device
+seals nothing. The user sees a clear failure on both screens. There are no digits to compare. The code is secret:
+show it only to the device you are adding. The nameplate alone (what the node sees) is not.
+
+The pairing messages and routes are protocol version 2 (`evolve-drive/pair/v2`, `/v2/pair/...`); the earlier
+comparison-code scheme is gone. Pairing requests live in node memory for 10 minutes. Without any device, the
+Emergency Kit plus passphrase recovers the account and registers a new device.
+
+## Files and folders
+
+- A file is cut into **256 KiB chunks**. Each chunk is padded (last chunk only, to a power of two of at least 4 KiB),
+  encrypted with XChaCha20-Poly1305 under a random per-file key (associated data: file id and chunk index) and
+  stored under `BLAKE3(ciphertext)`. No cross-file deduplication, on purpose.
+- The **manifest** (file id, size, file key, chunk ids) is padded and encrypted with the manifest subkey and stored
+  the same way. The folder tree refers to it by id, so the node cannot swap one for another.
+- The **folder tree** is a Loro movable-tree CRDT. Node metadata: kind, name, and for files size, mtime, manifest id.
+  Rename sets `name` (last writer wins per field); move is a tree move (concurrent moves resolve, cycles are
+  refused); delete moves to Loro's deleted root. Names may repeat; the UI sorts folders first, then by name.
+- Why Loro: it has a movable tree that handles concurrent moves, which Automerge does not provide (it has
+  maps and lists only, so moves would need a hand-made scheme); it is MIT-licensed and compiles to
+  `wasm32-unknown-unknown`. Cost: it is most of the wasm size, and its dependency `imbl` is MPL-2.0 (see licences).
+- **Encrypted updates**: each device exports the Loro ops it created since its last acknowledged upload, pads them
+  to a size bucket and seals them with the update subkey. Re-sending after a failed upload is safe.
+
+## Sync
+
+The node keeps, per account, a blob store and an append-only update log numbered 1, 2, 3...
+
+1. Upload queued blobs (`PUT /blobs/<hash>`; the node checks the hash), then the update (`POST /updates`).
+2. Pull `GET /updates?after=<n>` until empty; import each into the local tree (any order, any number of times).
+3. To download, fetch the manifest and chunks by id, verify each hash, decrypt, check padding.
+
+Phase 1 pulls the whole log on every start and polls every 5 seconds. **Phase 1.5**: direct device-to-device
+WebRTC for large files and instant updates, using the node only for signalling (the same signed channel as
+pairing). Nothing in the format changes; it is not built.
+
+## Phase 2: spreadsheets (Evolve Grid)
+
+A spreadsheet is a node of kind `sheet` in the folder tree (its name, folder and moves are tree data, like a file's).
+Its content is its **own Loro document**, kept per node id and synced as encrypted updates for the same account,
+through the same log, keys and node as the tree. The node still sees only ciphertext: an update is sealed with the
+same update key; the plaintext is `EVSH`, one length byte, the sheet id and the Loro bytes, padded to a size bucket
+like every update. Tree updates stay plain Loro bytes, so the node cannot tell a tree update from a sheet update, or
+which sheet it belongs to. Local edits are exported as ops since the last acknowledged upload, in slices of at most
+20,000 ops so a big import stays below the node's 2 MiB body limit.
+
+### Document model (`crates/core/src/sheet.rs`)
+
+```
+tabs   movable list of tab ids (tab order)
+t      map: tab id -> map {
+         name   text
+         rows   movable list of row ids   (the order is the order on screen)
+         cols   movable list of column ids
+         cells  map "<row id>.<col id>" -> input text ("12", "hello", "=SUM(A2:A9)")
+         fmt    map "<row id>.<col id>" -> format tokens ("b", "i", "f:cur", ...)
+         colw   map column id -> width in pixels }
+```
+
+- **Stable ids.** Rows and columns are random ids; position is only where the id sits in the list. Inserting, deleting
+  or moving a row on one device never renames the cells another device is writing.
+- **Cells** hold the user's input and, separately, a small format (bold, italic, number format), so a bold toggle on one
+  device and a text edit on another both survive. The same cell or field written twice is last-writer-wins.
+- **Formulas keep ids, not positions.** Typing `=SUM(A2:A9)` stores `=SUM(⟦row:col⟧:⟦row:col⟧)` (ids; `$` marks and
+  other tabs, `⟦tab!row:col⟧`, are kept). The screen, the formula bar and IronCalc always see A1 text rebuilt from the
+  current order. A row inserted on one device while another writes `=SUM(A2:A9)` therefore points at the same cells
+  after merging (the range grows if the row falls inside it), and both devices evaluate the same text. References
+  to a tab use the tab id, so renaming a tab leaves them intact.
+- **Deleting rows or columns** rewrites the range ends that pointed into the deleted block to the nearest surviving
+  line (Google Sheets does the same); a range with nothing left, or a single reference to a deleted line, shows
+  `#REF!`. The cells of a deleted line stay in the document (orphans), which is what lets undo bring them back.
+- **Evaluation** is a pure function of the document: IronCalc (`ironcalc_base`) gets a model built from the current
+  order (one sheet per tab, one `set_user_input` per cell) and nothing about it is ever synced. It is rebuilt when the
+  document's version changes (an import, undo, insert, delete) and updated in place for local edits of a few cells.
+  Rebuilding is linear in the number of cells; 10,000 rows of three columns take well under a second.
+- **Undo and redo** are local (Loro's `UndoManager`): they only undo this device's edits and never remove another
+  device's. One command (paste, insert, import) is one step. The history is not kept across page loads.
+- **Tab names** must be unique ignoring case for IronCalc; if two devices create the same name concurrently, the later
+  one shows as `Name (2)`.
+
+### Screen (`web/sheet.js`)
+
+Plain DOM, no framework. The grid is virtualised: a spacer gives the scrollbars the size of the whole sheet (24 px
+rows, per column widths) and only the cells on screen exist in the page (a few hundred at any size). Mouse and
+keys: click, drag and shift-click selection, whole row or column by its header, drag a header border to resize;
+arrows, Ctrl+arrows, Tab, Enter, F2, Esc, Delete, Page Up and Down, Ctrl+A, Z, Y, B, I, D (fill down) and R (fill
+right). A formula bar edits the same cell as the in-cell editor. Copy and paste use the clipboard as tab separated
+text (cell inputs, so formulas travel; pasting something copied in the same page shifts relative references).
+CSV export writes the computed values of the tab; CSV import creates a new tab. Edits are sent a moment after they
+are made and other devices' edits arrive with the 5 second sync poll.
+
+### Limits (phase 2)
+
+- Concurrent edits of one cell: last writer wins (no merging of text). An edit in progress is not moved if another
+  device inserts rows above it; it lands on the position it was typed at.
+- References are rewritten on delete only as described above. A formula edited concurrently with a delete of its
+  range end may show `#REF!`. Whole column and row references (`A:A`, `2:2`) are kept as text and are not id based.
+- The undo history lives in the page. Deleted tabs, rows and columns are never purged from the document, and the
+  update log is never compacted (as in phase 1).
+- CSV export marks text that starts with `=`, `+`, `-` or `@` (not plain numbers) with a leading `'`; see Limits (phase 1).
+- Functions: whatever IronCalc implements (it covers most common Google Sheets functions; not all, and no
+  `QUERY`, `IMPORTRANGE`, `ARRAYFORMULA` and similar). Number formats are the five in the toolbar. No charts, cell
+  colours, merged cells, data validation, conditional formats, frozen panes, sorting or filtering.
+- Sizes: up to 100,000 rows and 702 columns (A to ZZ) per tab. A new tab has 1,000 rows and 26 columns; arrow-down
+  at the end, a reference to a farther cell, a paste or an import make it grow.
+- Everything is held in memory in the page (all sheets of the account are applied at start, as the tree is).
+
+### xlsx
+
+Import and export use the full `ironcalc` crate (MIT OR Apache-2.0; adds `zip` with the pure Rust deflate backend and
+`quick-xml`), behind the cargo feature `xlsx` (on in `scripts/build-web.sh`; `FEATURES="" ./scripts/build-web.sh`
+leaves it out). Export writes the whole spreadsheet (every tab, values and formulas, no cell formats); import adds
+each sheet of the file as a new tab and keeps formulas, including references between tabs. What IronCalc cannot read
+or write (charts, pivot tables, macros, styles beyond its own set) is dropped. Tested in Rust (`xlsx_round_trip`) and
+in the browser test.
+
+### Size
+
+Measured on the shipped page's wasm (core, tree CRDT, IronCalc, xlsx), all after `wasm-bindgen` and `wasm-opt -Oz`:
+
+| Build | rustc output | wasm-bindgen | wasm-opt -Oz | gzip -9 |
+|---|---|---|---|---|
+| Phase 1 (drive only, `opt-level = "s"`) | 3.8 MB | 3.2 MB | 2.8 MB | 1.1 MB |
+| Phase 2 without xlsx, `s` | 6.26 MB | 5.49 MB | 4.97 MB | 1.91 MB |
+| Phase 2 with xlsx, `s` | 7.01 MB | 6.19 MB | 5.60 MB | 2.17 MB |
+| **Phase 2 with xlsx, `opt-level = "z"` (shipped, `[profile.wasm]`)** | 6.06 MB | 5.25 MB | 4.67 MB | **1.81 MB** |
+
+The page is loaded once and cached, so size matters less than speed after load; `z` costs some evaluation speed
+(10,000 rows still draw in about 30 ms, and a 10,000 row CSV import takes about a second in headless Chrome).
+Most of the size is Loro and IronCalc; the sheet code itself is small.
+
+### Spike
+
+`spikes/sheet` (not part of the workspace) first checked that `ironcalc_base` 0.9.1 is MIT OR Apache-2.0, builds for
+`wasm32-unknown-unknown` and evaluates a model built from Loro data identically on two devices. Phase 2 replaced its
+flat `row,col` map with the id based model above.
+
+## Limits (phase 1)
+
+- Single-user: one account, all devices equal. No sharing with other accounts, no per-folder access.
+- **Revoking a device** removes it from the node, so it can no longer sync, but it keeps the drive key it already
+  held. Real revocation needs key rotation; not built. Treat a lost device as a reason to move to a new account.
+- The passphrase is only trimmed, not Unicode-normalized.
+- The update log is never compacted and the whole log is pulled at start. Fine for thousands of operations,
+  not for years of heavy use. Nothing is cached locally except the sealed keys.
+- Whole files pass through browser memory on download (chunks are encrypted one at a time on upload).
+- No garbage collection of blobs, no history or undo UI, no search, no previews.
+- The node is for one person: **registration needs a setup code** (generated on first start into the data folder and
+  printed in the log, or set by flag or environment) and a default of **one account**. Quota counts at least one 4 KiB
+  block per stored object, there is a cap of 100,000 objects per account and a minimum update size, so tiny objects
+  cannot exhaust disk or inodes. Unauthenticated endpoints (registration, pairing) are rate limited per client; each
+  request has a timeout and the node limits concurrent requests.
+- A signed write is accepted once: a replay of the same request within its 5-minute window is refused, so an observer
+  of a plain-http node cannot refill the log. Without HTTPS a network observer still sees sizes and timing (only
+  ciphertext). A failed disk write no longer burns a sequence number (the log never has a gap).
+- CORS is closed: the node answers cross-origin pages only if started with `--origin <site>` (repeatable), for example
+  `--origin https://www.evolvetech.dev`. The pages it serves itself work without it.
+- **Lost devices.** Revocation removes a device from the node but it keeps the keys it already held, and any device
+  holding the keyring and Secret Key can re-register itself through the recovery path. Treat a lost or stolen device
+  as compromising the whole account until key rotation exists (not built); the app says so where devices are removed.
+- Importing an xlsx reads the zip directory first and refuses more than 100 MB uncompressed or 500 parts; CSV import
+  is capped at 2 million cells. CSV export (not the clipboard) prefixes `'` to text that starts with `=`, `+`, `-`,
+  `@`, tab or carriage return and is not a plain number, so other spreadsheet programs do not run it as a formula.
+- The pages run under a strict policy (no inline script or style, Trusted Types required with no policy, `connect-src`
+  limited to `'self'`, https and localhost); the node sends the same header for the pages it serves.
+- "Try it in this browser" mode keeps the same encrypted data in IndexedDB instead of on a node (nothing leaves the
+  browser). It has no other device, so no pairing; clearing the site's data deletes it. "Move to a node" uploads the
+  account, the encrypted update log in order and every blob to a node, then switches; the browser copy is kept.
+
+## Licences
+
+Every crate that ships in a normal build of the workspace (241 with all features including `xlsx`, resolved for `wasm32-unknown-unknown`) was checked with
+`python3 -I scripts/licenses.py`, which fails on anything outside MIT, Apache-2.0, BSD, ISC, Zlib, CC0, Unlicense,
+Unicode-3.0 or BSL-1.0, except the two reviewed exceptions below.
+
+| Crate (used for) | Licence |
+|---|---|
+| loro (CRDT, movable tree) | MIT |
+| imbl, imbl-sized-chunks (pulled in by loro) | **MPL-2.0+, weak copyleft** |
+| chacha20poly1305 (XChaCha20-Poly1305) | Apache-2.0 OR MIT |
+| blake3 | CC0-1.0 OR Apache-2.0 |
+| ed25519-dalek, x25519-dalek | BSD-3-Clause |
+| argon2 | MIT OR Apache-2.0 |
+| spake2 (pairing, with hkdf, sha2, curve25519-dalek) | MIT OR Apache-2.0 |
+| getrandom, rand_core, zeroize, hex, base64, serde, serde_json | MIT OR Apache-2.0 |
+| wasm-bindgen | MIT OR Apache-2.0 |
+| axum, tokio, tower, tower-http (node) | MIT |
+| ureq (test client) | MIT OR Apache-2.0 |
+| tempfile (tests) | MIT OR Apache-2.0 |
+| ironcalc, ironcalc_base (spreadsheet formulas, xlsx); their dependencies bitcode, chrono, regex-lite, zip, quick-xml, itertools, thiserror, flate2 | MIT OR Apache-2.0 (zip, quick-xml: MIT) |
+| zlib-rs (deflate for zip) | Zlib |
+| statrs (statistics functions, via ironcalc_base) | MIT |
+| csv (via ironcalc_base) | Unlicense OR MIT |
+| ryu (via ironcalc_base) | Apache-2.0 OR BSL-1.0 |
+
+All other crates in the tree are MIT, Apache-2.0, MIT OR Apache-2.0, BSD, Zlib, Unlicense, CC0 or Unicode-3.0 (the
+latter for ICU data).
+
+**Open point: imbl is MPL-2.0.** MPL is file-level: using the crate unmodified in an Apache-2.0 project is
+allowed, and only changes to imbl's own files would have to be published. It is still not "MIT, Apache or
+BSD-like", so it needs the owner's decision (accept, replace the tree CRDT with one written here, or use Automerge
+and emulate moves).
