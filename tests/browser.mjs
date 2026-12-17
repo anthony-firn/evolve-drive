@@ -149,6 +149,7 @@ try {
   await A.waitFor('document.getElementById("btn-start-local") && document.getElementById("btn-connect-node")', 'welcome screen');
   assert.match(await A.text('#btn-start-local'), /Start in this browser \(no setup\)/);
   assert.match(await A.text('#btn-connect-node'), /Connect to your node/);
+  assert.match(await A.text('#btn-new-sheet'), /New spreadsheet/);
   if (shots) await A.shot(join(shots, 'welcome.png'));
 
   // Device A: connect to the node. Served by the node, so its address is filled in; a wrong setup code is refused.
@@ -395,6 +396,193 @@ try {
   await clickCell(A, 1, 1); await clickCell(A, 3, 3, { modifiers: SHIFT });
   if (shots) await A.shot(join(shots, 'grid-sheet.png'));
 
+  // ---------- Evolve Grid formatting: borders, colours, merge, numbers, layout (a tab of its own) ----------
+  const tabBtn = (d, name) => d.eval(`[...document.querySelectorAll('#tabs .tab:not(.tabadd)')].find(t => t.textContent.startsWith(${JSON.stringify(name)}))?.click()`);
+  const range = async (d, r0, c0, r1, c1) => { await clickCell(d, r0, c0); if (r1 !== r0 || c1 !== c0) await clickCell(d, r1, c1, { modifiers: SHIFT }); };
+  const palette = async (d, btnId, color) => { await d.click(btnId); await d.waitFor('document.querySelector(".palette")', 'a palette'); await d.eval(`document.querySelector('.palette .sw[data-color=${JSON.stringify(color)}]').click()`); await d.waitFor('!document.querySelector(".panel")', 'palette closed'); };
+  const custom = async (d, btnId, color) => { await d.click(btnId); await d.waitFor('document.querySelector("#pal-custom")', 'a palette'); await d.eval(`(() => { const i = document.getElementById('pal-custom'); i.value = ${JSON.stringify(color)}; i.dispatchEvent(new Event('change', { bubbles: true })); })()`); await d.waitFor('!document.querySelector(".panel")', 'palette closed'); };
+  const cellStyle = (d, r, c, prop) => d.eval(`document.querySelector('${cellSel(r, c)}')?.style.${prop} ?? null`);
+  const cellHas = (d, r, c, cls) => d.eval(`document.querySelector('${cellSel(r, c)}')?.classList.contains(${JSON.stringify(cls)}) ?? false`);
+  const menuPick = async (d, btnId, ...ids) => { await d.click(btnId); for (const i of ids) await pick(d, i); await d.waitFor('!document.querySelector(".menu")', 'menu closed'); };
+  const dblAt = async (d, x, y) => { await d.mouse('mouseMoved', x, y); for (const n of [1, 2]) { await d.mouse('mousePressed', x, y, { clickCount: n }); await d.mouse('mouseReleased', x, y, { clickCount: n }); } };
+  const setSelectValue = (d, sel, v) => d.eval(`(() => { const s = document.querySelector(${JSON.stringify(sel)}); s.value = ${JSON.stringify(v)}; s.dispatchEvent(new Event('change')); })()`);
+  const rowHeight = (d, r) => d.eval(`document.querySelector('.rh[data-row="${r}"]').style.height`);
+  const newTabNamed = async (d, name) => {
+    await d.click('#btn-addtab'); await d.waitFor(`[...document.querySelectorAll('#tabs .tab:not(.tabadd)')].at(-1)?.getAttribute('aria-selected') === 'true'`, 'new tab active');
+    await d.rclickSel('#tabs .tab.active'); await pick(d, 'mi-tab-rename'); await d.waitFor('document.querySelector(".tab-rename")', 'rename box');
+    await d.eval(`document.querySelector('.tab-rename').value = ${JSON.stringify(name)}`); await d.key('Enter');
+    await d.waitFor(`document.querySelector('.tab.active')?.textContent.startsWith(${JSON.stringify(name)})`, 'renamed');
+  };
+
+  await newTabNamed(A, 'Format');
+  // a sample table (fictional): title, header, five items, total
+  const items = [['Item', 'Qty', 'Unit price', 'Share', 'Updated', 'Notes'],
+    ['Green tea', '120', '4.5', '0.31', '45000', 'Best seller, restock every month and watch the stock'],
+    ['Black tea', '85', '3.8', '0.22', '45012', 'Steady'], ['Herbal mix', '64', '5.25', '0.17', '45020', 'Seasonal blend; check the labels'],
+    ['Chai', '40', '6', '0.1', '45031', 'New'], ['Matcha', '32', '12.5', '0.2', '45040', 'Limited']];
+  await put(A, 0, 0, 'Harbor Tea Co. - Q3 sales (sample data)');
+  for (let i = 0; i < items.length; i++) for (let j = 0; j < 6; j++) await put(A, i + 1, j, items[i][j]);
+  await put(A, 7, 0, 'Total'); await put(A, 7, 1, '=SUM(B3:B7)'); await put(A, 7, 3, '=SUM(D3:D7)');
+  await put(A, 9, 0, 'Accounting'); await put(A, 9, 1, '1234.5');
+  await put(A, 10, 0, 'Scientific'); await put(A, 10, 1, '12345.678');
+  await put(A, 11, 0, 'Time'); await put(A, 11, 1, '0.75');
+  await put(A, 12, 0, 'Duration'); await put(A, 12, 1, '1.5');
+  await put(A, 13, 0, 'Plain text'); await put(A, 13, 1, '007');
+  await put(A, 14, 0, 'Date time'); await put(A, 14, 1, '45000.25');
+  // widen the notes column by dragging its border, as a person would
+  { const r = await A.eval(`(() => { const b = document.querySelector('.ch[data-col="5"]').getBoundingClientRect(); return { x: b.right - 2, y: b.top + 10 }; })()`);
+    await A.mouse('mouseMoved', r.x, r.y); await A.mouse('mousePressed', r.x, r.y); await A.mouse('mouseMoved', r.x + 100, r.y); await A.mouse('mouseReleased', r.x + 100, r.y);
+    await A.waitFor(`document.querySelector('${cellSel(1, 5)}').style.width === '200px' || document.querySelector('${cellSel(2, 5)}').style.width === '200px'`, 'notes column 200px'); }
+
+  // fill and text colour with the palette, a custom colour, bold, font size, centre, merge
+  await range(A, 0, 0, 0, 5);
+  await menuPick(A, '#btn-merge', 'mi-merge-all');
+  await A.waitFor(`document.querySelector('${cellSel(0, 0)}')?.style.width === '700px'`, 'merged header spans six columns');
+  assert.equal(await A.eval(`document.querySelectorAll('#grid .c[data-r="0"]').length`), 1, 'a merged area is one cell');
+  await clickCell(A, 0, 3); // inside the merge: the cursor goes to its top left
+  assert.equal(await A.text('#cellname'), 'A1');
+  assert.equal(await A.eval(`document.getElementById('btn-merge').classList.contains('on')`), true);
+  await custom(A, '#btn-fillcolor', '#1a5276');
+  await palette(A, '#btn-textcolor', '#ffffff');
+  await A.key('b', CTRL);
+  await setSelectValue(A, '#fs-select', '14');
+  await A.key('e', CTRL | SHIFT);
+  await A.waitFor(`document.querySelector('${cellSel(0, 0)}').style.background.includes('rgb(26, 82, 118)')`, 'fill colour applied');
+  assert.equal(await cellStyle(A, 0, 0, 'color'), 'rgb(255, 255, 255)');
+  assert.ok(Math.abs(parseFloat(await cellStyle(A, 0, 0, 'fontSize')) - 18.67) < 0.01, 'font size 14 pt');
+  assert.ok(await cellHas(A, 0, 0, 'bold') && await cellHas(A, 0, 0, 'ha-c'));
+  assert.equal(await rowHeight(A, 0), '24px');
+  // header row: light fill, bold, centre, underline and strikethrough shortcuts (then off again)
+  await range(A, 1, 0, 1, 5);
+  await palette(A, '#btn-fillcolor', '#cccccc'); await custom(A, '#btn-textcolor', '#1c2327'); // dark text on the light fill, readable in the screenshots
+  await A.key('b', CTRL); await A.key('e', CTRL | SHIFT);
+  await A.key('u', CTRL); await A.waitFor(`document.querySelector('${cellSel(1, 2)}').classList.contains('ul')`, 'underline');
+  await A.key('x', CTRL | SHIFT); await A.waitFor(`document.querySelector('${cellSel(1, 2)}').classList.contains('st')`, 'strikethrough');
+  await A.key('u', CTRL); await A.key('x', CTRL | SHIFT);
+  await A.waitFor(`!document.querySelector('${cellSel(1, 2)}').classList.contains('ul') && !document.querySelector('${cellSel(1, 2)}').classList.contains('st')`, 'underline and strikethrough off again');
+  await A.key('l', CTRL | SHIFT); await A.waitFor(`document.querySelector('${cellSel(1, 2)}').classList.contains('ha-l')`, 'left align shortcut');
+  await A.key('r', CTRL | SHIFT); await A.waitFor(`document.querySelector('${cellSel(1, 2)}').classList.contains('ha-r')`, 'right align shortcut');
+  await A.key('e', CTRL | SHIFT);
+  await menuPick(A, '#btn-valign', 'mi-va-m');
+  await A.waitFor(`document.querySelector('${cellSel(1, 2)}').classList.contains('va-m')`, 'vertical middle');
+
+  // number formats and decimal places
+  await range(A, 2, 1, 6, 1); await setSelectValue(A, '#fmt-select', 'int');
+  await range(A, 2, 2, 6, 2); await setSelectValue(A, '#fmt-select', 'cur');
+  await waitCell(A, 2, 2, '$4.50');
+  await range(A, 2, 3, 7, 3); await setSelectValue(A, '#fmt-select', 'pct');
+  await waitCell(A, 2, 3, '31.00%');
+  await clickCell(A, 2, 3); await A.click('#btn-inc'); await waitCell(A, 2, 3, '31.000%');
+  await A.click('#btn-dec'); await A.click('#btn-dec'); await waitCell(A, 2, 3, '31.0%');
+  await range(A, 2, 3, 7, 3); await A.click('#btn-dec'); await waitCell(A, 3, 3, '22.0%');
+  await range(A, 2, 4, 6, 4); await setSelectValue(A, '#fmt-select', 'date');
+  await waitCell(A, 2, 4, '2023-03-15');
+  await clickCell(A, 9, 1); await setSelectValue(A, '#fmt-select', 'acc'); await A.waitFor(`document.querySelector('${cellSel(9, 1)}').textContent.includes('1,234.50')`, 'accounting');
+  await clickCell(A, 10, 1); await setSelectValue(A, '#fmt-select', 'sci'); await waitCell(A, 10, 1, '1.23E+4');
+  await clickCell(A, 11, 1); await setSelectValue(A, '#fmt-select', 'time'); await waitCell(A, 11, 1, '18:00:00');
+  await clickCell(A, 12, 1); await setSelectValue(A, '#fmt-select', 'dur'); await waitCell(A, 12, 1, '36:00:00');
+  await clickCell(A, 13, 1); await setSelectValue(A, '#fmt-select', 'txt'); await waitCell(A, 13, 1, '007');
+  await clickCell(A, 14, 1); await setSelectValue(A, '#fmt-select', 'dt'); await waitCell(A, 14, 1, '2023-03-15 06:00:00');
+
+  // wrapping: the row grows to show all the text
+  await clickCell(A, 2, 5); await menuPick(A, '#btn-wrap', 'mi-wr-w');
+  await A.waitFor(`document.querySelector('${cellSel(2, 5)}').classList.contains('wr-w')`, 'wrap');
+  await A.waitFor(`parseInt(document.querySelector('.rh[data-row="2"]').style.height) > 24`, 'row grown for the wrapped text');
+  await clickCell(A, 3, 5); await menuPick(A, '#btn-wrap', 'mi-wr-c');
+  await A.waitFor(`document.querySelector('${cellSel(3, 5)}').classList.contains('wr-c')`, 'clip');
+
+  // borders: a panel with placement, colour and line style
+  await range(A, 1, 0, 7, 5);
+  await A.click('#btn-borders'); await A.waitFor('document.querySelector(".bdpanel")', 'borders panel');
+  assert.equal(await A.eval('document.querySelectorAll(".bdplaces button").length'), 10);
+  assert.equal(await A.eval('document.querySelectorAll(".bdstyle").length'), 6);
+  // each border icon is drawn with the edges it sets, and has a name for the screen reader and a tooltip
+  assert.deepEqual(await A.eval(`['all', 'inner', 'horizontal', 'vertical', 'outer', 'left', 'top', 'right', 'bottom', 'clear'].map((k) => { const b = document.getElementById('bd-' + k); return [k, b.querySelectorAll('svg .bi-on').length, !!b.title && b.title === b.getAttribute('aria-label')]; })`),
+    [['all', 6, true], ['inner', 2, true], ['horizontal', 1, true], ['vertical', 1, true], ['outer', 4, true], ['left', 1, true], ['top', 1, true], ['right', 1, true], ['bottom', 1, true], ['clear', 1, true]]);
+  if (shots) await A.shot(join(shots, 'sheet-borders-menu.png'));
+  await A.click('#bd-style-thin');
+  await A.click('#bd-all'); await A.waitFor('!document.querySelector(".panel")', 'panel closed');
+  const bds = () => A.eval(`[...document.querySelectorAll('#grid .bd')].map(e => e.style.borderLeft || e.style.borderTop)`);
+  await A.waitFor(`document.querySelectorAll('#grid .bd').length > 20`, 'borders drawn');
+  assert.ok((await bds()).every((b) => b.startsWith('1px solid rgb(')), 'thin solid lines');
+  await range(A, 1, 0, 7, 5);
+  await A.click('#btn-borders'); await A.waitFor('document.querySelector(".bdpanel")', 'borders panel');
+  await A.click('#bd-style-double'); await A.click('#bd-color'); await A.waitFor('document.querySelector(".palette")', 'border colour palette');
+  await A.eval(`document.querySelector('.palette .sw[data-color="#ff0000"]').click()`);
+  await A.waitFor('document.querySelector(".bdpanel")', 'borders panel again');
+  await A.click('#bd-outer'); await A.waitFor('!document.querySelector(".panel")', 'panel closed');
+  await A.waitFor(`[...document.querySelectorAll('#grid .bd')].some(e => e.style.borderLeft.startsWith('3px double rgb(255, 0, 0)'))`, 'outer double red line');
+  await range(A, 7, 0, 7, 5);
+  await A.click('#btn-borders'); await A.waitFor('document.querySelector(".bdpanel")', 'borders panel');
+  await A.click('#bd-style-dashed'); await A.click('#bd-top'); await A.waitFor('!document.querySelector(".panel")', 'panel closed');
+  await A.waitFor(`[...document.querySelectorAll('#grid .bd')].some(e => e.style.borderTop.startsWith('1px dashed'))`, 'dashed top line');
+  // right-click menu and the Format menu offer the same actions
+  await rclickCell(A, 3, 1); await menuOpen(A);
+  assert.ok(await A.eval('!!document.getElementById("mi-merge") && !!document.getElementById("mi-fmt-clear") && !!document.getElementById("mi-row-above")'));
+  await A.key('Escape'); await menuGone(A);
+  await A.click('#btn-format'); await menuOpen(A);
+  assert.ok(await A.eval('["mi-f-number","mi-f-text","mi-f-halign","mi-f-valign","mi-f-wrap","mi-f-merge","mi-fmt-clear"].every(i => document.getElementById(i))'));
+  await A.key('Escape'); await menuGone(A);
+
+  // resize a column and a row by dragging; double-click a border to fit
+  { const r = await A.eval(`(() => { const b = document.querySelector('.ch[data-col="1"]').getBoundingClientRect(); return { x: b.right - 2, y: b.top + 10 }; })()`);
+    await A.mouse('mouseMoved', r.x, r.y); await A.mouse('mousePressed', r.x, r.y); await A.mouse('mouseMoved', r.x + 40, r.y); await A.mouse('mouseReleased', r.x + 40, r.y);
+    await A.waitFor(`document.querySelector('${cellSel(2, 1)}').style.width === '140px'`, 'column B is 140px wide');
+    const r2 = await A.eval(`(() => { const b = document.querySelector('.ch[data-col="1"]').getBoundingClientRect(); return { x: b.right - 2, y: b.top + 10 }; })()`);
+    await dblAt(A, r2.x, r2.y);
+    await A.waitFor(`document.querySelector('${cellSel(2, 1)}').style.width !== '140px'`, 'double-click fits the column to its widest value (the date and time)'); }
+  { const r = await A.eval(`(() => { const b = document.querySelector('.rh[data-row="9"]').getBoundingClientRect(); return { x: b.left + 20, y: b.bottom - 2 }; })()`);
+    await A.mouse('mouseMoved', r.x, r.y); await A.mouse('mousePressed', r.x, r.y); await A.mouse('mouseMoved', r.x, r.y + 20); await A.mouse('mouseReleased', r.x, r.y + 20);
+    await A.waitFor(`document.querySelector('.rh[data-row="9"]').style.height === '44px'`, 'row 10 is 44px high'); }
+
+  // hide and unhide a row and a column from the header menus, and with the markers in the headers
+  await A.rclickSel('.rh[data-row="12"]'); await pick(A, 'mi-row-hide');
+  await A.waitFor('!document.querySelector(\'.rh[data-row="12"]\') && document.querySelector(\'.unh[data-unhide="row"]\')', 'row 13 hidden with an unhide marker');
+  await A.eval(`document.querySelector('.unh[data-unhide="row"]').click()`);
+  await A.waitFor('document.querySelector(\'.rh[data-row="12"]\') && !document.querySelector(\'.unh\')', 'row 13 shown again');
+  await A.rclickSel('.ch[data-col="2"]'); await pick(A, 'mi-col-hide');
+  await A.waitFor('!document.querySelector(\'.ch[data-col="2"]\')', 'column C hidden');
+  await menuPick(A, '#btn-view', 'mi-unhide-cols');
+  await A.waitFor('document.querySelector(\'.ch[data-col="2"]\')', 'column C shown again');
+  // "Unhide all" recovers hidden lines without finding their markers
+  await A.rclickSel('.rh[data-row="12"]'); await pick(A, 'mi-row-hide');
+  await A.waitFor('!document.querySelector(\'.rh[data-row="12"]\')', 'row 13 hidden again');
+  await menuPick(A, '#btn-view', 'mi-unhide-all-rows');
+  await A.waitFor('document.querySelector(\'.rh[data-row="12"]\') && !document.querySelector(\'.unh\')', 'all rows shown');
+
+  // freeze two rows and one column: they stay while the rest scrolls
+  await clickCell(A, 1, 0);
+  await menuPick(A, '#btn-view', 'mi-freeze', 'mi-freeze-r2');
+  await menuPick(A, '#btn-view', 'mi-freeze', 'mi-freeze-c1');
+  await A.waitFor(`document.querySelector('.fzline.h').style.display === 'block' && document.querySelector('.fzline.v').style.display === 'block'`, 'freeze lines');
+  await A.eval(`document.getElementById('grid').scrollTop = 24 * 5; document.getElementById('grid').scrollLeft = 400`);
+  await A.waitFor(`document.querySelector('.rh[data-row="0"]') && document.querySelector('.rh[data-row="1"]') && document.querySelector('.ch[data-col="0"]') && !document.querySelector('.rh[data-row="2"]') && !document.querySelector('.ch[data-col="1"]') && document.querySelector('.rh[data-row="9"]')`, 'frozen headers stay, the others scroll');
+  assert.equal(await A.eval(`document.querySelector('.rh[data-row="0"]').style.top`), '0px');
+  assert.ok(await A.eval(`!!document.querySelector('${cellSel(0, 0)}') && !!document.querySelector('${cellSel(1, 0)}')`), 'frozen cells stay drawn');
+  await A.eval(`document.getElementById('grid').scrollTop = 0; document.getElementById('grid').scrollLeft = 0`);
+  await A.waitFor(`document.querySelector('.rh[data-row="3"]')`, 'scrolled back');
+
+  if (shots) await A.shot(join(shots, 'sheet-formatting.png'));
+  // gridlines per sheet
+  assert.ok(await A.eval(`document.querySelectorAll('#grid .gl').length > 10`));
+  await menuPick(A, '#btn-view', 'mi-gridlines');
+  await A.waitFor(`document.querySelectorAll('#grid .gl').length === 0`, 'gridlines off');
+  await menuPick(A, '#btn-view', 'mi-gridlines');
+  await A.waitFor(`document.querySelectorAll('#grid .gl').length > 10`, 'gridlines on');
+
+  // paint format: copy the title's look onto another cell; clear formatting (Ctrl+\) and undo it
+  await clickCell(A, 0, 0); await A.click('#btn-paint');
+  await clickCell(A, 16, 0);
+  await A.waitFor(`document.querySelector('${cellSel(16, 0)}')?.style.background.includes('rgb(26, 82, 118)')`, 'painted');
+  await clickCell(A, 1, 0); await A.key('\\', CTRL);
+  await A.waitFor(`!document.querySelector('${cellSel(1, 0)}')?.style.background`, 'clear formatting');
+  await A.key('z', CTRL);
+  await A.waitFor(`document.querySelector('${cellSel(1, 0)}')?.style.background.includes('rgb(204, 204, 204)')`, 'undo brings the formatting back');
+
+  // go back to the Budget tab for the rest of the test
+  await tabBtn(A, 'Budget');
+  await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'Budget active');
+
   // text that would run as a formula in another program is marked in the CSV (not on the clipboard)
   await put(A, 20, 0, '@evil');
 
@@ -408,7 +596,7 @@ try {
   assert.ok(csvText.startsWith('Item,Qty,Price,Total\nTea,3,4.5,13.5\nRice,2,3.25,6.5\nSalt,10,0.8,8\nTotal,,,28\n'), csvText);
   assert.ok(csvText.includes("\n'@evil,"), 'a cell starting with @ is exported as text');
   await A.setFiles('#csv-input', [csvA]);
-  await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 3', 'imported tab');
+  await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 4', 'imported tab');
   await waitCell(A, 4, 3, '28');
   await A.click('#btn-file'); await pick(A, 'btn-csv-export');
   const csvB = join(downloads, 'A', 'Sample Budget - Sample Budget - Budget.csv');
@@ -428,11 +616,23 @@ try {
     assert.ok(existsSync(xl), 'xlsx exported');
     assert.equal(readFileSync(xl).subarray(0, 2).toString(), 'PK', 'an xlsx file is a zip');
     await A.setFiles('#xlsx-input', [xl]);
-    await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 6', 'imported xlsx tabs');
-    await waitCell(A, 4, 3, '28');
+    await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 8', 'imported xlsx tabs');
+    await waitCell(A, 4, 3, '$28.00'); // the currency format of the Budget tab comes along
     await clickCell(A, 4, 3);
     assert.equal(await formulaBar(A), '=SUM(D2:D4)', 'formulas survive an xlsx round trip');
-    console.log('  xlsx export and import: ok');
+    // formats survive: the copy of the Format tab has the merged title, colours, borders, wrap, number formats and frozen panes
+    await tabBtn(A, 'Format (2)');
+    await A.waitFor(`document.querySelector('.tab.active')?.textContent.startsWith('Format (2)')`, 'imported Format tab');
+    await A.waitFor(`document.querySelector('${cellSel(0, 0)}')?.style.width === '752px'`, 'merged title after xlsx');
+    assert.ok((await cellStyle(A, 0, 0, 'background')).includes('rgb(26, 82, 118)') && await cellHas(A, 0, 0, 'bold') && await cellHas(A, 0, 0, 'ha-c'), 'fill, bold and centre after xlsx');
+    assert.equal(await cellStyle(A, 0, 0, 'color'), 'rgb(255, 255, 255)');
+    await waitCell(A, 2, 3, '31.0%'); await waitCell(A, 2, 2, '$4.50'); await waitCell(A, 2, 4, '2023-03-15'); await waitCell(A, 12, 1, '36:00:00'); await waitCell(A, 14, 1, '2023-03-15 06:00:00');
+    assert.ok(await cellHas(A, 2, 5, 'wr-w') && !(await cellHas(A, 3, 5, 'wr-w')) && await cellHas(A, 1, 2, 'va-m'), 'wrap and vertical align after xlsx (xlsx has no clip: it comes back as overflow)');
+    assert.ok(await A.eval(`[...document.querySelectorAll('#grid .bd')].some(e => e.style.borderLeft.startsWith('3px double rgb(255, 0, 0)')) && [...document.querySelectorAll('#grid .bd')].some(e => e.style.borderTop.startsWith('1px dashed'))`), 'borders after xlsx');
+    assert.equal(await A.eval(`document.querySelector('.fzline.h').style.display + document.querySelector('.fzline.v').style.display`), 'blockblock', 'frozen panes after xlsx');
+    assert.equal(await rowHeight(A, 9), '44px', 'row height after xlsx');
+    await tabBtn(A, 'Budget (2)');
+    console.log('  xlsx export and import: ok (values, formulas and every format)');
   } else { await A.key('Escape'); }
   await menuGone(A);
 
@@ -504,6 +704,20 @@ try {
   await B.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length >= 3', 'tabs on B', 60000);
   await B.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'Budget tab on B');
   await waitCell(B, 4, 3, '$28.00');
+  // the formats travel too: the Format tab on B has the colours, the merged title, the borders and the frozen rows
+  await tabBtn(B, 'Format');
+  await B.waitFor(`document.querySelector('.tab.active')?.textContent.startsWith('Format')`, 'Format tab on B');
+  await B.waitFor(`document.querySelector('${cellSel(0, 0)}')?.style.width === '752px'`, 'merged title on B', 30000);
+  assert.ok((await cellStyle(B, 0, 0, 'background')).includes('rgb(26, 82, 118)') && await cellHas(B, 0, 0, 'bold'), 'fill and bold on B');
+  assert.equal(await cellStyle(B, 0, 0, 'color'), 'rgb(255, 255, 255)');
+  await waitCell(B, 2, 3, '31.0%'); await waitCell(B, 2, 2, '$4.50'); await waitCell(B, 2, 4, '2023-03-15');
+  assert.ok(await cellHas(B, 2, 5, 'wr-w'), 'wrap on B');
+  assert.ok(await B.eval(`[...document.querySelectorAll('#grid .bd')].some(e => e.style.borderLeft.startsWith('3px double rgb(255, 0, 0)'))`), 'borders on B');
+  assert.equal(await B.eval(`document.querySelector('.fzline.h').style.display + document.querySelector('.fzline.v').style.display`), 'blockblock', 'frozen rows and column on B');
+  assert.equal(await rowHeight(B, 9), '44px', 'row height on B');
+  if (shots) await B.shot(join(shots, 'sheet-formatting-second-device.png'));
+  await tabBtn(B, 'Budget');
+  await B.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'Budget tab on B again');
   // edits travel both ways within the poll
   await clickCell(B, 1, 1); await B.type('7'); await B.key('Enter');
   await A.eval(`document.querySelector('#tabs .tab').click()`);
@@ -517,6 +731,51 @@ try {
   await B.waitFor('document.querySelector("#list .sheet-link")', 'back to the drive list');
 
   console.log('browser test: spreadsheet ok (create, type, formulas, undo, selection, bold and formats, TSV copy and paste, insert and delete rows and columns, column width, tabs, CSV round trip, 10,000 rows, two devices)');
+
+  // ================= welcome screen: New spreadsheet (this browser only, Emergency Kit first, lands in the sheet) =================
+  { const N = await newDevice('N');
+    await N.view(1000, 760);
+    await N.open(base3 + '/');
+    await N.waitFor('document.getElementById("btn-new-sheet")', 'welcome');
+    await N.click('#btn-new-sheet');
+    await N.waitFor('document.getElementById("btn-create-local")', 'passphrase screen');
+    assert.match(await N.text('h2'), /spreadsheet/);
+    assert.match(await N.text('#btn-create-local'), /Create spreadsheet/);
+    await N.fill('#pass', 'short'); await N.click('#btn-create-local');
+    await N.waitFor('document.getElementById("status").textContent.includes("at least 8")', 'short passphrase refused');
+    await N.fill('#pass', 'new sheet passphrase'); await N.click('#btn-create-local');
+    await N.waitFor('document.getElementById("kit-secret")', 'the Emergency Kit comes first');
+    assert.equal(await N.eval('!!document.getElementById("vp")'), false);
+    await N.click('#btn-kit-continue');
+    await N.waitFor('document.getElementById("status").textContent.includes("Tick the box")', 'kit must be saved');
+    await N.click('#kit-saved'); await N.click('#btn-kit-continue');
+    await N.waitFor('document.getElementById("vp")', 'lands in a new spreadsheet');
+    assert.equal(await N.eval('!!document.getElementById("file-input")'), false, 'not the drive list');
+    assert.equal(await N.text('#sheet-title'), 'Untitled spreadsheet');
+    await clickCell(N, 0, 0); await N.type('hello'); await N.key('Enter'); await waitCell(N, 0, 0, 'hello');
+    // formatting saved in the encrypted document survives a reload: bold, merged cells, a fill colour, frozen row
+    await clickCell(N, 0, 0); await N.key('b', CTRL);
+    await clickCell(N, 0, 0); await clickCell(N, 0, 2, { modifiers: SHIFT });
+    await menuPick(N, '#btn-merge', 'mi-merge-all');
+    await palette(N, '#btn-fillcolor', '#ff0000');
+    await menuPick(N, '#btn-view', 'mi-freeze', 'mi-freeze-r1');
+    await N.waitFor(`document.querySelector('${cellSel(0, 0)}')?.style.width === '300px' && document.querySelector('${cellSel(0, 0)}').style.background.includes('rgb(255, 0, 0)')`, 'merge and fill before reload');
+    await N.click('#btn-back');
+    await N.waitFor('document.getElementById("file-input")', 'drive list');
+    await N.open(base3 + '/');
+    await N.waitFor('document.getElementById("btn-unlock")', 'lock screen (new sheet)');
+    await N.fill('#pass', 'new sheet passphrase'); await N.click('#btn-unlock');
+    await N.waitFor('document.getElementById("file-input")', 'unlocked (new sheet)');
+    await N.eval(`[...document.querySelectorAll("#list .sheet-link")].find(e => e.textContent === "Untitled spreadsheet").click()`);
+    await N.waitFor('document.getElementById("vp")', 'sheet reopened');
+    await N.waitFor(`document.querySelector('${cellSel(0, 0)}')?.style.width === '300px'`, 'merged cell after reload');
+    assert.ok(await cellHas(N, 0, 0, 'bold') && (await cellStyle(N, 0, 0, 'background')).includes('rgb(255, 0, 0)'), 'bold and fill after reload');
+    assert.equal(await N.eval(`document.querySelector('.fzline.h').style.display`), 'block', 'frozen row after reload');
+    await N.click('#btn-back');
+    await N.waitFor('[...document.querySelectorAll("#list .sheet-link")].some(e => e.textContent === "Untitled spreadsheet")', 'the sheet is in the drive');
+    assert.equal(await N.eval('localStorage.getItem("evd.mode")'), 'local');
+    assert.equal((await (await fetch(base3 + '/v1/health')).json()).registration, 'setup-code', 'nothing went to a node');
+    console.log('browser test: New spreadsheet ok (passphrase, Emergency Kit, lands in a blank sheet, this browser only)'); }
 
   // ================= this browser only, then "Move to a node" =================
   { const L = await newDevice('L');
