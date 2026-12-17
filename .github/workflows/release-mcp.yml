@@ -1,0 +1,133 @@
+# Release binaries of evolve-drive-mcp. A pushed tag `mcp-v<version>` (the version of crates/mcp) builds every
+# platform and publishes a GitHub Release with the archives and SHA256SUMS. "Run workflow" (workflow_dispatch) is a
+# dry run: it builds and packages everything and uploads the files as workflow artifacts, but creates no release.
+name: release-mcp
+
+on:
+  push:
+    tags: ["mcp-v*"]
+  workflow_dispatch:
+
+# No permissions unless a job asks for them.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest runner images that still exist, so the Linux binaries need an older glibc.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, smoke: true }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, smoke: true }
+          - { os: macos-15, target: aarch64-apple-darwin, smoke: true }
+          # Built on the Apple silicon runner with the Intel target; not run there.
+          - { os: macos-15, target: x86_64-apple-darwin, smoke: false }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, smoke: true }
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Work out the version
+        id: ver
+        shell: bash
+        run: |
+          crate="$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 'import sys,json; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="evolve-drive-mcp"))')"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tagv="${GITHUB_REF_NAME#mcp-v}"
+            if [ "$tagv" != "$crate" ]; then echo "tag $GITHUB_REF_NAME does not match the crate version $crate" >&2; exit 1; fi
+            echo "version=$crate" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$crate-dryrun-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Add the target
+        shell: bash
+        run: rustup target add "${{ matrix.target }}"
+
+      - name: Build
+        shell: bash
+        run: cargo build -p evolve-drive-mcp --profile mcp --locked --target "${{ matrix.target }}"
+
+      - name: Smoke test
+        if: matrix.smoke
+        shell: bash
+        run: |
+          exe="target/${{ matrix.target }}/mcp/evolve-drive-mcp"
+          if [ "$RUNNER_OS" = Windows ]; then exe="$exe.exe"; fi
+          "$exe" --help
+          "$exe" --state-dir "$RUNNER_TEMP/empty-state" status && { echo "status must fail on an empty state dir" >&2; exit 1; } || true
+
+      - name: Package
+        shell: bash
+        run: |
+          name="evolve-drive-mcp-${{ steps.ver.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          exe=evolve-drive-mcp
+          if [ "$RUNNER_OS" = Windows ]; then exe=evolve-drive-mcp.exe; fi
+          cp "target/${{ matrix.target }}/mcp/$exe" "dist/$name/"
+          cp LICENSE NOTICE "dist/$name/"
+          cp crates/mcp/RELEASE-README.md "dist/$name/README.md"
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd dist && pwsh -NoProfile -Command "Compress-Archive -Path '$name' -DestinationPath '$name.zip'")
+          else
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          rm -rf "dist/$name"
+          ls -l dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: checksums and release
+    needs: build
+    runs-on: ubuntu-22.04
+    # The only job that can write to the repository.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          test "$(ls | wc -l)" -eq 5
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Keep the files of a dry run
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dry-run-release-files
+          path: dist/*
+          retention-days: 3
+
+      - name: Create the GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "evolve-drive-mcp ${TAG#mcp-v}" \
+            --notes "Prebuilt evolve-drive-mcp for Linux (x86_64, aarch64), macOS (Apple silicon, Intel) and Windows (x86_64). Check the download against SHA256SUMS; install steps are in docs/mcp.md."
