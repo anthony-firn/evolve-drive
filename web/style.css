@@ -63,6 +63,7 @@ td.ac { width: 2.4rem; text-align: right; }
 
 /* Devices */
 #devices td { vertical-align: top; }
+#devices .dev-label { unicode-bidi: isolate; }
 #devices .dev-name { word-break: break-word; }
 #devices .dev-times { white-space: nowrap; }
 #devices .dev-actions { text-align: right; }

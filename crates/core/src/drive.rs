@@ -91,6 +91,9 @@ fn parse_id(s: &str) -> Result<TreeID> {
     TreeID::try_from(s).map_err(|_| Error("bad node id".into()))
 }
 
+/// Most device labels read back from the drive.
+const MAX_LABELS: usize = 256;
+
 impl Drive {
     pub(crate) fn from_parts(keyring: Keyring, device: DeviceKeys, secret_key: SecretKey) -> Drive {
         Drive {
@@ -233,9 +236,21 @@ impl Drive {
     // learns it. By convention a device writes only its own entry; any paired device holds the keys and could
     // write another's (a label is a hint for the person, not proof of who a device is).
 
-    /// A label cleaned for storage: control characters dropped, whitespace trimmed, at most 60 characters.
+    /// Control (Cc) and format (Cf) characters: bidi overrides and isolates, zero-width characters, BOM, and so on.
+    /// A label with these could imitate another device's name, so they never survive.
+    fn is_hidden_char(c: char) -> bool {
+        c.is_control()
+            || matches!(c as u32,
+                0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
+                | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+    }
+
+    /// A label cleaned for storage: control and format characters dropped, whitespace trimmed, at most 60
+    /// characters. Lazy: it stops reading after 60 kept characters, however long the input is.
     pub fn clean_label(label: &str) -> String {
-        label.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(60).collect()
+        let s: String = label.chars().filter(|c| !Self::is_hidden_char(*c)).take(60).collect();
+        s.trim().to_string()
     }
 
     /// Sets this device's own label (an empty label removes it).
@@ -258,11 +273,32 @@ impl Drive {
         Ok(())
     }
 
-    /// Every known label, by device key.
+    /// Drops the labels of every device whose key is not in `paired` (call it with the node's current device
+    /// list; `set_device_label` itself does not know that list, so it does not prune).
+    pub fn prune_device_labels(&self, paired: &[String]) -> Result<()> {
+        let m = self.doc.get_map("devices");
+        let stale: Vec<String> = m.keys().map(|k| k.to_string()).filter(|k| !paired.contains(k)).collect();
+        for k in &stale {
+            m.delete(k)?;
+        }
+        if !stale.is_empty() {
+            self.doc.commit();
+        }
+        Ok(())
+    }
+
+    /// Every known label, by device key. Keys that are not 64 lowercase hex characters are skipped (a peer can
+    /// write any key), and at most `MAX_LABELS` entries are returned.
     pub fn device_labels(&self) -> BTreeMap<String, String> {
         let m = self.doc.get_map("devices");
         let mut out = BTreeMap::new();
         for k in m.keys() {
+            if out.len() >= MAX_LABELS {
+                break;
+            }
+            if !(k.len() == 64 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+                continue;
+            }
             if let Some(ValueOrContainer::Value(LoroValue::String(s))) = m.get(&k) {
                 out.insert(k.to_string(), Self::clean_label(&s));
             }
@@ -674,6 +710,47 @@ mod tests {
         let mut r2 = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
         assert!(r2.restore_cache(&bad).is_err());
         assert!(r.restore_cache(&sealed).is_err());
+    }
+
+    #[test]
+    fn labels_lose_format_characters_and_are_cut_lazily() {
+        let nasty = format!("\u{202E}AI\u{200B} assistant\u{2066}\u{FEFF}\u{2060}\u{200F}{}", "\u{200B}x".repeat(5_000_000));
+        assert!(nasty.len() > 10_000_000);
+        let c = Drive::clean_label(&nasty);
+        assert_eq!(c.chars().count(), 60);
+        assert!(c.starts_with("AI assistantxxx"));
+        assert!(c.chars().all(|ch| !Drive::is_hidden_char(ch)));
+        assert_eq!(Drive::clean_label("\u{202E}\u{200B} \u{FEFF}"), "");
+        assert_eq!(Drive::clean_label("  Anna's laptop\n"), "Anna's laptop");
+        // set_device_label stores the clean form
+        let d = drive();
+        d.set_device_label(&nasty).unwrap();
+        assert_eq!(d.device_labels()[&d.device_pub()], c);
+    }
+
+    #[test]
+    fn hostile_label_map_is_bounded_and_prunable() {
+        let d = drive();
+        let m = d.doc.get_map("devices");
+        for i in 0..10_000 {
+            m.insert(&format!("junk{i}"), "spoof").unwrap();
+        }
+        for i in 0..10_000 {
+            m.insert(&format!("{i:064X}"), "uppercase").unwrap(); // not lowercase hex
+        }
+        for i in 0..1_000 {
+            m.insert(&format!("{i:064x}"), format!("peer {i}")).unwrap();
+        }
+        d.doc.commit();
+        let l = d.device_labels();
+        assert_eq!(l.len(), 256);
+        assert!(l.keys().all(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
+        // Pruning to the paired list leaves only those (and only the valid ones are readable anyway).
+        let keep = vec![format!("{:064x}", 3), format!("{:064x}", 7)];
+        d.prune_device_labels(&keep).unwrap();
+        let l = d.device_labels();
+        assert_eq!(l.keys().cloned().collect::<Vec<_>>(), keep);
+        assert_eq!(d.doc.get_map("devices").len(), 2);
     }
 
     #[test]

@@ -294,7 +294,14 @@ impl App {
             }
             *last = t;
         }
-        self.store.touch_seen(aid, dev);
+        // File I/O under the account lock: off the async workers (inline only when there is no runtime).
+        let (st, aid, dev) = (self.store.clone(), aid.to_string(), dev.to_string());
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(move || st.touch_seen(&aid, &dev));
+            }
+            Err(_) => st.touch_seen(&aid, &dev),
+        }
     }
 
     /// Rejects a write whose signature was already used inside the skew window.

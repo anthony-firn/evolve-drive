@@ -118,9 +118,13 @@ impl Store {
     }
 
     /// Records that a registered device just made a request. Best effort: a failure only loses a timestamp.
+    /// Takes the account lock `remove_device` holds and checks the certificate under it, so a revoke cannot leave
+    /// a `seen` file behind. Blocking file I/O: call it off the async workers.
     pub fn touch_seen(&self, aid: &str, dev: &str) {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
         let d = self.dir(aid).join("seen");
-        if fs::create_dir_all(&d).is_err() || self.device_cert(aid, dev).is_none() {
+        if self.device_cert(aid, dev).is_none() || fs::create_dir_all(&d).is_err() {
             return;
         }
         if let Ok(f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(d.join(dev)) {
@@ -314,6 +318,31 @@ mod tests {
         assert!(!s.put_blob(&aid, &format!("{:064x}", 9), &[9], 4 * MIN_CHARGE, 100).unwrap());
         // Object count cap, independent of bytes.
         assert!(!s.put_blob(&aid, &format!("{:064x}", 10), &[9], u64::MAX, 3).unwrap());
+    }
+
+    #[test]
+    fn touch_seen_waits_for_a_revoke_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(dir.path()).unwrap());
+        let aid = "a".repeat(64);
+        let dev = format!("{:064x}", 0);
+        assert_eq!(s.create_account(&aid, &acct(), &dev, "cert", 1).unwrap(), Created::Ok);
+        let l = s.lock_of(&aid);
+        let g = l.lock().unwrap(); // a revoke is in progress
+        let s2 = s.clone();
+        let (a2, d2) = (aid.clone(), dev.clone());
+        let t = std::thread::spawn(move || s2.touch_seen(&a2, &d2));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fs::remove_file(s.dir(&aid).join("devices").join(&dev)).unwrap(); // the revoke removes the certificate
+        drop(g);
+        t.join().unwrap();
+        assert!(!s.dir(&aid).join("seen").join(&dev).exists(), "no orphan seen file");
+        // A device that is still registered is recorded.
+        assert_eq!(s.add_device(&aid, &dev, "cert", u64::MAX, 1000).unwrap(), Added::Ok);
+        s.touch_seen(&aid, &dev);
+        assert!(s.device_times(&aid, &dev).1.is_some());
+        s.remove_device(&aid, &dev).unwrap();
+        assert!(!s.dir(&aid).join("seen").join(&dev).exists());
     }
 
     fn acct() -> AccountFile {

@@ -560,7 +560,15 @@ fn device_list_has_times_but_no_names_and_labels_stay_in_the_drive() {
         assert_eq!(l[&b.device_pub()], "AI assistant (workstation)");
     }
     // The node lists keys and times, and has nothing it could show as a name.
-    let info = c.device_info(&a).unwrap();
+    // The "last used" time is written off the request path: give it a moment.
+    let mut info = c.device_info(&a).unwrap();
+    for _ in 0..50 {
+        if info.iter().all(|i| i.last_seen.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        info = c.device_info(&a).unwrap();
+    }
     assert_eq!(info.len(), 2);
     for i in &info {
         assert_eq!(i.device.len(), 64);

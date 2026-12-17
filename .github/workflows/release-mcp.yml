@@ -99,6 +99,26 @@ jobs:
     permissions:
       contents: write
     steps:
+      # A release may only come from a commit that is on main. Full history of this job only, so the
+      # ancestor check is exact. Dry runs (workflow_dispatch, any branch) skip it.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        if: github.ref_type == 'tag'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tagged commit must be on main
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "tag $TAG ($SHA) is not on main; releases are cut from main only" >&2
+            exit 1
+          fi
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: archive-*
