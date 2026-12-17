@@ -696,6 +696,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "evolve-drive-mcp"
+version = "0.1.0"
+dependencies = [
+ "evolve-drive-core",
+ "evolve-drive-node",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "evolve-drive-node"
 version = "0.1.0"
 dependencies = [

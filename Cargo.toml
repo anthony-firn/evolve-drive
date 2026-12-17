@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/node", "crates/wasm"]
+members = ["crates/core", "crates/node", "crates/wasm", "crates/mcp"]
 exclude = ["spikes"]
 
 [workspace.package]
@@ -15,6 +15,13 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# evolve-drive-mcp (cargo install --profile mcp, and the release binaries): unwinding, so a panic in one tool call
+# becomes an error for that call and the session stays alive. The node keeps `abort`: a panic there should restart it
+# rather than leave a poisoned lock behind.
+[profile.mcp]
+inherits = "release"
+panic = "unwind"
 
 # The browser build (scripts/build-web.sh): smallest size; the page is loaded once and cached.
 [profile.wasm]
