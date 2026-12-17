@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! <dir>/accounts/<account id>/account.json     public key, sealed keyring, recovery hash
-//!                            /devices/<pub>    certificate (hex signature)
+//!                            /devices/<pub>    certificate (hex signature); its mtime is when the device was added
+//!                            /seen/<pub>       empty; its mtime is when the device last made a request (updated at most every 10 min)
 //!                            /blobs/<id>       ciphertext
 //!                            /updates/<seq>    ciphertext, seq zero-padded to 12 digits
 //! ```
@@ -109,6 +110,24 @@ impl Store {
         v
     }
 
+    /// Seconds since the epoch of when the device was added (the certificate file's time) and when it last made a
+    /// signed request (`None` if never recorded). Times only: the node holds no names for devices.
+    pub fn device_times(&self, aid: &str, dev: &str) -> (Option<u64>, Option<u64>) {
+        let secs = |p: PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        (secs(self.dir(aid).join("devices").join(dev)), secs(self.dir(aid).join("seen").join(dev)))
+    }
+
+    /// Records that a registered device just made a request. Best effort: a failure only loses a timestamp.
+    pub fn touch_seen(&self, aid: &str, dev: &str) {
+        let d = self.dir(aid).join("seen");
+        if fs::create_dir_all(&d).is_err() || self.device_cert(aid, dev).is_none() {
+            return;
+        }
+        if let Ok(f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(d.join(dev)) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     fn write_atomic(path: &Path, data: &[u8]) -> Res<()> {
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let mut f = fs::File::create(&tmp)?;
@@ -170,6 +189,7 @@ impl Store {
         let p = self.dir(aid).join("devices").join(dev);
         let len = fs::metadata(&p)?.len();
         fs::remove_file(p)?;
+        let _ = fs::remove_file(self.dir(aid).join("seen").join(dev));
         let mut u = self.usage.lock().unwrap();
         if let Some(e) = u.get_mut(aid) {
             e.bytes = e.bytes.saturating_sub(charge_of(len));

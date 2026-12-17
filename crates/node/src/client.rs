@@ -9,6 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
 
+/// One device as the node lists it: its key and two times. Never a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub device: String,
+    pub added: Option<u64>,
+    pub last_seen: Option<u64>,
+}
+
 pub struct Client {
     base: String,
     agent: ureq::Agent,
@@ -104,6 +112,18 @@ impl Client {
         let v = self.signed(d, "GET", &format!("/v1/accounts/{}/devices", d.account_id()), b"")?;
         let j: serde_json::Value = serde_json::from_slice(&v).map_err(|e| e.to_string())?;
         j["devices"].as_array().ok_or_else(bad_reply)?.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(bad_reply)).collect()
+    }
+
+    /// The account's devices with when each was added and last used (seconds since the epoch, if the node knows).
+    pub fn device_info(&self, d: &Drive) -> Res<Vec<DeviceInfo>> {
+        let v = self.signed(d, "GET", &format!("/v1/accounts/{}/devices", d.account_id()), b"")?;
+        let j: serde_json::Value = serde_json::from_slice(&v).map_err(|e| e.to_string())?;
+        j["info"]
+            .as_array()
+            .ok_or_else(bad_reply)?
+            .iter()
+            .map(|i| Ok(DeviceInfo { device: i["device"].as_str().ok_or_else(bad_reply)?.to_string(), added: i["added"].as_u64(), last_seen: i["last_seen"].as_u64() }))
+            .collect()
     }
 
     pub fn revoke_device(&self, d: &Drive, device_pub: &str) -> Res<()> {
