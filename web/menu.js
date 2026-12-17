@@ -14,6 +14,16 @@ const ICONS = {
   move: 'M5 12h14m-5-5 5 5-5 5', copy: 'M9 9h10v11H9zM5 15V4h10', cut: 'M6 6a3 3 0 1 0 0 .01M6 18a3 3 0 1 0 0 .01M8 8l12 12M8 16 20 4',
   paste: 'M9 4h6v3H9zM7 5H5v16h14V5h-2', clear: 'M5 5l14 14M19 5 5 19', file2: 'M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z',
   tab: 'M3 7h18v12H3zM3 7l2-3h6l2 3', check: 'm5 12 5 5 9-10',
+  underline: 'M7 4v7a5 5 0 0 0 10 0V4M5 20h14', strike: 'M5 12h14M16 7a4 3 0 0 0-4-2c-2.5 0-4 1.2-4 2.8 0 4 8 2.4 8 6.4 0 1.8-1.8 2.8-4 2.8a4.6 3.4 0 0 1-4.4-2.5',
+  textcolor: 'M8 15 12 5l4 10M9.4 12h5.2M5 20h14', fillcolor: 'm5 12 7-7 7 7-6 6a2 2 0 0 1-2.8 0zM5 12h14M20 16c0 1.2-.8 2-1.5 2S17 17.2 17 16c.5-1 1-1.6 1.5-2.2.5.6 1.5 1.2 1.5 2.2',
+  borders: 'M4 4h16v16H4zM12 4v16M4 12h16', merge: 'M4 4h16v16H4zM4 9h5m6 0h5M9 9v2M15 9v2M9 15h6m-3-3v6',
+  alignleft: 'M4 6h16M4 10h10M4 14h16M4 18h10', aligncenter: 'M4 6h16M7 10h10M4 14h16M7 18h10', alignright: 'M4 6h16M10 10h10M4 14h16M10 18h10',
+  valigntop: 'M4 4h16M12 20V8m-4 4 4-4 4 4', valignmid: 'M4 12h16M12 4v4m-3-2 3 2 3-2M12 20v-4m-3 2 3-2 3 2', valignbottom: 'M4 20h16M12 4v12m-4-4 4 4 4-4',
+  wrap: 'M4 6h16M4 12h13a3 3 0 0 1 0 6h-4m2-2-2 2 2 2M4 18h5', paint: 'M6 4h10v5H6zM16 6.5h2.5v5H11v3M9.5 14.5h3V21h-3z',
+  clearfmt: 'M6 5h12M12 5l-2 14M9 19h6M4 4l16 16', decless: 'M3 17h.01M7 8l-3 3 3 3M4 11h5M13 7h3a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-3zM18 17h.01', decmore: 'M3 17h.01M6 8h3a1.8 1.8 0 0 1 2 2v2a2 2 0 0 1-2 2H6zM14 11h5m-2-3 3 3-3 3M10 17h.01M14 17h.01',
+  down: 'm6 9 6 6 6-6', gridlines: 'M4 4h16v16H4zM4 9h16M4 15h16M9 4v16M15 4v16',
+  hide: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16', show: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4',
+  freeze: 'M4 4h16v16H4zM4 9h16M9 4v16',
 };
 export function icon(name, cls = 'ico') {
   // Built with createElementNS and setAttribute only: no HTML parsing, so it works under Trusted Types.
@@ -25,6 +35,21 @@ export function icon(name, cls = 'ico') {
   const path = document.createElementNS(NS, 'path');
   path.setAttribute('d', ICONS[name] || '');
   svg.append(path);
+  return svg;
+}
+
+// Border-place icons: a faint dotted 2 x 2 grid with the edges the command sets drawn solid, as in other spreadsheets.
+const EDGE = { t: 'M3 3h14', b: 'M3 17h14', l: 'M3 3v14', r: 'M17 3v14', h: 'M3 10h14', v: 'M10 3v14' };
+const BORDER_ON = { all: 'tblrhv', inner: 'hv', horizontal: 'h', vertical: 'v', outer: 'tblr', left: 'l', top: 't', right: 'r', bottom: 'b', clear: '' };
+export function borderIcon(place) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  for (const [k, v] of Object.entries({ viewBox: '0 0 20 20', width: '20', height: '20', fill: 'none', 'aria-hidden': 'true', class: 'ico bi' })) svg.setAttribute(k, v);
+  const line = (d, cls) => { const p = document.createElementNS(NS, 'path'); p.setAttribute('d', d); p.setAttribute('class', cls); svg.append(p); };
+  line(Object.values(EDGE).join(''), 'bi-dim');
+  const on = BORDER_ON[place] ?? '';
+  for (const k of on) line(EDGE[k], 'bi-on');
+  if (place === 'clear') line('M5 5l10 10M15 5 5 15', 'bi-on');
   return svg;
 }
 
@@ -162,4 +187,72 @@ export function ask(title, value = '', okLabel = 'OK') {
     document.body.append(shade);
     input.focus(); input.select();
   });
+}
+
+// ---- small popups: a panel under an element (colour palette, borders) ----
+let panel = null;
+export function closePanel() { if (panel) panel.close(); }
+
+/** Opens `content` (an element) in a popup under `anchor`. Closes on Escape, on a click elsewhere and when asked to. */
+export function openPanel(anchor, content, { returnTo = anchor } = {}) {
+  closePanel(); closeMenu();
+  const el = document.createElement('div');
+  el.className = 'panel'; el.setAttribute('role', 'dialog'); el.tabIndex = -1;
+  el.append(content);
+  document.body.append(el);
+  const r = anchor.getBoundingClientRect();
+  const w = el.offsetWidth, hh = el.offsetHeight;
+  el.style.left = Math.max(6, Math.min(r.left, innerWidth - w - 6)) + 'px';
+  el.style.top = Math.max(6, Math.min(r.bottom + 2, innerHeight - hh - 6)) + 'px';
+  const close = () => {
+    if (panel && panel.el === el) panel = null;
+    el.remove();
+    document.removeEventListener('pointerdown', away, true);
+    document.removeEventListener('keydown', onKey, true);
+    removeEventListener('resize', close);
+    if (returnTo && returnTo.isConnected && returnTo.focus) returnTo.focus();
+  };
+  const away = (ev) => { if (!el.contains(ev.target) && !(ev.target.closest && ev.target.closest('.panel'))) close(); };
+  const onKey = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); close(); } };
+  document.addEventListener('pointerdown', away, true);
+  document.addEventListener('keydown', onKey, true);
+  addEventListener('resize', close);
+  panel = { el, close };
+  return panel;
+}
+
+const HEX = /^#[0-9a-f]{6}$/;
+/** True for a colour exactly as the document stores it: #rrggbb in lower case. */
+export const isColor = (c) => typeof c === 'string' && HEX.test(c);
+const hues = ['#ff0000', '#ff9900', '#ffff00', '#00ff00', '#00ffff', '#4a86e8', '#0000ff', '#9900ff', '#ff00ff', '#e91e63'];
+const greys = ['#000000', '#434343', '#666666', '#999999', '#b7b7b7', '#cccccc', '#d9d9d9', '#efefef', '#f3f3f3', '#ffffff'];
+const mix = (c, t) => '#' + [1, 3, 5].map((i) => { const v = parseInt(c.slice(i, i + 2), 16); return Math.round(t >= 0 ? v + (255 - v) * t : v * (1 + t)).toString(16).padStart(2, '0'); }).join('');
+/** The palette rows: greys, vivid colours, then three lighter and two darker shades of each. */
+export const PALETTE = [greys, hues, ...[0.8, 0.6, 0.4].map((t) => hues.map((c) => mix(c, t))), ...[-0.25, -0.5].map((t) => hues.map((c) => mix(c, t)))];
+
+/** A colour palette under `anchor`: a click on a swatch calls `onPick('#rrggbb')`; "Reset" calls `onPick('')`; "Custom" opens the browser's colour input. */
+export function openPalette(anchor, { current = '', title = 'Colour', resetLabel = 'Reset', onPick }) {
+  const box = document.createElement('div');
+  box.className = 'palette'; box.setAttribute('aria-label', title);
+  const pick = (c) => { closePanel(); onPick(c); };
+  for (const row of PALETTE) {
+    const line = document.createElement('div'); line.className = 'swrow';
+    for (const c of row) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'sw' + (c === current ? ' cur' : ''); b.dataset.color = c; b.title = c; b.setAttribute('aria-label', c);
+      b.style.background = c;
+      b.onclick = () => pick(c);
+      line.append(b);
+    }
+    box.append(line);
+  }
+  const foot = document.createElement('div'); foot.className = 'palfoot';
+  const reset = document.createElement('button'); reset.type = 'button'; reset.className = 'palbtn'; reset.id = 'pal-reset'; reset.textContent = resetLabel; reset.onclick = () => pick('');
+  const lab = document.createElement('label'); lab.className = 'palbtn'; lab.textContent = 'Custom ';
+  const inp = document.createElement('input'); inp.type = 'color'; inp.id = 'pal-custom'; inp.value = isColor(current) ? current : '#000000'; inp.setAttribute('aria-label', 'Custom colour');
+  inp.onchange = () => { if (isColor(inp.value)) pick(inp.value); };
+  lab.append(inp);
+  foot.append(reset, lab);
+  box.append(foot);
+  return openPanel(anchor, box);
 }

@@ -259,6 +259,38 @@ impl Engine {
     pub fn sheet_col_width(&mut self, id: &str, tab: &str, col: u32, width: f64) -> Result<(), JsError> {
         js(js(self.d.sheet(id))?.set_col_width(tab, col as usize, width))
     }
+    /// `mode`: all, h, v or unmerge.
+    #[wasm_bindgen(js_name = sheetMerge)]
+    pub fn sheet_merge(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, mode: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.merge(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize, mode))
+    }
+    #[wasm_bindgen(js_name = sheetHide)]
+    pub fn sheet_hide(&mut self, id: &str, tab: &str, axis: &str, at: u32, n: u32, hidden: bool) -> Result<(), JsError> {
+        let axis = js(core::sheet::Axis::parse(axis))?;
+        js(js(self.d.sheet(id))?.set_hidden(tab, axis, at as usize, n as usize, hidden))
+    }
+    /// Zero or less goes back to the standard height.
+    #[wasm_bindgen(js_name = sheetRowHeight)]
+    pub fn sheet_row_height(&mut self, id: &str, tab: &str, row: u32, height: f64) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_row_height(tab, row as usize, height))
+    }
+    #[wasm_bindgen(js_name = sheetFreeze)]
+    pub fn sheet_freeze(&mut self, id: &str, tab: &str, rows: u32, cols: u32) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_freeze(tab, rows as usize, cols as usize))
+    }
+    #[wasm_bindgen(js_name = sheetGridlines)]
+    pub fn sheet_gridlines(&mut self, id: &str, tab: &str, show: bool) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_gridlines(tab, show))
+    }
+    /// The formats of a range as JSON, for the paint format brush.
+    #[wasm_bindgen(js_name = sheetCopyFormat)]
+    pub fn sheet_copy_format(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.copy_format(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize))
+    }
+    #[wasm_bindgen(js_name = sheetPasteFormat)]
+    pub fn sheet_paste_format(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, json: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.paste_format(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize, json))
+    }
     #[wasm_bindgen(js_name = sheetAddTab)]
     pub fn sheet_add_tab(&mut self, id: &str, name: &str) -> Result<String, JsError> {
         js(js(self.d.sheet(id))?.add_tab(name))
@@ -310,6 +342,12 @@ impl Engine {
     #[wasm_bindgen(js_name = sheetExportXlsx)]
     pub fn sheet_export_xlsx(&mut self, id: &str) -> Result<Vec<u8>, JsError> {
         js(js(self.d.sheet(id))?.export_xlsx())
+    }
+
+    /// What the last xlsx import or export left out, as a JSON array of texts (taken: the next call is empty).
+    #[wasm_bindgen(js_name = sheetTakeWarnings)]
+    pub fn sheet_take_warnings(&mut self, id: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.sheet(id))?.take_warnings()))
     }
 
     // ---- pairing, approving side ----

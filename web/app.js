@@ -130,22 +130,31 @@ function start() {
 function nodeField() {
   const input = h('input', { id: 'node', type: 'text', value: node, placeholder: 'https://drive.example.org', autocomplete: 'off', spellcheck: 'false' });
   const note = h('p', { class: 'muted', id: 'node-note' }, 'Your own node, as https://... (or http://localhost:8787 if it runs on this computer; browsers block plain http to other machines).');
+  nodeFilled = Promise.resolve();
   if (!node && location.protocol.startsWith('http')) {
-    probeNode(location.origin).then((info) => {
+    nodeFilled = probeNode(location.origin).then((info) => {
       if (info && !input.value) { input.value = location.origin; note.textContent = 'This page is served by a node, so its address is filled in.'; }
     });
   }
   return h('div', {}, h('label', { for: 'node' }, 'Your node'), input, note);
 }
-function readNode() { node = checkNodeUrl(document.getElementById('node').value.trim()); return node; }
+// The address field of a node served by this page is filled in once the node has answered. An action that reads the
+// field waits for that, so a quick click on "Create" or "Add this device" does not find it empty.
+let nodeFilled = Promise.resolve();
+async function readNode() { await nodeFilled; node = checkNodeUrl(document.getElementById('node').value.trim()); return node; }
 
+
+let landOnSheet = false; // after the Emergency Kit, open a new spreadsheet instead of the drive list
 function welcomeScreen() {
   mode = 'node';
+  landOnSheet = false; // a New spreadsheet started and abandoned must not follow the node path
   show(h('section', {},
     h('p', {}, 'Encrypted file sharing and spreadsheets. Everything is encrypted in this page before it is stored; whoever stores it only ever sees ciphertext.'),
     h('div', { class: 'choice' },
-      h('button', { id: 'btn-start-local', class: 'primary', onclick: localScreen }, 'Start in this browser (no setup)'),
-      h('p', { class: 'muted' }, 'Try it now. Your drive lives only in this browser, encrypted. Other devices cannot join until you move it to a node.')),
+      h('div', { class: 'choicebtns' },
+        h('button', { id: 'btn-start-local', class: 'primary', onclick: () => localScreen() }, 'Start in this browser (no setup)'),
+        h('button', { id: 'btn-new-sheet', onclick: () => localScreen({ sheet: true }) }, icon('sheet'), 'New spreadsheet')),
+      h('p', { class: 'muted' }, 'Try it now. Your drive lives only in this browser, encrypted. Other devices cannot join until you move it to a node. "New spreadsheet" does the same and opens a blank spreadsheet (Evolve Grid) straight away.')),
     h('div', { class: 'choice' },
       h('button', { id: 'btn-connect-node', onclick: nodeScreen }, 'Connect to your node'),
       h('p', { class: 'muted' }, 'Run your own storage node (',
@@ -153,17 +162,19 @@ function welcomeScreen() {
         '), then use it from all your devices.'))));
 }
 
-function localScreen() {
+function localScreen({ sheet = false } = {}) {
+  landOnSheet = sheet;
   show(h('section', {},
-    h('h2', {}, 'Start in this browser'),
+    h('h2', {}, sheet ? 'Start a spreadsheet in this browser' : 'Start in this browser'),
     h('p', { class: 'muted' }, 'Clearing this site\'s data in your browser deletes the drive. Keep the Emergency Kit and use "Move to a node" when you want backups or a second device.'),
     h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
     h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
     h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
-    h('div', {}, h('button', { id: 'btn-create-local', onclick: () => guarded(createLocal) }, 'Create drive'), h('button', { onclick: welcomeScreen }, 'Back'))));
+    h('div', {}, h('button', { id: 'btn-create-local', onclick: () => guarded(createLocal) }, sheet ? 'Create spreadsheet' : 'Create drive'), h('button', { onclick: welcomeScreen }, 'Back'))));
 }
 
 function nodeScreen() {
+  landOnSheet = false;
   show(h('section', {},
     h('h2', {}, 'Connect to your node'),
     nodeField(),
@@ -189,7 +200,7 @@ function newEngine(pass) {
 }
 
 async function createAccount() {
-  readNode();
+  await readNode();
   const code = document.getElementById('setup-code').value.trim();
   const pass = document.getElementById('pass').value;
   if (!code) throw new Error('Enter the node\'s setup code (see its log).');
@@ -235,7 +246,7 @@ function kitScreen() {
       h('div', {}, 'Secret Key ', h('code', { id: 'kit-secret', class: 'big' }, engine.secretKey()))),
     h('p', {}, h('a', { href: url, download: 'evolve-drive-emergency-kit.txt', id: 'kit-download' }, 'Download the kit')),
     h('label', {}, h('input', { type: 'checkbox', id: 'kit-saved' }), ' I have saved my Emergency Kit'),
-    h('button', { id: 'btn-kit-continue', onclick: () => { if (document.getElementById('kit-saved').checked) driveScreen(); else say('Tick the box once you have saved the kit.', true); } }, 'Continue')));
+    h('button', { id: 'btn-kit-continue', onclick: () => { if (document.getElementById('kit-saved').checked) { const sheet = landOnSheet; landOnSheet = false; driveScreen({ newSheet: sheet }); } else say('Tick the box once you have saved the kit.', true); } }, 'Continue')));
 }
 
 function unlockScreen() {
@@ -266,7 +277,7 @@ function recoverScreen() {
     h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text' }),
     h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
     h('div', {}, h('button', { id: 'btn-recover-go', onclick: () => guarded(async () => {
-      readNode();
+      await readNode();
       const acc = document.getElementById('rec-account').value.trim();
       const secret = document.getElementById('rec-secret').value;
       const pass = document.getElementById('rec-pass').value;
@@ -289,7 +300,7 @@ const PAIR_FAIL = 'The code did not match, or the messages were changed on the w
 let pairRun = 0; // a newer pairing (or Cancel) stops the older polling loop
 
 async function pairNewDevice() {
-  readNode();
+  await readNode();
   const me = ++pairRun;
   clearInterval(pollTimer);
   let p;
@@ -355,11 +366,15 @@ function allFolders(parent = '', prefix = '', out = []) {
   return out;
 }
 
-async function driveScreen() {
+async function driveScreen({ newSheet = false } = {}) {
   clearInterval(pollTimer);
   closeSheet();
   await guarded(sync);
-  render();
+  if (newSheet) {
+    // the first-run "New spreadsheet": land in a blank sheet; "Drive" in its bar goes to the list
+    await guarded(async () => { const sid = engine.newSheet(undefined, 'Untitled spreadsheet'); await sync(); openSheetEntry(JSON.parse(engine.get(sid))); });
+  }
+  if (!activeSheet) render();
   pollTimer = setInterval(() => guarded(async () => {
     await sync();
     if (activeSheet) activeSheet.refresh();
@@ -543,7 +558,7 @@ function moveScreen() {
 }
 
 async function moveToNode() {
-  readNode();
+  await readNode();
   const code = document.getElementById('setup-code').value.trim();
   if (!code) throw new Error('Enter the node\'s setup code (see its log).');
   const progress = document.getElementById('move-progress');

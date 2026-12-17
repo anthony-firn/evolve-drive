@@ -6,6 +6,7 @@ pub mod csv;
 pub mod drive;
 pub mod error;
 pub mod files;
+pub mod format;
 pub mod keys;
 pub mod pair;
 pub mod sheet;
