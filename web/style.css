@@ -61,6 +61,15 @@ td.ac { width: 2.4rem; text-align: right; }
 .empty p { margin: 0.3rem 0; }
 .foot { border-top: 1px solid var(--line); padding-top: 0.6rem; }
 
+/* Devices */
+#devices td { vertical-align: top; }
+#devices .dev-name { word-break: break-word; }
+#devices .dev-times { white-space: nowrap; }
+#devices .dev-actions { text-align: right; }
+#devices .dev-confirm { display: block; margin-bottom: 0.3rem; color: var(--danger); text-align: left; }
+.badge { margin-left: 0.5rem; padding: 0.05rem 0.45rem; border: 1px solid var(--accent); border-radius: 999px; color: var(--accent); font-size: 0.78rem; }
+button.danger { color: var(--danger); border-color: var(--danger); }
+
 /* Menus and dialogs */
 .menu { position: fixed; z-index: 50; min-width: 13rem; max-width: 20rem; padding: 0.3rem; background: var(--raised); border: 1px solid var(--line2); border-radius: 8px; box-shadow: var(--shadow); outline: none; font-size: 0.9rem; }
 .menu.scroll { max-height: calc(100vh - 12px); overflow-y: auto; }
