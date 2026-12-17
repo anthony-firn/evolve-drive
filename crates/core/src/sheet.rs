@@ -993,6 +993,26 @@ impl SheetDoc {
         SheetDoc::new_inner(LoroDoc::new())
     }
 
+    /// Everything needed to rebuild this document later: the Loro peer id, the count of operations of this
+    /// peer already uploaded, and a full snapshot. See `Drive::export_cache`.
+    pub(crate) fn export_cache(&self) -> Result<(u64, i32, Vec<u8>)> {
+        self.doc.commit();
+        let snap = self.doc.export(ExportMode::Snapshot).map_err(|e| Error(format!("export: {e}")))?;
+        Ok((self.doc.peer_id(), self.acked, snap))
+    }
+
+    /// The inverse of `export_cache`. The document keeps its old peer id so that its not yet uploaded operations
+    /// are still this peer's next ones and are sent by the next `prepare_update`.
+    pub(crate) fn from_cache(peer: u64, acked: i32, snapshot: &[u8]) -> Result<SheetDoc> {
+        let doc = LoroDoc::new();
+        doc.import(snapshot)?;
+        doc.set_peer_id(peer)?;
+        let mut s = SheetDoc::new_inner(doc);
+        s.acked = acked;
+        s.inflight = acked;
+        Ok(s)
+    }
+
     /// A new sheet with one tab.
     pub fn create(first_tab: &str) -> Result<SheetDoc> {
         let doc = LoroDoc::new();
@@ -1281,7 +1301,7 @@ impl SheetDoc {
     }
 
     /// Used extent (rows, cols) of a tab: one past the last cell with content.
-    fn used(&mut self, tab: &str) -> Result<(usize, usize)> {
+    pub fn used(&mut self, tab: &str) -> Result<(usize, usize)> {
         let ix = self.tab_ix(tab)?;
         let h = tab_handles(&self.doc, tab)?;
         let t = &self.lay().tabs[ix];

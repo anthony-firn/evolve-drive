@@ -54,6 +54,26 @@ struct DeviceState {
 
 const SHEET_MAGIC: &[u8] = b"EVSH";
 
+/// What `export_cache` saves: the tree, the sheets, the upload queue and the sync cursor.
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    v: u32,
+    account: String,
+    cursor: u64,
+    peer: u64,
+    acked: i32,
+    doc: String,
+    pending: BTreeMap<String, String>,
+    sheets: BTreeMap<String, CacheSheet>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheSheet {
+    peer: u64,
+    acked: i32,
+    doc: String,
+}
+
 pub struct Drive {
     pub(crate) keyring: Keyring,
     pub(crate) device: DeviceKeys,
@@ -207,7 +227,8 @@ impl Drive {
         }
     }
 
-    fn check_name(name: &str) -> Result<()> {
+    /// Whether `name` is acceptable for a file, folder or sheet (checked again by every call that takes a name).
+    pub fn check_name(name: &str) -> Result<()> {
         let n = name.trim();
         if n.is_empty() || n.len() > 255 || n.contains('/') || n.contains('\0') {
             return err("invalid name");
@@ -264,6 +285,25 @@ impl Drive {
         self.add_file(parent, name, bytes.len() as u64, mtime, &mid)
     }
 
+    /// Replaces the content of an existing file in place (same node id, so moves and renames made elsewhere
+    /// still apply). Encrypts `bytes` and queues the blobs; the old blobs stay on the node.
+    pub fn replace_file(&mut self, id: &str, bytes: &[u8], mtime: i64) -> Result<()> {
+        let tid = self.live(id)?;
+        if self.meta_str(tid, "kind").as_deref() != Some("file") {
+            return err("not a file");
+        }
+        let (mut blobs, manifest, _) = encrypt_file(&self.keyring, bytes)?;
+        let mid = manifest.id.clone();
+        blobs.push(manifest);
+        self.queue_blobs(blobs);
+        let m = self.tree().get_meta(tid)?;
+        m.insert("size", bytes.len() as i64)?;
+        m.insert("mtime", mtime)?;
+        m.insert("manifest", mid.as_str())?;
+        self.doc.commit();
+        Ok(())
+    }
+
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
         Self::check_name(name)?;
         let id = self.live(id)?;
@@ -293,6 +333,74 @@ impl Drive {
             return err("not found");
         }
         Ok(id)
+    }
+
+    // ---- local cache ----
+
+    /// The whole working state of this device (tree, sheets, blobs and updates not yet uploaded, sync cursor),
+    /// sealed under a subkey of the drive key, for a local file. Only a device that holds the keys can open it.
+    pub fn export_cache(&self) -> Result<Vec<u8>> {
+        self.doc.commit();
+        let snap = self.doc.export(ExportMode::Snapshot).map_err(|e| Error(format!("export: {e}")))?;
+        let mut sheets = BTreeMap::new();
+        for (id, s) in &self.sheets {
+            let (peer, acked, doc) = s.export_cache()?;
+            sheets.insert(id.clone(), CacheSheet { peer, acked, doc: hex::encode(doc) });
+        }
+        let c = Cache {
+            v: 1,
+            account: self.account_id(),
+            cursor: self.cursor,
+            peer: self.doc.peer_id(),
+            acked: self.acked_counter,
+            doc: hex::encode(snap),
+            pending: self.pending.iter().map(|(k, v)| (k.clone(), hex::encode(v))).collect(),
+            sheets,
+        };
+        Ok(seal(&self.keyring.subkey("cache"), &self.cache_aad(), &serde_json::to_vec(&c)?))
+    }
+
+    /// Loads what `export_cache` saved into a freshly unlocked drive (one that has not synced or changed yet).
+    /// Anything that was not uploaded is uploaded by the next sync.
+    pub fn restore_cache(&mut self, data: &[u8]) -> Result<()> {
+        if self.cursor != 0 || !self.pending.is_empty() || !self.sheets.is_empty() {
+            return err("the cache can only be loaded into a new drive");
+        }
+        let c: Cache = serde_json::from_slice(&open(&self.keyring.subkey("cache"), &self.cache_aad(), data)?)?;
+        if c.v != 1 || c.account != self.account_id() {
+            return err("the cache is from another version or account");
+        }
+        let unhex = |s: &str| hex::decode(s).map_err(|_| Error("the cache is damaged".into()));
+        let doc = LoroDoc::new();
+        doc.import(&unhex(&c.doc)?)?;
+        doc.set_peer_id(c.peer)?;
+        let mut sheets = BTreeMap::new();
+        for (id, s) in &c.sheets {
+            sheets.insert(id.clone(), SheetDoc::from_cache(s.peer, s.acked, &unhex(&s.doc)?)?);
+        }
+        let mut pending = BTreeMap::new();
+        for (id, b) in &c.pending {
+            pending.insert(id.clone(), unhex(b)?);
+        }
+        self.doc = doc;
+        self.acked_counter = c.acked;
+        self.inflight_counter = c.acked;
+        self.cursor = c.cursor;
+        self.pending = pending;
+        self.sheets = sheets;
+        self.sheet_inflight = None;
+        Ok(())
+    }
+
+    fn cache_aad(&self) -> Vec<u8> {
+        format!("evolve-drive/v1/cache\n{}", self.account_id()).into_bytes()
+    }
+
+    /// True while something made here has not been uploaded yet.
+    pub fn has_unsent(&mut self) -> bool {
+        self.doc.commit();
+        let peer = self.doc.peer_id();
+        self.doc.oplog_vv().get(&peer).copied().unwrap_or(0) > self.acked_counter || !self.pending.is_empty() || self.sheets.values().any(|s| s.has_unsent())
     }
 
     // ---- upload queue ----
@@ -434,6 +542,12 @@ mod tests {
         let sub = d.mkdir(Some(&docs), "Sub").unwrap();
         assert!(d.mv(&docs, Some(&sub)).is_err(), "no cycles");
         assert!(d.mkdir(None, "a/b").is_err());
+        let m0 = d.get(&f).unwrap().manifest;
+        d.replace_file(&f, b"hello again", 9).unwrap();
+        let e = d.get(&f).unwrap();
+        assert_eq!((e.size, e.mtime, e.name.as_str()), (11, 9, "renamed.txt"));
+        assert_ne!(e.manifest, m0);
+        assert!(d.replace_file(&docs, b"x", 1).is_err(), "folders have no content");
         d.delete(&f).unwrap();
         assert_eq!(d.list(None).unwrap().len(), 1);
         assert!(d.get(&f).is_err());
@@ -469,6 +583,54 @@ mod tests {
         bad[40] ^= 1;
         assert!(b.apply_update(&bad).is_err());
         assert!(drive().apply_update(&ua).is_err());
+    }
+
+    #[test]
+    fn cache_keeps_unsent_work_and_continues_the_same_peer() {
+        let mut a = drive();
+        let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));
+        let docs = a.mkdir(None, "Docs").unwrap();
+        let f = a.put_file(Some(&docs), "n.txt", b"hello", 1).unwrap();
+        let sid = a.new_sheet(None, "Budget").unwrap();
+        {
+            let s = a.sheet(&sid).unwrap();
+            let tab = s.tabs()[0].id.clone();
+            s.set_cell(&tab, 0, 0, "42").unwrap();
+        }
+        a.cursor = 7;
+        let sealed = a.export_cache().unwrap();
+        assert!(!sealed.windows(4).any(|w| w == b"Docs"), "the cache is sealed");
+        // A new process: same keys, then the cache.
+        let st = a.seal_state("pw", KdfParams::FAST).unwrap();
+        let mut r = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
+        r.restore_cache(&sealed).unwrap();
+        assert_eq!((r.cursor, r.list(None).unwrap().len()), (7, 2));
+        assert_eq!(r.pending_blob_ids(), a.pending_blob_ids());
+        assert!(r.has_unsent());
+        // The not yet uploaded tree ops and sheet ops are still sent, and new ops continue after them.
+        let u1 = r.prepare_update().unwrap().unwrap();
+        r.ack_update();
+        r.mkdir(None, "After").unwrap();
+        let u2 = r.prepare_update().unwrap().unwrap();
+        b.apply_update(&u1).unwrap();
+        b.apply_update(&u2).unwrap();
+        let names: Vec<String> = b.list(None).unwrap().iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["After", "Docs", "Budget"]);
+        assert_eq!(b.get(&f).unwrap().size, 5);
+        while let Some(u) = r.prepare_sheet_update().unwrap() {
+            b.apply_update(&u).unwrap();
+            r.ack_sheet_update();
+        }
+        let s = b.sheet(&sid).unwrap();
+        let tab = s.tabs()[0].id.clone();
+        assert_eq!(s.input(&tab, 0, 0).unwrap(), "42");
+        // Wrong account, damaged data and a drive that already has state are refused.
+        assert!(drive().restore_cache(&sealed).is_err());
+        let mut bad = sealed.clone();
+        bad[30] ^= 1;
+        let mut r2 = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
+        assert!(r2.restore_cache(&bad).is_err());
+        assert!(r.restore_cache(&sealed).is_err());
     }
 
     #[test]
