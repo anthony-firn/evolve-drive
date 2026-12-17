@@ -96,22 +96,37 @@ fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
         println!("The code works once and expires in 10 minutes. Waiting...");
     })?;
     let meta = state::save(dir, node, &name, &d, KdfParams::DEFAULT)?;
-    println!("\nPaired as \"{}\" (the node lists devices by key, not by name).", meta.name);
+    println!("\nPaired as \"{}\". The node lists devices by key only; the name is kept inside your encrypted drive.", meta.name);
     println!("Device state saved in {} (private to your user). It can open your whole drive: guard it like a password.", dir.display());
     let mut s = Session::open_locked(dir, Policy::default(), lock)?;
+    // The node lists devices by key only. The name goes inside the encrypted drive, where the web app's
+    // Devices screen reads it.
+    let labelled = s.drive.set_device_label(&name).is_ok();
     match s.sync() {
-        Ok(()) => println!("First sync done. Next: add `evolve-drive-mcp` to your AI client (see docs/mcp.md)."),
+        Ok(()) => {
+            if labelled {
+                println!("Registered the label \"{}\" in your drive (encrypted; the web app's Devices screen shows it).", meta.name);
+            }
+            println!("First sync done. Next: add `evolve-drive-mcp` to your AI client (see docs/mcp.md).");
+        }
         Err(e) => println!("Paired, but the first sync failed ({e}). It will retry when the server runs."),
     }
     Ok(())
 }
 
 fn status(a: &Args, dir: &PathBuf) -> Result<(), String> {
-    let (m, d) = state::load(dir)?;
+    let (m, mut d) = state::load(dir)?;
+    if let Ok(bytes) = std::fs::read(dir.join("drive.cache")) {
+        let _ = d.restore_cache(&bytes); // read only: an unreadable cache is left for the server to deal with
+    }
     println!("State folder : {}", dir.display());
     println!("Account      : {}", state::short(&m.account_id));
     println!("Node         : {}", m.node);
     println!("Device       : {} \"{}\"", state::short(&m.device_pub), m.name);
+    match d.device_labels().get(&m.device_pub) {
+        Some(l) => println!("Label        : \"{l}\" (registered in your drive; shown in the web app's Devices screen)"),
+        None => println!("Label        : not registered yet (it is written at the next sync; expected \"{}\")", m.name),
+    }
     println!("Paired       : {}", when(m.paired_at));
     println!("Last sync    : {}", state::last_sync(dir).map(when).unwrap_or_else(|| "never".into()));
     if a.check {
@@ -131,10 +146,16 @@ fn unpair(a: &Args, dir: &PathBuf) -> Result<(), String> {
     let _lock = state::Lock::acquire(dir)?; // not while a server is using this state
     if !a.local_only {
         match state::load(dir) {
-            Ok((m, d)) => match Client::new(&m.node).revoke_device(&d, &m.device_pub) {
-                Ok(()) => println!("Revoked this device on the node: it can no longer sync."),
-                Err(e) => println!("Could not revoke this device on the node ({e}). Continuing with the local part; try again later or see docs/mcp.md."),
-            },
+            Ok((m, mut d)) => {
+                // Take this device's label out of the drive first (best effort), so the Devices screen does not keep a name for it.
+                if d.set_device_label("").is_ok() {
+                    let _ = Client::new(&m.node).sync(&mut d);
+                }
+                match Client::new(&m.node).revoke_device(&d, &m.device_pub) {
+                    Ok(()) => println!("Revoked this device on the node: it can no longer sync."),
+                    Err(e) => println!("Could not revoke this device on the node ({e}). Continuing with the local part; try again later or see docs/mcp.md."),
+                }
+            }
             Err(e) => println!("Could not open the saved state to revoke it ({e}). Continuing with the local part."),
         }
     }
@@ -154,6 +175,9 @@ fn serve(a: &Args, dir: &PathBuf) -> Result<(), String> {
     let synced = s.sync();
     if let Err(e) = &synced {
         eprintln!("evolve-drive-mcp: {e}. Changes are kept on this device and retried on the next call.");
+    }
+    if synced.is_ok() {
+        s.ensure_label();
     }
     if let Err(e) = s.scope() {
         if synced.is_ok() {

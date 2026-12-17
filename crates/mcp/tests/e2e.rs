@@ -305,6 +305,21 @@ fn state_is_private_and_unpair_revokes() {
     let bin = env!("CARGO_BIN_EXE_evolve-drive-mcp");
     let run = |args: &[&str]| Command::new(bin).args(["--state-dir", dir.to_str().unwrap()]).args(args).output().unwrap();
 
+    // The label is written into the drive when the server starts (paired here by the library, as an older version would);
+    // the node never sees it, another device does after a sync, and status shows it.
+    let o = run(&["status"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Label        : not registered yet"));
+    let srv = Server::start(&dir, &["--read-only"]);
+    srv.stop();
+    let mut w = w;
+    w.client.sync(&mut w.a).unwrap();
+    let labels = w.a.device_labels();
+    assert_eq!(labels.len(), 1);
+    let label = labels.values().next().unwrap().clone();
+    assert!(label.starts_with("AI assistant ("), "{label}");
+    let o = run(&["status"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains(&format!("Label        : \"{label}\"")), "{}", String::from_utf8_lossy(&o.stdout));
+
     // Status prints facts, never keys; --check asks the node.
     let o = run(&["status", "--check"]);
     let out = String::from_utf8_lossy(&o.stdout).to_string();
@@ -323,6 +338,8 @@ fn state_is_private_and_unpair_revokes() {
     assert!(o.status.success() && out.contains("Revoked") && out.contains("nothing was deleted"), "{out}");
     assert!(!out.contains(&key));
     assert_eq!(w.client.devices(&w.a).unwrap().len(), 1);
+    w.client.sync(&mut w.a).unwrap();
+    assert!(w.a.device_labels().is_empty(), "unpair takes the label out of the drive");
     assert!(!dir.join("meta.json").exists());
     let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("unpaired-")).collect();
     assert_eq!(aside.len(), 1);

@@ -23,6 +23,8 @@ pub struct Session {
     pub client: Client,
     pub policy: Policy,
     pub state_dir: Option<PathBuf>,
+    /// This device's name for people ("AI assistant (host)"). Written into the encrypted drive, never sent to the node in clear.
+    pub label: String,
     /// The `--root` folder's id, fixed the first time the path is found. After that the folder is followed by id,
     /// so renaming it, or another device creating a folder with the same name, cannot change what is confined.
     root_id: Option<String>,
@@ -42,7 +44,7 @@ impl Session {
             policy.root = paths::parse_root(&r)?;
         }
         let (meta, drive) = state::load_cached(dir)?;
-        Ok(Session { drive, client: Client::new(&meta.node), policy, state_dir: Some(dir.to_path_buf()), root_id: None, _lock: Some(lock) })
+        Ok(Session { drive, client: Client::new(&meta.node), policy, state_dir: Some(dir.to_path_buf()), label: meta.name.clone(), root_id: None, _lock: Some(lock) })
     }
 
     /// Saves the working state (unsent changes, sync position) to the state folder.
@@ -66,6 +68,16 @@ impl Session {
             state::mark_synced(d);
         }
         Ok(())
+    }
+
+    /// Makes sure this device's label is in the drive (it is written once, after pairing; this also covers a device
+    /// paired by an older version, or whose label was removed). Best effort: the label is only a hint for people.
+    pub fn ensure_label(&mut self) {
+        if self.drive.device_labels().get(&self.drive.device_pub()).map(String::as_str) != Some(Drive::clean_label(&self.label).as_str()) {
+            if self.drive.set_device_label(&self.label).is_ok() {
+                let _ = self.sync();
+            }
+        }
     }
 
     /// The folder every path is relative to. The `--root` path is looked up once; after that its id is used.
