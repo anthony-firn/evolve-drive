@@ -54,6 +54,26 @@ struct DeviceState {
 
 const SHEET_MAGIC: &[u8] = b"EVSH";
 
+/// What `export_cache` saves: the tree, the sheets, the upload queue and the sync cursor.
+#[derive(Serialize, Deserialize)]
+struct Cache {
+    v: u32,
+    account: String,
+    cursor: u64,
+    peer: u64,
+    acked: i32,
+    doc: String,
+    pending: BTreeMap<String, String>,
+    sheets: BTreeMap<String, CacheSheet>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheSheet {
+    peer: u64,
+    acked: i32,
+    doc: String,
+}
+
 pub struct Drive {
     pub(crate) keyring: Keyring,
     pub(crate) device: DeviceKeys,
@@ -70,6 +90,9 @@ pub struct Drive {
 fn parse_id(s: &str) -> Result<TreeID> {
     TreeID::try_from(s).map_err(|_| Error("bad node id".into()))
 }
+
+/// Most device labels read back from the drive.
+const MAX_LABELS: usize = 256;
 
 impl Drive {
     pub(crate) fn from_parts(keyring: Keyring, device: DeviceKeys, secret_key: SecretKey) -> Drive {
@@ -207,7 +230,84 @@ impl Drive {
         }
     }
 
-    fn check_name(name: &str) -> Result<()> {
+    // ---- device labels ----
+    // A human name for each paired device ("Anna's phone", "AI assistant (laptop)"), kept inside the encrypted
+    // drive (a Loro map "devices": device key -> label), so the node, which lists devices by key only, never
+    // learns it. By convention a device writes only its own entry; any paired device holds the keys and could
+    // write another's (a label is a hint for the person, not proof of who a device is).
+
+    /// Control (Cc) and format (Cf) characters: bidi overrides and isolates, zero-width characters, BOM, and so on.
+    /// A label with these could imitate another device's name, so they never survive.
+    fn is_hidden_char(c: char) -> bool {
+        c.is_control()
+            || matches!(c as u32,
+                0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
+                | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+    }
+
+    /// A label cleaned for storage: control and format characters dropped, whitespace trimmed, at most 60
+    /// characters. Lazy: it stops reading after 60 kept characters, however long the input is.
+    pub fn clean_label(label: &str) -> String {
+        let s: String = label.chars().filter(|c| !Self::is_hidden_char(*c)).take(60).collect();
+        s.trim().to_string()
+    }
+
+    /// Sets this device's own label (an empty label removes it).
+    pub fn set_device_label(&self, label: &str) -> Result<()> {
+        let l = Self::clean_label(label);
+        let m = self.doc.get_map("devices");
+        if l.is_empty() {
+            m.delete(&self.device_pub())?;
+        } else {
+            m.insert(&self.device_pub(), l)?;
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Drops the label of a device that was revoked.
+    pub fn forget_device_label(&self, device_pub: &str) -> Result<()> {
+        self.doc.get_map("devices").delete(device_pub)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Drops the labels of every device whose key is not in `paired` (call it with the node's current device
+    /// list; `set_device_label` itself does not know that list, so it does not prune).
+    pub fn prune_device_labels(&self, paired: &[String]) -> Result<()> {
+        let m = self.doc.get_map("devices");
+        let stale: Vec<String> = m.keys().map(|k| k.to_string()).filter(|k| !paired.contains(k)).collect();
+        for k in &stale {
+            m.delete(k)?;
+        }
+        if !stale.is_empty() {
+            self.doc.commit();
+        }
+        Ok(())
+    }
+
+    /// Every known label, by device key. Keys that are not 64 lowercase hex characters are skipped (a peer can
+    /// write any key), and at most `MAX_LABELS` entries are returned.
+    pub fn device_labels(&self) -> BTreeMap<String, String> {
+        let m = self.doc.get_map("devices");
+        let mut out = BTreeMap::new();
+        for k in m.keys() {
+            if out.len() >= MAX_LABELS {
+                break;
+            }
+            if !(k.len() == 64 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+                continue;
+            }
+            if let Some(ValueOrContainer::Value(LoroValue::String(s))) = m.get(&k) {
+                out.insert(k.to_string(), Self::clean_label(&s));
+            }
+        }
+        out
+    }
+
+    /// Whether `name` is acceptable for a file, folder or sheet (checked again by every call that takes a name).
+    pub fn check_name(name: &str) -> Result<()> {
         let n = name.trim();
         if n.is_empty() || n.len() > 255 || n.contains('/') || n.contains('\0') {
             return err("invalid name");
@@ -264,6 +364,25 @@ impl Drive {
         self.add_file(parent, name, bytes.len() as u64, mtime, &mid)
     }
 
+    /// Replaces the content of an existing file in place (same node id, so moves and renames made elsewhere
+    /// still apply). Encrypts `bytes` and queues the blobs; the old blobs stay on the node.
+    pub fn replace_file(&mut self, id: &str, bytes: &[u8], mtime: i64) -> Result<()> {
+        let tid = self.live(id)?;
+        if self.meta_str(tid, "kind").as_deref() != Some("file") {
+            return err("not a file");
+        }
+        let (mut blobs, manifest, _) = encrypt_file(&self.keyring, bytes)?;
+        let mid = manifest.id.clone();
+        blobs.push(manifest);
+        self.queue_blobs(blobs);
+        let m = self.tree().get_meta(tid)?;
+        m.insert("size", bytes.len() as i64)?;
+        m.insert("mtime", mtime)?;
+        m.insert("manifest", mid.as_str())?;
+        self.doc.commit();
+        Ok(())
+    }
+
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
         Self::check_name(name)?;
         let id = self.live(id)?;
@@ -293,6 +412,74 @@ impl Drive {
             return err("not found");
         }
         Ok(id)
+    }
+
+    // ---- local cache ----
+
+    /// The whole working state of this device (tree, sheets, blobs and updates not yet uploaded, sync cursor),
+    /// sealed under a subkey of the drive key, for a local file. Only a device that holds the keys can open it.
+    pub fn export_cache(&self) -> Result<Vec<u8>> {
+        self.doc.commit();
+        let snap = self.doc.export(ExportMode::Snapshot).map_err(|e| Error(format!("export: {e}")))?;
+        let mut sheets = BTreeMap::new();
+        for (id, s) in &self.sheets {
+            let (peer, acked, doc) = s.export_cache()?;
+            sheets.insert(id.clone(), CacheSheet { peer, acked, doc: hex::encode(doc) });
+        }
+        let c = Cache {
+            v: 1,
+            account: self.account_id(),
+            cursor: self.cursor,
+            peer: self.doc.peer_id(),
+            acked: self.acked_counter,
+            doc: hex::encode(snap),
+            pending: self.pending.iter().map(|(k, v)| (k.clone(), hex::encode(v))).collect(),
+            sheets,
+        };
+        Ok(seal(&self.keyring.subkey("cache"), &self.cache_aad(), &serde_json::to_vec(&c)?))
+    }
+
+    /// Loads what `export_cache` saved into a freshly unlocked drive (one that has not synced or changed yet).
+    /// Anything that was not uploaded is uploaded by the next sync.
+    pub fn restore_cache(&mut self, data: &[u8]) -> Result<()> {
+        if self.cursor != 0 || !self.pending.is_empty() || !self.sheets.is_empty() {
+            return err("the cache can only be loaded into a new drive");
+        }
+        let c: Cache = serde_json::from_slice(&open(&self.keyring.subkey("cache"), &self.cache_aad(), data)?)?;
+        if c.v != 1 || c.account != self.account_id() {
+            return err("the cache is from another version or account");
+        }
+        let unhex = |s: &str| hex::decode(s).map_err(|_| Error("the cache is damaged".into()));
+        let doc = LoroDoc::new();
+        doc.import(&unhex(&c.doc)?)?;
+        doc.set_peer_id(c.peer)?;
+        let mut sheets = BTreeMap::new();
+        for (id, s) in &c.sheets {
+            sheets.insert(id.clone(), SheetDoc::from_cache(s.peer, s.acked, &unhex(&s.doc)?)?);
+        }
+        let mut pending = BTreeMap::new();
+        for (id, b) in &c.pending {
+            pending.insert(id.clone(), unhex(b)?);
+        }
+        self.doc = doc;
+        self.acked_counter = c.acked;
+        self.inflight_counter = c.acked;
+        self.cursor = c.cursor;
+        self.pending = pending;
+        self.sheets = sheets;
+        self.sheet_inflight = None;
+        Ok(())
+    }
+
+    fn cache_aad(&self) -> Vec<u8> {
+        format!("evolve-drive/v1/cache\n{}", self.account_id()).into_bytes()
+    }
+
+    /// True while something made here has not been uploaded yet.
+    pub fn has_unsent(&mut self) -> bool {
+        self.doc.commit();
+        let peer = self.doc.peer_id();
+        self.doc.oplog_vv().get(&peer).copied().unwrap_or(0) > self.acked_counter || !self.pending.is_empty() || self.sheets.values().any(|s| s.has_unsent())
     }
 
     // ---- upload queue ----
@@ -434,6 +621,12 @@ mod tests {
         let sub = d.mkdir(Some(&docs), "Sub").unwrap();
         assert!(d.mv(&docs, Some(&sub)).is_err(), "no cycles");
         assert!(d.mkdir(None, "a/b").is_err());
+        let m0 = d.get(&f).unwrap().manifest;
+        d.replace_file(&f, b"hello again", 9).unwrap();
+        let e = d.get(&f).unwrap();
+        assert_eq!((e.size, e.mtime, e.name.as_str()), (11, 9, "renamed.txt"));
+        assert_ne!(e.manifest, m0);
+        assert!(d.replace_file(&docs, b"x", 1).is_err(), "folders have no content");
         d.delete(&f).unwrap();
         assert_eq!(d.list(None).unwrap().len(), 1);
         assert!(d.get(&f).is_err());
@@ -469,6 +662,116 @@ mod tests {
         bad[40] ^= 1;
         assert!(b.apply_update(&bad).is_err());
         assert!(drive().apply_update(&ua).is_err());
+    }
+
+    #[test]
+    fn cache_keeps_unsent_work_and_continues_the_same_peer() {
+        let mut a = drive();
+        let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));
+        let docs = a.mkdir(None, "Docs").unwrap();
+        let f = a.put_file(Some(&docs), "n.txt", b"hello", 1).unwrap();
+        let sid = a.new_sheet(None, "Budget").unwrap();
+        {
+            let s = a.sheet(&sid).unwrap();
+            let tab = s.tabs()[0].id.clone();
+            s.set_cell(&tab, 0, 0, "42").unwrap();
+        }
+        a.cursor = 7;
+        let sealed = a.export_cache().unwrap();
+        assert!(!sealed.windows(4).any(|w| w == b"Docs"), "the cache is sealed");
+        // A new process: same keys, then the cache.
+        let st = a.seal_state("pw", KdfParams::FAST).unwrap();
+        let mut r = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
+        r.restore_cache(&sealed).unwrap();
+        assert_eq!((r.cursor, r.list(None).unwrap().len()), (7, 2));
+        assert_eq!(r.pending_blob_ids(), a.pending_blob_ids());
+        assert!(r.has_unsent());
+        // The not yet uploaded tree ops and sheet ops are still sent, and new ops continue after them.
+        let u1 = r.prepare_update().unwrap().unwrap();
+        r.ack_update();
+        r.mkdir(None, "After").unwrap();
+        let u2 = r.prepare_update().unwrap().unwrap();
+        b.apply_update(&u1).unwrap();
+        b.apply_update(&u2).unwrap();
+        let names: Vec<String> = b.list(None).unwrap().iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["After", "Docs", "Budget"]);
+        assert_eq!(b.get(&f).unwrap().size, 5);
+        while let Some(u) = r.prepare_sheet_update().unwrap() {
+            b.apply_update(&u).unwrap();
+            r.ack_sheet_update();
+        }
+        let s = b.sheet(&sid).unwrap();
+        let tab = s.tabs()[0].id.clone();
+        assert_eq!(s.input(&tab, 0, 0).unwrap(), "42");
+        // Wrong account, damaged data and a drive that already has state are refused.
+        assert!(drive().restore_cache(&sealed).is_err());
+        let mut bad = sealed.clone();
+        bad[30] ^= 1;
+        let mut r2 = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
+        assert!(r2.restore_cache(&bad).is_err());
+        assert!(r.restore_cache(&sealed).is_err());
+    }
+
+    #[test]
+    fn labels_lose_format_characters_and_are_cut_lazily() {
+        let nasty = format!("\u{202E}AI\u{200B} assistant\u{2066}\u{FEFF}\u{2060}\u{200F}{}", "\u{200B}x".repeat(5_000_000));
+        assert!(nasty.len() > 10_000_000);
+        let c = Drive::clean_label(&nasty);
+        assert_eq!(c.chars().count(), 60);
+        assert!(c.starts_with("AI assistantxxx"));
+        assert!(c.chars().all(|ch| !Drive::is_hidden_char(ch)));
+        assert_eq!(Drive::clean_label("\u{202E}\u{200B} \u{FEFF}"), "");
+        assert_eq!(Drive::clean_label("  Anna's laptop\n"), "Anna's laptop");
+        // set_device_label stores the clean form
+        let d = drive();
+        d.set_device_label(&nasty).unwrap();
+        assert_eq!(d.device_labels()[&d.device_pub()], c);
+    }
+
+    #[test]
+    fn hostile_label_map_is_bounded_and_prunable() {
+        let d = drive();
+        let m = d.doc.get_map("devices");
+        for i in 0..10_000 {
+            m.insert(&format!("junk{i}"), "spoof").unwrap();
+        }
+        for i in 0..10_000 {
+            m.insert(&format!("{i:064X}"), "uppercase").unwrap(); // not lowercase hex
+        }
+        for i in 0..1_000 {
+            m.insert(&format!("{i:064x}"), format!("peer {i}")).unwrap();
+        }
+        d.doc.commit();
+        let l = d.device_labels();
+        assert_eq!(l.len(), 256);
+        assert!(l.keys().all(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
+        // Pruning to the paired list leaves only those (and only the valid ones are readable anyway).
+        let keep = vec![format!("{:064x}", 3), format!("{:064x}", 7)];
+        d.prune_device_labels(&keep).unwrap();
+        let l = d.device_labels();
+        assert_eq!(l.keys().cloned().collect::<Vec<_>>(), keep);
+        assert_eq!(d.doc.get_map("devices").len(), 2);
+    }
+
+    #[test]
+    fn device_labels_live_in_the_drive_and_travel_with_updates() {
+        let mut a = drive();
+        let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));
+        a.set_device_label("  Anna's laptop\n").unwrap();
+        b.set_device_label(&"x".repeat(100)).unwrap();
+        let u = a.prepare_update().unwrap().unwrap();
+        b.apply_update(&u).unwrap();
+        let u = b.prepare_update().unwrap().unwrap();
+        a.apply_update(&u).unwrap();
+        for d in [&a, &b] {
+            let l = d.device_labels();
+            assert_eq!(l.get(&a.device_pub()).map(String::as_str), Some("Anna's laptop"));
+            assert_eq!(l[&b.device_pub()].len(), 60);
+        }
+        a.forget_device_label(&b.device_pub()).unwrap();
+        assert!(!a.device_labels().contains_key(&b.device_pub()));
+        a.set_device_label("").unwrap();
+        assert!(a.device_labels().is_empty());
     }
 
     #[test]

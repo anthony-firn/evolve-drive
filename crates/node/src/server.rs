@@ -43,6 +43,8 @@ const LIMITER_MAX: usize = 10_000;
 /// Signed writes remembered for replay protection (whole node, and per account).
 const SEEN_MAX: usize = 20_000;
 const SEEN_MAX_PER_ACCOUNT: u32 = 2_000;
+/// A device's last-used time is written to disk at most this often.
+const TOUCH_EVERY: u64 = 600;
 const SEEN_WINDOW: u64 = 2 * CLOCK_SKEW_SECS;
 /// An operator-chosen setup code must have at least this many characters (after removing dashes and spaces).
 pub const MIN_SETUP_CODE: usize = 12;
@@ -157,6 +159,8 @@ struct App {
     limiter: Limiter,
     /// Signatures of write requests seen within the clock-skew window (replay protection).
     seen: Mutex<Replay>,
+    /// When each device's last-used time was last written to disk (account/device -> seconds), to write it rarely.
+    touched: Mutex<HashMap<String, u64>>,
     /// Requests being served per client (entries exist only while a request is in flight).
     inflight: Mutex<HashMap<String, u32>>,
 }
@@ -272,7 +276,32 @@ impl App {
         if a.account != aid || !valid_id(&a.device) || self.store.device_cert(aid, &a.device).is_none() {
             return bad(403, "unknown device");
         }
+        self.note_use(aid, &a.device);
         Ok(a)
+    }
+
+    /// Remembers that a device is in use: at most one small file write per device per `TOUCH_EVERY` seconds.
+    fn note_use(&self, aid: &str, dev: &str) {
+        let t = now();
+        {
+            let mut m = self.touched.lock().unwrap();
+            if m.len() > 10_000 {
+                m.clear();
+            }
+            let last = m.entry(format!("{aid}/{dev}")).or_insert(0);
+            if t.saturating_sub(*last) < TOUCH_EVERY {
+                return;
+            }
+            *last = t;
+        }
+        // File I/O under the account lock: off the async workers (inline only when there is no runtime).
+        let (st, aid, dev) = (self.store.clone(), aid.to_string(), dev.to_string());
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn_blocking(move || st.touch_seen(&aid, &dev));
+            }
+            Err(_) => st.touch_seen(&aid, &dev),
+        }
     }
 
     /// Rejects a write whose signature was already used inside the skew window.
@@ -363,7 +392,17 @@ async fn add_device_recovery(State(app): S, Path(aid): Path<String>, h: HeaderMa
 
 async fn list_devices(State(app): S, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri) -> R<Json<serde_json::Value>> {
     app.authenticate(&aid, &h, &m, &uri, b"")?;
-    Ok(Json(json!({ "devices": app.store.devices(&aid) })))
+    // `devices` (keys only) is the original shape; `info` adds when each was added and last used. No names:
+    // labels live encrypted inside the drive, so the node never learns them.
+    let list = app.store.devices(&aid);
+    let info: Vec<_> = list
+        .iter()
+        .map(|d| {
+            let (added, last_seen) = app.store.device_times(&aid, d);
+            json!({ "device": d, "added": added, "last_seen": last_seen })
+        })
+        .collect();
+    Ok(Json(json!({ "devices": list, "info": info })))
 }
 
 async fn revoke_device(State(app): S, Path((aid, dev)): Path<(String, String)>, h: HeaderMap, m: Method, uri: Uri) -> R<Json<serde_json::Value>> {
@@ -719,7 +758,7 @@ pub fn spawn(cfg: Config, bind: SocketAddr) -> std::io::Result<NodeHandle> {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("the setup code must have at least {MIN_SETUP_CODE} characters and not be a repeated pattern")));
         }
     }
-    let app = Arc::new(App { store: Arc::new(Store::open(&cfg.dir)?), cfg, pairs: Mutex::new(HashMap::new()), limiter: Limiter::default(), seen: Mutex::new(Replay::default()), inflight: Mutex::new(HashMap::new()) });
+    let app = Arc::new(App { store: Arc::new(Store::open(&cfg.dir)?), cfg, pairs: Mutex::new(HashMap::new()), limiter: Limiter::default(), seen: Mutex::new(Replay::default()), touched: Mutex::new(HashMap::new()), inflight: Mutex::new(HashMap::new()) });
     let listener = std::net::TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;

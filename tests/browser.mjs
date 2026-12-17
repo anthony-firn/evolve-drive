@@ -868,6 +868,86 @@ try {
     await H.click('#btn-lock'); await H.waitFor('document.getElementById("btn-forget")', 'lock (hosted)');
     console.log('browser test: hosted page ok (empty address, https/localhost rule, cross-origin node via --origin)'); }
 
+  // ================= the Devices screen: list, labels, revoke =================
+  {
+    for (const [d, pw] of [[A, 'sample passphrase one'], [B, 'device two passphrase']]) {
+      await d.open(base + '/');
+      await d.waitFor('document.getElementById("btn-unlock")', 'lock screen');
+      await d.fill('#pass', pw); await d.click('#btn-unlock');
+      await d.waitFor('document.getElementById("btn-devices")', 'drive screen with Devices button');
+    }
+    // a third device joins with its own name, written inside the encrypted drive
+    const C = await newDevice('C');
+    await C.view(1000, 760);
+    await connect(C, base);
+    await C.eval(`localStorage.setItem('evd.pollMs', '400')`);
+    await C.click('#btn-pair-new');
+    await C.waitFor('document.getElementById("pair-code")', 'pairing code on C');
+    const ccode = await C.text('#pair-code');
+    await A.click('#btn-add-device');
+    await A.waitFor('document.getElementById("approve-code")', 'approve screen');
+    await A.fill('#approve-code', ccode); await A.click('#btn-approve-lookup');
+    await C.waitFor('document.getElementById("pair-pass")', 'grant opened on C');
+    assert.match(await C.eval('document.getElementById("pair-label").value'), /^Browser/, 'a default name is offered');
+    await C.fill('#pair-label', 'Test AI assistant (lab)');
+    await C.fill('#pair-pass', 'device three passphrase'); await C.click('#btn-pair-confirm');
+    await C.waitFor('document.getElementById("btn-devices")', 'drive screen on C');
+    await A.waitFor('document.getElementById("btn-devices") && document.getElementById("status").textContent.includes("Device added")', 'A finished approving C');
+
+    // A lists all three devices
+    await A.click('#btn-devices');
+    await A.waitFor('document.querySelectorAll("#devices tr.dev").length === 3', 'three devices listed');
+    await A.waitFor('[...document.querySelectorAll("#devices .dev-label")].some(e => e.textContent === "Test AI assistant (lab)")', "C's name arrived through the drive");
+    const rowsOf = () => A.eval(`[...document.querySelectorAll('#devices tr.dev')].map(r => ({ key: r.dataset.device, label: r.querySelector('.dev-label').textContent, mine: !!r.querySelector('.badge'), text: r.textContent, revoke: !!r.querySelector('.dev-revoke') }))`);
+    let rows = await rowsOf();
+    assert.equal(rows.filter((r) => r.mine).length, 1, 'exactly one row is marked This device');
+    const me = rows.find((r) => r.mine);
+    assert.match(me.label, /^Browser/);
+    assert.equal(me.revoke, false, 'the device in use has no Revoke button');
+    assert.match(me.text, /This device/);
+    for (const r of rows) assert.match(r.text, new RegExp('Key ' + r.key.slice(0, 12).toUpperCase().match(/.{4}/g).join('-')), 'short fingerprint is shown');
+    const cRow = rows.find((r) => r.label === 'Test AI assistant (lab)');
+    assert.ok(cRow && !cRow.mine && cRow.revoke);
+    assert.match(cRow.text, /Added \w+/); assert.match(cRow.text, /Last used (just now|\d+ min ago)/);
+    if (shots) await A.shot(join(shots, 'devices.png'));
+
+    // Revoke needs a second step; Cancel keeps the device
+    const clickIn = (d, key, cls) => d.eval(`document.querySelector('#devices tr[data-device="${key}"] .${cls}').click()`);
+    await clickIn(A, cRow.key, 'dev-revoke');
+    await A.waitFor('document.querySelector(".dev-confirm")', 'confirm step');
+    assert.match(await A.text('.dev-confirm'), /Revoke Test AI assistant \(lab\)\?/);
+    await clickIn(A, cRow.key, 'dev-revoke-no');
+    await A.waitFor('!document.querySelector(".dev-confirm")', 'cancelled');
+    assert.equal((await rowsOf()).length, 3, 'cancel keeps the device');
+    // C still works
+    await C.click('#btn-sync');
+    await C.waitFor('document.getElementById("status").textContent === "Synced."', 'C syncs before the revoke');
+    await clickIn(A, cRow.key, 'dev-revoke');
+    await A.waitFor('document.querySelector(".dev-revoke-yes")', 'confirm step again');
+    await clickIn(A, cRow.key, 'dev-revoke-yes');
+    await A.waitFor('document.querySelectorAll("#devices tr.dev").length === 2', 'C removed from the list');
+    assert.ok((await rowsOf()).every((r) => r.key !== cRow.key));
+    assert.match(await A.text('#status'), /Revoked Test AI assistant \(lab\)/);
+    // the node refuses the revoked device's requests
+    await C.click('#btn-sync');
+    await C.waitFor('document.getElementById("status").className === "error" && document.getElementById("status").textContent.includes("unknown device")', 'C is refused by the node');
+    // B (still paired) sees the same two devices, with C's name gone
+    await B.click('#btn-devices');
+    await B.waitFor('document.querySelectorAll("#devices tr.dev").length === 2', 'B lists two devices');
+    assert.ok(!(await B.eval('document.getElementById("devices").textContent')).includes('Test AI assistant'));
+    // rename this device
+    await B.click('.dev-rename');
+    await B.waitFor('document.getElementById("ask-input")', 'name dialog');
+    await B.fill('#ask-input', 'Second browser'); await B.click('#ask-ok');
+    await B.waitFor('[...document.querySelectorAll("#devices .dev-label")].some(e => e.textContent === "Second browser")', 'renamed');
+    await A.waitFor('(() => { document.getElementById("btn-devices-back")?.click(); return true; })()', 'back');
+    await A.waitFor('document.getElementById("btn-devices")', 'A back at the drive');
+    await A.click('#btn-devices');
+    await A.waitFor('[...document.querySelectorAll("#devices .dev-label")].some(e => e.textContent === "Second browser")', "B's new name reaches A through the drive");
+    await A.click('#btn-devices-back'); await B.click('#btn-devices-back');
+    console.log('browser test: devices ok (listed with This device, names from the drive, fingerprint, added and last used, revoke with confirm and cancel, revoked device refused by the node, rename)');
+  }
+
   // "Remove this device" removes this app's keys only
   await B.open(base + '/');
   await B.waitFor('document.getElementById("btn-forget")', 'lock screen');

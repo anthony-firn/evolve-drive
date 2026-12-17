@@ -114,6 +114,21 @@ impl Engine {
         json(&serde_json::json!({ "account": a.account, "device": a.device, "time": a.time.to_string(), "sig": a.sig }))
     }
 
+    // ---- device labels (inside the encrypted drive; the node never sees them) ----
+    #[wasm_bindgen(js_name = setDeviceLabel)]
+    pub fn set_device_label(&self, label: &str) -> Result<(), JsError> {
+        js(self.d.set_device_label(label))
+    }
+    #[wasm_bindgen(js_name = forgetDeviceLabel)]
+    pub fn forget_device_label(&self, device_pub: &str) -> Result<(), JsError> {
+        js(self.d.forget_device_label(device_pub))
+    }
+    /// JSON object: device key -> label.
+    #[wasm_bindgen(js_name = deviceLabels)]
+    pub fn device_labels(&self) -> String {
+        json(&self.d.device_labels())
+    }
+
     // ---- tree ----
     pub fn list(&self, parent: Option<String>) -> Result<String, JsError> {
         Ok(json(&js(self.d.list(opt(parent).as_deref()))?))

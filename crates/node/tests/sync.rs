@@ -540,3 +540,75 @@ fn app_folder_must_not_contain_or_sit_inside_the_data_folder() {
     std::fs::create_dir_all(&other).unwrap();
     assert!(run(&other, &data).is_none(), "a separate folder starts");
 }
+
+/// The device list: keys and times only, labels travel inside the encrypted drive, and revoking works from any device.
+#[test]
+fn device_list_has_times_but_no_names_and_labels_stay_in_the_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(dir.path());
+    let c = Client::new(&node.url());
+    let (mut a, mut b) = two_devices(&c);
+    a.set_device_label("Anna's laptop").unwrap();
+    b.set_device_label("AI assistant (workstation)").unwrap();
+    c.sync(&mut a).unwrap();
+    c.sync(&mut b).unwrap();
+    c.sync(&mut a).unwrap();
+    // Both devices see both labels, decrypted locally.
+    for d in [&a, &b] {
+        let l = d.device_labels();
+        assert_eq!(l[&a.device_pub()], "Anna's laptop");
+        assert_eq!(l[&b.device_pub()], "AI assistant (workstation)");
+    }
+    // The node lists keys and times, and has nothing it could show as a name.
+    // The "last used" time is written off the request path: give it a moment.
+    let mut info = c.device_info(&a).unwrap();
+    for _ in 0..50 {
+        if info.iter().all(|i| i.last_seen.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        info = c.device_info(&a).unwrap();
+    }
+    assert_eq!(info.len(), 2);
+    for i in &info {
+        assert_eq!(i.device.len(), 64);
+        assert!(i.added.unwrap() > 1_700_000_000, "added time is recorded");
+        assert!(i.last_seen.is_some(), "both devices made requests");
+    }
+    let mut on_disk = String::new();
+    for e in walk(dir.path()) {
+        // every file name and every small text file under the node's folder: no label anywhere
+        on_disk.push_str(&e.to_string_lossy());
+        if let Ok(t) = std::fs::read_to_string(&e) {
+            if t.len() < 100_000 {
+                on_disk.push_str(&t);
+            }
+        }
+    }
+    assert!(!on_disk.contains("Anna") && !on_disk.contains("workstation"), "the node never learns a label");
+    // Any registered device may revoke another; the revoked one is locked out and its times are gone.
+    c.revoke_device(&a, &b.device_pub()).unwrap();
+    assert!(c.sync(&mut b).is_err());
+    assert!(c.device_info(&b).is_err());
+    let after = c.device_info(&a).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].device, a.device_pub());
+    assert!(walk(dir.path()).iter().all(|p| !p.to_string_lossy().ends_with(&format!("seen/{}", b.device_pub()))));
+    // The list needs a registered device.
+    assert!(c.device_info(&b).is_err());
+}
+
+fn walk(p: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir(p) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}

@@ -20,6 +20,7 @@ Two ways to use it, and nothing is hosted for you:
 crates/core   keys, sealed keyring, pairing, encryption, chunking, folder-tree CRDT, spreadsheet documents (native + wasm32)
 crates/node   storage node: stores ciphertext, checks device signatures (axum)
 crates/wasm   wasm-bindgen bindings used by web/
+crates/mcp    evolve-drive-mcp: lets an AI assistant use your drive and spreadsheets over MCP (a paired device)
 web/          static pages, no framework: app.js (drive), sheet.js (Evolve Grid spreadsheet screen)
 ```
 
@@ -75,6 +76,29 @@ passphrase. Save the Emergency Kit: without it and the passphrase nobody can rec
   while the node is idle, or snapshot it. It is only ciphertext, so the backup needs no extra protection beyond
   your passphrase and Emergency Kit also being safe. Restore by putting it back before starting the node.
 - **Limits.** 1 GiB per account (`--quota-mb`), at least 4 KiB charged per stored object, 100,000 objects.
+
+## Use it with your AI
+
+`evolve-drive-mcp` lets Claude Code, Claude Desktop, Codex or any other MCP client list and read your files and read
+and edit your Evolve Grid spreadsheets. Because the drive is end-to-end encrypted it cannot be a hosted service: the
+program runs on your computer and joins your drive as one more device, which you approve with a code in the web app.
+It needs a drive on a node (a browser-only drive must first be moved to one; see the guide).
+
+```sh
+# download the archive for your computer from the latest "mcp-v..." release and check it against SHA256SUMS
+# (steps for Linux, macOS and Windows: docs/mcp.md), or build it:
+cargo install --git https://github.com/anthony-firn/evolve-drive --profile mcp evolve-drive-mcp
+evolve-drive-mcp pair https://your-node.example.org     # prints a code; approve it with "Add a device" in the web app
+claude mcp add evolve-drive -- evolve-drive-mcp --read-only          # Claude Code
+codex mcp add evolve-drive -- evolve-drive-mcp --read-only           # Codex
+```
+
+Start with `--read-only` (no write tools at all) and add `--root /Folder` to confine it to one folder; deleting is off
+unless you pass `--allow-delete`. These limits are kept by the program, not by the encryption: its device key can open
+the whole drive, so guard `~/.config/evolve-drive-mcp/` like a password file (file modes are set on Linux and macOS only;
+on Windows keep the folder inside your own profile), and remember that files and cells can contain text meant to trick
+an AI. A node you do not run can withhold or replay old updates (your drive can look rolled back), replaced files stay
+on the node as old encrypted data, and revoking a device does not rotate keys. The AI program appears in the web app's **Devices** screen as "AI assistant (computer name)" (the name is kept inside your encrypted drive, never on the node): press **Revoke** there, then **Yes, revoke**, to cut it off from anywhere. Claude Desktop setup, safety notes, unpairing and examples: [docs/mcp.md](docs/mcp.md).
 
 ## Tests
 

@@ -4,6 +4,7 @@
 import { openSheet } from './sheet.js';
 import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask } from './menu.js';
 import { LocalStore } from './localstore.js';
+import { devicesScreen } from './devices.js';
 import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from './pkg/evolve_drive_wasm.js';
 
 const CHUNK = 256 * 1024;
@@ -209,6 +210,7 @@ async function createAccount() {
   if (!info) throw new Error('No Evolve Drive node answers at that address.');
   if (info.registration !== 'setup-code') throw new Error('This node is not accepting new drives (a personal node holds one account).');
   engine = newEngine(pass);
+  engine.setDeviceLabel(defaultLabel());
   await nodeCall('PUT', `/v1/accounts/${engine.accountId()}`, JSON.parse(engine.registrationJson()), { headers: { 'x-evd-setup': code } });
   saveDevice(pass);
   say('');
@@ -345,11 +347,14 @@ async function pairNewDevice() {
     document.getElementById('pair-confirm').replaceChildren(
       h('label', { for: 'pair-pass' }, 'Choose a passphrase for this device (8 or more characters)'),
       h('input', { id: 'pair-pass', type: 'password', autocomplete: 'new-password' }),
+      h('label', { for: 'pair-label' }, 'Name for this device (shown in the Devices list of your other devices; kept inside your encrypted drive)'),
+      h('input', { id: 'pair-label', type: 'text', autocomplete: 'off', maxlength: '60', value: defaultLabel() }),
       h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
       h('div', {}, h('button', { id: 'btn-pair-confirm', onclick: () => guarded(async () => {
         const pass = document.getElementById('pair-pass').value;
         if (pass.trim().length < 8) { say('Use at least 8 characters.', true); return; }
         engine = e;
+        try { engine.setDeviceLabel(document.getElementById('pair-label').value); } catch { /* the name is optional */ }
         saveDevice(pass);
         await driveScreen();
       }) }, 'Finish')));
@@ -473,7 +478,7 @@ function render() {
     h('section', { class: 'foot' },
       mode === 'local'
         ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.')]
-        : h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'),
+        : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices')],
       h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await sync(); render(); say('Synced.'); }) }, 'Sync now'),
       h('button', { id: 'btn-lock', onclick: () => { clearInterval(pollTimer); closeSheet(); engine = null; unlockScreen(); } }, 'Lock')));
 }
@@ -504,6 +509,24 @@ async function download(e) {
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
   say(`Downloaded ${e.name}.`);
+}
+
+// ---- devices ----
+// A default human name for this device; the person can change it. Stored inside the encrypted drive.
+function defaultLabel() {
+  const p = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+  return `Browser${p ? ` on ${String(p).slice(0, 30)}` : ''}`;
+}
+const renameThisDevice = () => guarded(async () => {
+  const cur = JSON.parse(engine.deviceLabels())[engine.devicePub()] || defaultLabel();
+  const n = await ask('Name this device', cur, 'Save');
+  if (n == null) return;
+  engine.setDeviceLabel(n); await sync(); say('Saved.');
+});
+function showDevices() {
+  clearInterval(pollTimer);
+  closeSheet();
+  return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice }));
 }
 
 function approveScreen() {

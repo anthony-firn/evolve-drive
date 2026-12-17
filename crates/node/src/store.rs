@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! <dir>/accounts/<account id>/account.json     public key, sealed keyring, recovery hash
-//!                            /devices/<pub>    certificate (hex signature)
+//!                            /devices/<pub>    certificate (hex signature); its mtime is when the device was added
+//!                            /seen/<pub>       empty; its mtime is when the device last made a request (updated at most every 10 min)
 //!                            /blobs/<id>       ciphertext
 //!                            /updates/<seq>    ciphertext, seq zero-padded to 12 digits
 //! ```
@@ -109,6 +110,28 @@ impl Store {
         v
     }
 
+    /// Seconds since the epoch of when the device was added (the certificate file's time) and when it last made a
+    /// signed request (`None` if never recorded). Times only: the node holds no names for devices.
+    pub fn device_times(&self, aid: &str, dev: &str) -> (Option<u64>, Option<u64>) {
+        let secs = |p: PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        (secs(self.dir(aid).join("devices").join(dev)), secs(self.dir(aid).join("seen").join(dev)))
+    }
+
+    /// Records that a registered device just made a request. Best effort: a failure only loses a timestamp.
+    /// Takes the account lock `remove_device` holds and checks the certificate under it, so a revoke cannot leave
+    /// a `seen` file behind. Blocking file I/O: call it off the async workers.
+    pub fn touch_seen(&self, aid: &str, dev: &str) {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        let d = self.dir(aid).join("seen");
+        if self.device_cert(aid, dev).is_none() || fs::create_dir_all(&d).is_err() {
+            return;
+        }
+        if let Ok(f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(d.join(dev)) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+
     fn write_atomic(path: &Path, data: &[u8]) -> Res<()> {
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         let mut f = fs::File::create(&tmp)?;
@@ -170,6 +193,7 @@ impl Store {
         let p = self.dir(aid).join("devices").join(dev);
         let len = fs::metadata(&p)?.len();
         fs::remove_file(p)?;
+        let _ = fs::remove_file(self.dir(aid).join("seen").join(dev));
         let mut u = self.usage.lock().unwrap();
         if let Some(e) = u.get_mut(aid) {
             e.bytes = e.bytes.saturating_sub(charge_of(len));
@@ -294,6 +318,31 @@ mod tests {
         assert!(!s.put_blob(&aid, &format!("{:064x}", 9), &[9], 4 * MIN_CHARGE, 100).unwrap());
         // Object count cap, independent of bytes.
         assert!(!s.put_blob(&aid, &format!("{:064x}", 10), &[9], u64::MAX, 3).unwrap());
+    }
+
+    #[test]
+    fn touch_seen_waits_for_a_revoke_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Arc::new(Store::open(dir.path()).unwrap());
+        let aid = "a".repeat(64);
+        let dev = format!("{:064x}", 0);
+        assert_eq!(s.create_account(&aid, &acct(), &dev, "cert", 1).unwrap(), Created::Ok);
+        let l = s.lock_of(&aid);
+        let g = l.lock().unwrap(); // a revoke is in progress
+        let s2 = s.clone();
+        let (a2, d2) = (aid.clone(), dev.clone());
+        let t = std::thread::spawn(move || s2.touch_seen(&a2, &d2));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fs::remove_file(s.dir(&aid).join("devices").join(&dev)).unwrap(); // the revoke removes the certificate
+        drop(g);
+        t.join().unwrap();
+        assert!(!s.dir(&aid).join("seen").join(&dev).exists(), "no orphan seen file");
+        // A device that is still registered is recorded.
+        assert_eq!(s.add_device(&aid, &dev, "cert", u64::MAX, 1000).unwrap(), Added::Ok);
+        s.touch_seen(&aid, &dev);
+        assert!(s.device_times(&aid, &dev).1.is_some());
+        s.remove_device(&aid, &dev).unwrap();
+        assert!(!s.dir(&aid).join("seen").join(&dev).exists());
     }
 
     fn acct() -> AccountFile {

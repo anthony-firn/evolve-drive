@@ -1,0 +1,208 @@
+use evolve_drive_core::keys::KdfParams;
+use evolve_drive_mcp::session::{Policy, Session};
+use evolve_drive_mcp::{pairing, rpc, state};
+use evolve_drive_node::client::Client;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const HELP: &str = "evolve-drive-mcp: lets an AI assistant read and edit your Evolve Drive files and Evolve Grid spreadsheets.
+
+USAGE
+  evolve-drive-mcp pair <node-url> [--name NAME]   become a paired device (you approve a code in the web app)
+  evolve-drive-mcp status [--check]                show the paired account, node and last sync (--check asks the node)
+  evolve-drive-mcp unpair [--local-only]           revoke this device on the node, then move the local state aside
+  evolve-drive-mcp [serve] [options]               run the MCP server on stdin/stdout (what AI clients start)
+
+SERVE OPTIONS
+  --read-only         list no write tools at all
+  --root <folder>     confine every tool to this folder, e.g. --root /Reports (enforced by this program only; found once, then
+                      followed by id; an empty or dot-only value is an error, only exactly / means the whole drive)
+  --allow-delete      also offer the delete tool (off by default)
+
+COMMON OPTIONS
+  --state-dir <dir>   where the device state lives (default: $EVD_MCP_STATE, else ~/.config/evolve-drive-mcp)
+  -h, --help          this text        -V, --version
+
+The drive is end-to-end encrypted: this program holds a device key that can open the WHOLE drive. --read-only and
+--root are limits in this program, not in the cryptography. Never printed: keys, passphrases, file contents (to logs).
+Docs: docs/mcp.md";
+
+struct Args {
+    cmd: String,
+    pos: Vec<String>,
+    state_dir: Option<String>,
+    name: Option<String>,
+    root: Option<String>,
+    read_only: bool,
+    allow_delete: bool,
+    check: bool,
+    local_only: bool,
+    timeout: u64,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut a = Args { cmd: String::new(), pos: vec![], state_dir: None, name: None, root: None, read_only: false, allow_delete: false, check: false, local_only: false, timeout: 600 };
+    let mut it = std::env::args().skip(1);
+    while let Some(x) = it.next() {
+        let mut val = |f: &str| it.next().ok_or_else(|| format!("{f} needs a value"));
+        match x.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0)
+            }
+            "-V" | "--version" => {
+                println!("evolve-drive-mcp {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0)
+            }
+            "--state-dir" => a.state_dir = Some(val("--state-dir")?),
+            "--name" => a.name = Some(val("--name")?),
+            "--root" => a.root = Some(val("--root")?),
+            "--read-only" => a.read_only = true,
+            "--allow-delete" => a.allow_delete = true,
+            "--check" => a.check = true,
+            "--local-only" => a.local_only = true,
+            "--timeout-secs" => a.timeout = val("--timeout-secs")?.parse().map_err(|_| "--timeout-secs needs a number".to_string())?,
+            s if s.starts_with("--") => return Err(format!("unknown option {s} (see --help)")),
+            s if a.cmd.is_empty() && matches!(s, "pair" | "status" | "unpair" | "serve") => a.cmd = s.to_string(),
+            s => a.pos.push(s.to_string()),
+        }
+    }
+    if a.cmd.is_empty() {
+        a.cmd = "serve".into();
+    }
+    Ok(a)
+}
+
+fn when(secs: u64) -> String {
+    format!("{} ({} min ago)", evolve_drive_mcp::tools::iso(secs as i64 * 1000), state::now_secs().saturating_sub(secs) / 60)
+}
+
+fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
+    let [node] = a.pos.as_slice() else { return Err("usage: evolve-drive-mcp pair <node-url>   e.g. https://drive.example.org or http://127.0.0.1:8787".into()) };
+    if !(node.starts_with("https://") || node.starts_with("http://")) {
+        return Err("the node address must start with https:// or http://".into());
+    }
+    let lock = state::Lock::acquire(dir)?; // a second pair, or a running server, on this folder is refused
+    if state::exists(dir) {
+        return Err(format!("{} already holds a paired device (run `evolve-drive-mcp status`, or `unpair` first)", dir.display()));
+    }
+    let name = a.name.clone().unwrap_or_else(|| format!("AI assistant ({})", state::hostname()));
+    let c = Client::new(node);
+    let d = pairing::pair_new_device(&c, Duration::from_secs(a.timeout), Duration::from_secs(1), |code| {
+        println!("Pairing code:  {code}\n");
+        println!("Approve it on a device that is already signed in to your drive:");
+        println!("  1. Open the Evolve Drive web app, connected to this node ({node}).");
+        println!("  2. Choose \"Add a device\", type the code above, and press Continue.");
+        println!("The code works once and expires in 10 minutes. Waiting...");
+    })?;
+    let meta = state::save(dir, node, &name, &d, KdfParams::DEFAULT)?;
+    println!("\nPaired as \"{}\". The node lists devices by key only; the name is kept inside your encrypted drive.", meta.name);
+    println!("Device state saved in {} (private to your user). It can open your whole drive: guard it like a password.", dir.display());
+    let mut s = Session::open_locked(dir, Policy::default(), lock)?;
+    // The node lists devices by key only. The name goes inside the encrypted drive, where the web app's
+    // Devices screen reads it.
+    let labelled = s.drive.set_device_label(&name).is_ok();
+    match s.sync() {
+        Ok(()) => {
+            if labelled {
+                println!("Registered the label \"{}\" in your drive (encrypted; the web app's Devices screen shows it).", meta.name);
+            }
+            println!("First sync done. Next: add `evolve-drive-mcp` to your AI client (see docs/mcp.md).");
+        }
+        Err(e) => println!("Paired, but the first sync failed ({e}). It will retry when the server runs."),
+    }
+    Ok(())
+}
+
+fn status(a: &Args, dir: &PathBuf) -> Result<(), String> {
+    let (m, mut d) = state::load(dir)?;
+    if let Ok(bytes) = std::fs::read(dir.join("drive.cache")) {
+        let _ = d.restore_cache(&bytes); // read only: an unreadable cache is left for the server to deal with
+    }
+    println!("State folder : {}", dir.display());
+    println!("Account      : {}", state::short(&m.account_id));
+    println!("Node         : {}", m.node);
+    println!("Device       : {} \"{}\"", state::short(&m.device_pub), m.name);
+    match d.device_labels().get(&m.device_pub) {
+        Some(l) => println!("Label        : \"{l}\" (registered in your drive; shown in the web app's Devices screen)"),
+        None => println!("Label        : not registered yet (it is written at the next sync; expected \"{}\")", m.name),
+    }
+    println!("Paired       : {}", when(m.paired_at));
+    println!("Last sync    : {}", state::last_sync(dir).map(when).unwrap_or_else(|| "never".into()));
+    if a.check {
+        match Client::new(&m.node).devices(&d) {
+            Ok(list) if list.contains(&m.device_pub) => println!("Node check   : ok, this device is registered ({} device(s) on the account)", list.len()),
+            Ok(_) => println!("Node check   : the node no longer lists this device (revoked). Run `unpair`, then `pair` again."),
+            Err(e) => println!("Node check   : failed: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn unpair(a: &Args, dir: &PathBuf) -> Result<(), String> {
+    if !state::exists(dir) {
+        return Err(format!("no paired device in {}", dir.display()));
+    }
+    let _lock = state::Lock::acquire(dir)?; // not while a server is using this state
+    if !a.local_only {
+        match state::load_cached(dir) {
+            Ok((m, mut d)) => {
+                // Take this device's label out of the drive first (best effort), so the Devices screen does not keep a name for it.
+                // Pull first: removing a label that this copy has not seen yet would record nothing.
+                let c = Client::new(&m.node);
+                if c.sync(&mut d).is_ok() && d.set_device_label("").is_ok() {
+                    let _ = c.sync(&mut d);
+                }
+                match Client::new(&m.node).revoke_device(&d, &m.device_pub) {
+                    Ok(()) => println!("Revoked this device on the node: it can no longer sync."),
+                    Err(e) => println!("Could not revoke this device on the node ({e}). Continuing with the local part; try again later or see docs/mcp.md."),
+                }
+            }
+            Err(e) => println!("Could not open the saved state to revoke it ({e}). Continuing with the local part."),
+        }
+    }
+    let aside = state::move_aside(dir)?;
+    println!("Moved the local device state to {} (nothing was deleted; delete that folder yourself once you are sure).", aside.display());
+    println!("Note: revoking stops node access, but the account keys this device held cannot be taken back (key rotation is not built yet).");
+    Ok(())
+}
+
+fn serve(a: &Args, dir: &PathBuf) -> Result<(), String> {
+    let policy = Policy { read_only: a.read_only, allow_delete: a.allow_delete && !a.read_only, root: a.root.clone() };
+    if a.read_only && a.allow_delete {
+        eprintln!("evolve-drive-mcp: --allow-delete ignored because of --read-only");
+    }
+    let mut s = Session::open(dir, policy)?; // refuses a --root that names no folder (only exactly "/" means everything)
+    // Push whatever an earlier run could not upload, catch up, and fix the --root folder by id.
+    let synced = s.sync();
+    if let Err(e) = &synced {
+        eprintln!("evolve-drive-mcp: {e}. Changes are kept on this device and retried on the next call.");
+    }
+    if synced.is_ok() {
+        s.ensure_label();
+    }
+    if let Err(e) = s.scope() {
+        if synced.is_ok() {
+            return Err(e);
+        }
+        eprintln!("evolve-drive-mcp: {e}");
+    }
+    eprintln!("evolve-drive-mcp {}: serving on stdio (read-only: {}, delete: {}, root: {})", env!("CARGO_PKG_VERSION"), s.policy.read_only, s.policy.allow_delete, s.policy.root.as_deref().unwrap_or("whole drive"));
+    rpc::serve(&mut s, std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| e.to_string())
+}
+
+fn main() {
+    let r = parse().and_then(|a| {
+        let dir = state::default_dir(a.state_dir.as_deref())?;
+        match a.cmd.as_str() {
+            "pair" => pair(&a, &dir),
+            "status" => status(&a, &dir),
+            "unpair" => unpair(&a, &dir),
+            _ => serve(&a, &dir),
+        }
+    });
+    if let Err(e) = r {
+        eprintln!("evolve-drive-mcp: {e}");
+        std::process::exit(1);
+    }
+}

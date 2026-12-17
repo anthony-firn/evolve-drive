@@ -9,9 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
 
+/// One device as the node lists it: its key and two times. Never a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub device: String,
+    pub added: Option<u64>,
+    pub last_seen: Option<u64>,
+}
+
 pub struct Client {
     base: String,
     agent: ureq::Agent,
+    max_pages: usize,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,13 +30,34 @@ pub struct SyncReport {
     pub updates_applied: usize,
 }
 
+/// Most pages one sync may read; a node that never stops sending pages is an error, not an endless loop.
+pub const MAX_SYNC_PAGES: usize = 10_000;
+
+/// Text that came from the node, made safe to show: control characters removed, at most `max` characters.
+pub fn clean_text(s: &str, max: usize) -> String {
+    let mut out: String = s.chars().filter(|c| !c.is_control()).take(max).collect();
+    if s.chars().filter(|c| !c.is_control()).count() > max {
+        out.push_str("...");
+    }
+    out
+}
+
+fn bad_reply() -> String {
+    "the node sent a reply this program does not understand".to_string()
+}
+
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl Client {
     pub fn new(base: &str) -> Client {
-        Client { base: base.trim_end_matches('/').to_string(), agent: ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).build() }
+        Client { base: base.trim_end_matches('/').to_string(), agent: ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).redirects(0).build(), max_pages: MAX_SYNC_PAGES }
+    }
+
+    /// Lowers the most pages one sync reads (tests).
+    pub fn set_max_pages(&mut self, n: usize) {
+        self.max_pages = n;
     }
 
     fn send(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Res<Vec<u8>> {
@@ -36,13 +66,19 @@ impl Client {
             req = req.set(k, v);
         }
         match req.send_bytes(body) {
+            Ok(r) if r.status() >= 300 => Err(format!("{}: the node answered with a redirect, which is not followed", r.status())),
             Ok(r) => {
                 let mut v = Vec::new();
                 r.into_reader().take(8 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
                 Ok(v)
             }
-            Err(ureq::Error::Status(code, r)) => Err(format!("{code}: {}", r.into_string().unwrap_or_default())),
-            Err(e) => Err(e.to_string()),
+            Err(ureq::Error::Status(code, r)) => {
+                // The body comes from the node: read little of it, show less, and no control characters.
+                let mut body = Vec::new();
+                let _ = r.into_reader().take(1024).read_to_end(&mut body);
+                Err(format!("{code}: {}", clean_text(&String::from_utf8_lossy(&body), 300)))
+            }
+            Err(e) => Err(clean_text(&e.to_string(), 300)),
         }
     }
 
@@ -75,7 +111,19 @@ impl Client {
     pub fn devices(&self, d: &Drive) -> Res<Vec<String>> {
         let v = self.signed(d, "GET", &format!("/v1/accounts/{}/devices", d.account_id()), b"")?;
         let j: serde_json::Value = serde_json::from_slice(&v).map_err(|e| e.to_string())?;
-        Ok(j["devices"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect())
+        j["devices"].as_array().ok_or_else(bad_reply)?.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(bad_reply)).collect()
+    }
+
+    /// The account's devices with when each was added and last used (seconds since the epoch, if the node knows).
+    pub fn device_info(&self, d: &Drive) -> Res<Vec<DeviceInfo>> {
+        let v = self.signed(d, "GET", &format!("/v1/accounts/{}/devices", d.account_id()), b"")?;
+        let j: serde_json::Value = serde_json::from_slice(&v).map_err(|e| e.to_string())?;
+        j["info"]
+            .as_array()
+            .ok_or_else(bad_reply)?
+            .iter()
+            .map(|i| Ok(DeviceInfo { device: i["device"].as_str().ok_or_else(bad_reply)?.to_string(), added: i["added"].as_u64(), last_seen: i["last_seen"].as_u64() }))
+            .collect()
     }
 
     pub fn revoke_device(&self, d: &Drive, device_pub: &str) -> Res<()> {
@@ -122,7 +170,7 @@ impl Client {
         let aid = d.account_id();
         let mut rep = SyncReport::default();
         for id in d.pending_blob_ids() {
-            let data = d.pending_blob(&id).unwrap().clone();
+            let Some(data) = d.pending_blob(&id).cloned() else { continue };
             self.signed(d, "PUT", &format!("/v1/accounts/{aid}/blobs/{id}"), &data)?;
             d.ack_blob(&id);
             rep.blobs_uploaded += 1;
@@ -137,20 +185,22 @@ impl Client {
             d.ack_sheet_update();
             rep.updates_sent += 1;
         }
-        loop {
+        for _ in 0..self.max_pages {
             let path = format!("/v1/accounts/{aid}/updates?after={}", d.cursor);
-            let j: serde_json::Value = serde_json::from_slice(&self.signed(d, "GET", &path, b"")?).map_err(|e| e.to_string())?;
-            let items = j["updates"].as_array().unwrap();
+            let j: serde_json::Value = serde_json::from_slice(&self.signed(d, "GET", &path, b"")?).map_err(|_| bad_reply())?;
+            let items = j["updates"].as_array().ok_or_else(bad_reply)?;
             if items.is_empty() {
                 return Ok(rep);
             }
+            let next = j["next"].as_u64().filter(|n| *n > d.cursor).ok_or_else(|| "the node did not move the sync position forward".to_string())?;
             for it in items {
-                let ct = base64::engine::general_purpose::STANDARD.decode(it["data"].as_str().unwrap()).map_err(|e| e.to_string())?;
+                let ct = base64::engine::general_purpose::STANDARD.decode(it["data"].as_str().ok_or_else(bad_reply)?).map_err(|_| bad_reply())?;
                 d.apply_update(&ct).map_err(|e| e.to_string())?;
                 rep.updates_applied += 1;
             }
-            d.cursor = j["next"].as_u64().unwrap();
+            d.cursor = next;
         }
+        Err(format!("the node kept sending updates after {} pages; stopped (run sync again to continue)", self.max_pages))
     }
 
     pub fn get_blob(&self, d: &Drive, id: &str) -> Res<Vec<u8>> {
@@ -158,11 +208,24 @@ impl Client {
     }
 
     pub fn download_file(&self, d: &Drive, node_id: &str) -> Res<Vec<u8>> {
+        self.download_file_max(d, node_id, usize::MAX)
+    }
+
+    /// Like `download_file`, but refuses before fetching any chunk if the manifest itself says the file is
+    /// bigger than `max` bytes, and stops as soon as the bytes fetched pass `max` (the size in the folder tree
+    /// is only a claim made by a device).
+    pub fn download_file_max(&self, d: &Drive, node_id: &str, max: usize) -> Res<Vec<u8>> {
         let e = d.get(node_id).map_err(|e| e.to_string())?;
         let r = FileReader::open(d.read_key(), &e.manifest, &self.get_blob(d, &e.manifest)?).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(e.size as usize);
+        if r.manifest.size > max as u64 {
+            return Err(format!("the file is {} bytes, over the limit of {max} bytes", r.manifest.size));
+        }
+        let mut out = Vec::with_capacity((r.manifest.size as usize).min(max).min(64 << 20));
         for (i, id) in r.manifest.chunks.iter().enumerate() {
             out.extend(r.decrypt_chunk(i, &self.get_blob(d, id)?).map_err(|e| e.to_string())?);
+            if out.len() > max {
+                return Err(format!("the file is larger than the limit of {max} bytes; download stopped"));
+            }
         }
         Ok(out)
     }
