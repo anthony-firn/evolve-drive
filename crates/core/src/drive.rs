@@ -227,6 +227,49 @@ impl Drive {
         }
     }
 
+    // ---- device labels ----
+    // A human name for each paired device ("Anna's phone", "AI assistant (laptop)"), kept inside the encrypted
+    // drive (a Loro map "devices": device key -> label), so the node, which lists devices by key only, never
+    // learns it. By convention a device writes only its own entry; any paired device holds the keys and could
+    // write another's (a label is a hint for the person, not proof of who a device is).
+
+    /// A label cleaned for storage: control characters dropped, whitespace trimmed, at most 60 characters.
+    pub fn clean_label(label: &str) -> String {
+        label.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(60).collect()
+    }
+
+    /// Sets this device's own label (an empty label removes it).
+    pub fn set_device_label(&self, label: &str) -> Result<()> {
+        let l = Self::clean_label(label);
+        let m = self.doc.get_map("devices");
+        if l.is_empty() {
+            m.delete(&self.device_pub())?;
+        } else {
+            m.insert(&self.device_pub(), l)?;
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Drops the label of a device that was revoked.
+    pub fn forget_device_label(&self, device_pub: &str) -> Result<()> {
+        self.doc.get_map("devices").delete(device_pub)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Every known label, by device key.
+    pub fn device_labels(&self) -> BTreeMap<String, String> {
+        let m = self.doc.get_map("devices");
+        let mut out = BTreeMap::new();
+        for k in m.keys() {
+            if let Some(ValueOrContainer::Value(LoroValue::String(s))) = m.get(&k) {
+                out.insert(k.to_string(), Self::clean_label(&s));
+            }
+        }
+        out
+    }
+
     /// Whether `name` is acceptable for a file, folder or sheet (checked again by every call that takes a name).
     pub fn check_name(name: &str) -> Result<()> {
         let n = name.trim();
@@ -631,6 +674,27 @@ mod tests {
         let mut r2 = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
         assert!(r2.restore_cache(&bad).is_err());
         assert!(r.restore_cache(&sealed).is_err());
+    }
+
+    #[test]
+    fn device_labels_live_in_the_drive_and_travel_with_updates() {
+        let mut a = drive();
+        let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));
+        a.set_device_label("  Anna's laptop\n").unwrap();
+        b.set_device_label(&"x".repeat(100)).unwrap();
+        let u = a.prepare_update().unwrap().unwrap();
+        b.apply_update(&u).unwrap();
+        let u = b.prepare_update().unwrap().unwrap();
+        a.apply_update(&u).unwrap();
+        for d in [&a, &b] {
+            let l = d.device_labels();
+            assert_eq!(l.get(&a.device_pub()).map(String::as_str), Some("Anna's laptop"));
+            assert_eq!(l[&b.device_pub()].len(), 60);
+        }
+        a.forget_device_label(&b.device_pub()).unwrap();
+        assert!(!a.device_labels().contains_key(&b.device_pub()));
+        a.set_device_label("").unwrap();
+        assert!(a.device_labels().is_empty());
     }
 
     #[test]
