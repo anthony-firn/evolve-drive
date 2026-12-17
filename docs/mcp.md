@@ -21,16 +21,80 @@ AI client  <--stdio (MCP)-->  evolve-drive-mcp  <--HTTPS, ciphertext only-->  yo
 
 - A drive on a **node** (see "Run your own node" in the README). If your drive lives only in your browser, see
   [Browser-only drives](#browser-only-drives-no-node) below.
-- Rust, to install for now: <https://rustup.rs>.
+- Either a prebuilt download (no tools needed) or Rust, to build it yourself: <https://rustup.rs>.
 
 ## 1. Install
+
+### Download a release (recommended)
+
+Each release at <https://github.com/anthony-firn/evolve-drive/releases> (tags named `mcp-v<version>`) has one archive per
+platform and a `SHA256SUMS` file. Each archive holds the program, the LICENSE and NOTICE, and a short README. Check
+the download against `SHA256SUMS` before you run it. Set `VERSION` to the release you want (without the `mcp-v`).
+
+| Your computer | Archive |
+|---|---|
+| Linux, Intel/AMD 64-bit | `evolve-drive-mcp-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux, ARM 64-bit | `evolve-drive-mcp-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `evolve-drive-mcp-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `evolve-drive-mcp-<version>-x86_64-apple-darwin.tar.gz` |
+| Windows, 64-bit | `evolve-drive-mcp-<version>-x86_64-pc-windows-msvc.zip` |
+
+**Linux** (use `aarch64-unknown-linux-gnu` on ARM):
+
+```sh
+VERSION=0.1.0; T=x86_64-unknown-linux-gnu; F=evolve-drive-mcp-$VERSION-$T.tar.gz
+BASE=https://github.com/anthony-firn/evolve-drive/releases/download/mcp-v$VERSION
+mkdir evd-mcp-download && cd evd-mcp-download
+curl -fLO $BASE/$F && curl -fLO $BASE/SHA256SUMS
+grep " $F\$" SHA256SUMS | sha256sum -c -          # must print: <file>: OK
+tar -xzf $F
+mkdir -p ~/.local/bin && cp evolve-drive-mcp-$VERSION-$T/evolve-drive-mcp ~/.local/bin/
+~/.local/bin/evolve-drive-mcp --version
+```
+
+**macOS** (use `x86_64-apple-darwin` on an Intel Mac):
+
+```sh
+VERSION=0.1.0; T=aarch64-apple-darwin; F=evolve-drive-mcp-$VERSION-$T.tar.gz
+BASE=https://github.com/anthony-firn/evolve-drive/releases/download/mcp-v$VERSION
+mkdir evd-mcp-download && cd evd-mcp-download
+curl -fLO $BASE/$F && curl -fLO $BASE/SHA256SUMS
+grep " $F\$" SHA256SUMS | shasum -a 256 -c -      # must print: <file>: OK
+tar -xzf $F
+mkdir -p ~/.local/bin && cp evolve-drive-mcp-$VERSION-$T/evolve-drive-mcp ~/.local/bin/
+xattr -d com.apple.quarantine ~/.local/bin/evolve-drive-mcp 2>/dev/null   # the binary is not notarized
+~/.local/bin/evolve-drive-mcp --version
+```
+
+**Windows** (PowerShell):
+
+```powershell
+$Version = "0.1.0"; $T = "x86_64-pc-windows-msvc"; $F = "evolve-drive-mcp-$Version-$T.zip"
+$Base = "https://github.com/anthony-firn/evolve-drive/releases/download/mcp-v$Version"
+mkdir evd-mcp-download; cd evd-mcp-download
+Invoke-WebRequest "$Base/$F" -OutFile $F; Invoke-WebRequest "$Base/SHA256SUMS" -OutFile SHA256SUMS
+$want = ((Get-Content SHA256SUMS | Where-Object { $_ -match " \*?$([regex]::Escape($F))$" }) -split " ")[0]
+$have = (Get-FileHash $F -Algorithm SHA256).Hash.ToLower()
+if ($want -ne $have) { throw "checksum does not match: do not run this file" } else { "checksum ok" }
+Expand-Archive $F -DestinationPath .
+mkdir "$env:LOCALAPPDATA\evolve-drive-mcp-bin" -Force
+Copy-Item "evolve-drive-mcp-$Version-$T\evolve-drive-mcp.exe" "$env:LOCALAPPDATA\evolve-drive-mcp-bin\"
+& "$env:LOCALAPPDATA\evolve-drive-mcp-bin\evolve-drive-mcp.exe" --version
+```
+
+Add the folder with the program to your `PATH` (or give your AI client the full path to it). The checksum file comes
+from the same release page as the archive, so it protects against a damaged or tampered download, not against a
+release you should not trust: only take releases from the project's own page above. The binaries are not code signed.
+
+### Or build it with Rust
 
 ```sh
 cargo install --git https://github.com/anthony-firn/evolve-drive --profile mcp evolve-drive-mcp
 ```
 
-This puts `evolve-drive-mcp` in `~/.cargo/bin`. Check with `evolve-drive-mcp --version`. (Prebuilt downloads are not
-available yet.)
+This puts `evolve-drive-mcp` in `~/.cargo/bin`. Check with `evolve-drive-mcp --version`. The `mcp` profile is the
+release profile with panics that unwind, so one failing tool call becomes an error for that call and the session
+stays alive; use it (not plain `--release`) when you build it yourself.
 
 ## 2. Pair it (once)
 
@@ -53,12 +117,33 @@ private by default, and never in a shared or synced folder. The code works once 
 Check it any time:
 
 ```sh
-evolve-drive-mcp status           # account, node, device, last sync
+evolve-drive-mcp status           # account, node, device, its label, last sync
 evolve-drive-mcp status --check   # also asks the node whether this device is still registered
 ```
 
-The node lists devices by key and has no device names, so the "AI assistant (hostname)" name is only kept in the
-local state folder.
+Pairing gives the device the name **AI assistant (computer name)** (change it with `pair --name "..."`). The node lists
+devices by key only and never learns the name: the program writes it into your encrypted drive, so your other devices
+show it, and `status` prints the label it registered. Set it once, so a device paired by an older version gets it the
+next time the server starts.
+
+## See and revoke the AI device in the web app
+
+In the web app choose **Devices** (below the file list). It lists every device that can open your drive:
+
+- the name (**AI assistant (computer name)** for this program; "Device A1B2-C3D4-E5F6" when a device has no name),
+  with **This device** on the one you are using;
+- a short fingerprint of its key, when it was added, and when it was last used (the node notes the last use at most
+  every 10 minutes, so "just now" means within a quarter of an hour).
+
+Press **Revoke** next to the AI assistant, then **Yes, revoke** (or **Cancel**). The node stops answering that
+device at once: its next sync fails with "unknown device". Restart nothing; remove the server from your AI client too
+(`claude mcp remove evolve-drive`, `codex mcp remove evolve-drive`).
+
+Who may revoke whom: any device you have paired may revoke any other, because they all hold the same keys. The
+Devices screen never offers Revoke for the device you are using, so you cannot lock yourself out by accident; to
+retire a browser, revoke it from another device and then use "Remove this device" on it. The AI program can revoke
+itself with `evolve-drive-mcp unpair` (it also takes its name out of the drive). Revoking stops syncing; it does not
+take back the keys the device already held (see Safety).
 
 ## 3. Add it to your AI client
 
@@ -189,11 +274,10 @@ This asks the node to **revoke this device** (it can no longer sync) and moves t
 `<state folder>/unpaired-<time>/`. Nothing is deleted; delete that folder yourself when you are sure (it still
 contains keys). Add `--local-only` to skip the node.
 
-Please know the limits of revoking: the web app has **no device list or revoke button yet**, so `unpair` (which uses
-the node's revoke call on this device itself) is the only way to cut off a device. If the state folder is lost or
-stolen you cannot revoke it from the web app. And a revoked device keeps the account keys it already held: changing
-the keys (key rotation) is not built yet. If the state folder was exposed, treat the drive as exposed. Remove the
-server from your AI client as well (`claude mcp remove evolve-drive`, `codex mcp remove evolve-drive`).
+If the state folder is lost or stolen, or the computer is out of reach, open **Devices** in the web app and revoke
+the AI assistant from there (see above). A revoked device keeps the account keys it already held: changing the keys
+(key rotation) is not built yet. If the state folder was exposed, treat the drive as exposed. Remove the server from
+your AI client as well (`claude mcp remove evolve-drive`, `codex mcp remove evolve-drive`).
 
 ## Browser-only drives (no node)
 

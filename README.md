@@ -85,6 +85,8 @@ program runs on your computer and joins your drive as one more device, which you
 It needs a drive on a node (a browser-only drive must first be moved to one; see the guide).
 
 ```sh
+# download the archive for your computer from the latest "mcp-v..." release and check it against SHA256SUMS
+# (steps for Linux, macOS and Windows: docs/mcp.md), or build it:
 cargo install --git https://github.com/anthony-firn/evolve-drive --profile mcp evolve-drive-mcp
 evolve-drive-mcp pair https://your-node.example.org     # prints a code; approve it with "Add a device" in the web app
 claude mcp add evolve-drive -- evolve-drive-mcp --read-only          # Claude Code
@@ -96,7 +98,7 @@ unless you pass `--allow-delete`. These limits are kept by the program, not by t
 the whole drive, so guard `~/.config/evolve-drive-mcp/` like a password file (file modes are set on Linux and macOS only;
 on Windows keep the folder inside your own profile), and remember that files and cells can contain text meant to trick
 an AI. A node you do not run can withhold or replay old updates (your drive can look rolled back), replaced files stay
-on the node as old encrypted data, and revoking a device does not rotate keys. Claude Desktop setup, safety notes, unpairing and examples: [docs/mcp.md](docs/mcp.md).
+on the node as old encrypted data, and revoking a device does not rotate keys. The AI program appears in the web app's **Devices** screen as "AI assistant (computer name)" (the name is kept inside your encrypted drive, never on the node): press **Revoke** there, then **Yes, revoke**, to cut it off from anywhere. Claude Desktop setup, safety notes, unpairing and examples: [docs/mcp.md](docs/mcp.md).
 
 ## Tests
 
