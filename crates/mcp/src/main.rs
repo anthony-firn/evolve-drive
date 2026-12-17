@@ -145,11 +145,13 @@ fn unpair(a: &Args, dir: &PathBuf) -> Result<(), String> {
     }
     let _lock = state::Lock::acquire(dir)?; // not while a server is using this state
     if !a.local_only {
-        match state::load(dir) {
+        match state::load_cached(dir) {
             Ok((m, mut d)) => {
                 // Take this device's label out of the drive first (best effort), so the Devices screen does not keep a name for it.
-                if d.set_device_label("").is_ok() {
-                    let _ = Client::new(&m.node).sync(&mut d);
+                // Pull first: removing a label that this copy has not seen yet would record nothing.
+                let c = Client::new(&m.node);
+                if c.sync(&mut d).is_ok() && d.set_device_label("").is_ok() {
+                    let _ = c.sync(&mut d);
                 }
                 match Client::new(&m.node).revoke_device(&d, &m.device_pub) {
                     Ok(()) => println!("Revoked this device on the node: it can no longer sync."),
