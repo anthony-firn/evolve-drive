@@ -87,6 +87,7 @@ async function newDevice(name) {
   const dev = {
     logs,
     name,
+    session: sessionId,
     async eval(expr) { const r = await s('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception?.description || r.exceptionDetails.text) + `\n  in ${name}: ${expr.slice(0, 160)}`); return r.result.value; },
     async waitFor(expr, what, ms = 60000) { const t = Date.now(); for (;;) { const v = await dev.eval(`(() => { try { return ${expr}; } catch { return false; } })()`); if (v) return v; if (Date.now() - t > ms) throw new Error(`${name}: timed out waiting for ${what}. status="${await dev.eval('document.getElementById("status").textContent')}"`); await new Promise((r) => setTimeout(r, 150)); } },
     click: (sel) => dev.eval(`document.querySelector(${JSON.stringify(sel)}).click()`),
@@ -1152,6 +1153,108 @@ try {
   await B.waitFor('document.querySelector("#list .sheet-link")', 'back to the drive list');
 
   console.log('browser test: spreadsheet ok (create, type, formulas, undo, selection, bold and formats, TSV copy and paste, insert and delete rows and columns, column width, tabs, CSV round trip, 10,000 rows, two devices)');
+
+  // ================= Scripts (Google Apps Script compatible, own wasm in a Web Worker) =================
+  { await A.click('#btn-back');
+    await A.waitFor('document.getElementById("btn-new")', 'A back at the drive list');
+    await A.click('#btn-new'); await pick(A, 'mi-newsheet'); await askName(A, 'Script Test');
+    await A.waitFor('document.getElementById("vp") && document.getElementById("sheet-title").textContent === "Script Test"', 'script test sheet');
+    const nums = [[1, 2], [3, 4], [5, 6]];
+    for (let r = 0; r < 3; r++) for (let c = 0; c < 2; c++) await put(A, r, c, String(nums[r][c]));
+    await waitCell(A, 2, 1, '6');
+    // Not loaded at startup: the page has fetched nothing of the script engine yet
+    const early = await A.eval(`performance.getEntriesByType('resource').map((e) => e.name).filter((n) => /script-(worker|pkg)|evolve_drive_script/.test(n))`);
+    assert.deepEqual(early, [], 'the script engine is not fetched before Scripts is opened');
+    // watch the network of the page and of every worker it starts
+    const net = [];
+    cdp.listeners.push((d) => {
+      if (d.method === 'Network.requestWillBeSent') net.push(d.params.request.url);
+      if (d.method === 'Target.attachedToTarget' && d.params.targetInfo.type === 'worker') {
+        cdp.send('Network.enable', {}, d.params.sessionId).then(() => cdp.send('Runtime.runIfWaitingForDebugger', {}, d.params.sessionId));
+      }
+    });
+    await cdp.send('Network.enable', {}, A.session);
+    await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, A.session);
+    // File menu > Scripts > Open script editor
+    await A.click('#btn-file'); await pick(A, 'mi-scripts');
+    await A.waitFor('document.getElementById("mi-scripts-open") && document.getElementById("mi-scripts-run") && document.getElementById("mi-scripts-stop")', 'Scripts menu items');
+    await A.key('Escape'); await menuGone(A);
+    await A.click('#btn-file'); await pick(A, 'mi-scripts'); await pick(A, 'mi-scripts-open');
+    await A.waitFor('document.getElementById("script-code") && document.getElementById("script-code").value.includes("sumRows")', 'the starter script');
+    await A.waitFor('document.querySelectorAll("#script-fn option").length === 1', 'function picker lists sumRows');
+    const code = [
+      "function sums() {",
+      "  const s = SpreadsheetApp.getActiveSheet();",
+      "  const v = s.getRange('A1:B3').getValues();",
+      "  s.getRange('C1:C3').setValues(v.map((r) => [r[0] + r[1]]));",
+      "  Logger.log('summed ' + v.length + ' rows');",
+      "}",
+      "function spin() {",
+      "  SpreadsheetApp.getActiveSheet().getRange('E1').setValue('must not appear');",
+      "  while (true) {}",
+      "}",
+      "function bad() {",
+      "  UrlFetchApp.fetch('https://example.com');",
+      "}",
+      ''].join('\n');
+    await A.fill('#script-code', code);
+    await A.waitFor('document.querySelectorAll("#script-fn option").length === 3', 'function picker lists the three functions');
+    assert.deepEqual(await A.eval('[...document.querySelectorAll("#script-fn option")].map((o) => o.value)'), ['bad', 'spin', 'sums']);
+    // nothing ran by itself
+    assert.equal(await cellText(A, 0, 2), '', 'scripts never run on their own');
+    // Run sums: one write, one undo step
+    await A.eval(`document.getElementById('script-fn').value = 'sums'`);
+    await A.click('#script-run');
+    await waitCell(A, 0, 2, '3'); await waitCell(A, 1, 2, '7'); await waitCell(A, 2, 2, '11');
+    await A.waitFor('document.getElementById("script-log").textContent.includes("summed 3 rows") && document.getElementById("script-log").textContent.includes("Execution completed")', 'log');
+    assert.match(await A.text('#script-state'), /3 cells written/);
+    if (shots) await A.shot(join(shots, 'sheet-scripts.png'));
+    assert.ok(net.some((u) => u.includes('script-worker.js')) && net.some((u) => u.includes('evolve_drive_script_bg.wasm')), `the engine loaded once Scripts ran: ${net.filter((u) => /script/.test(u)).join(' ')}`);
+    await A.click('#script-close'); await A.waitFor('!document.getElementById("scripts-dialog")', 'editor closed');
+    await clickCell(A, 0, 0); await A.key('z', CTRL);
+    await A.waitFor(`document.querySelector('${cellSel(0, 2)}')?.textContent === '' && document.querySelector('${cellSel(1, 2)}')?.textContent === '' && document.querySelector('${cellSel(2, 2)}')?.textContent === ''`, 'one Ctrl+Z undid the whole run');
+    assert.equal(await cellText(A, 2, 1), '6', 'the inputs are untouched');
+    await A.key('y', CTRL);
+    await waitCell(A, 2, 2, '11');
+    // a second device sees the script and the values
+    await B.waitFor('(() => { const l = [...document.querySelectorAll("#list .sheet-link")].find(e => e.textContent === "Script Test"); if (l) l.click(); return !!document.getElementById("vp"); })()', 'Script Test opens on B', 60000);
+    await waitCell(B, 2, 2, '11', 30000);
+    await B.click('#btn-file'); await pick(B, 'mi-scripts'); await pick(B, 'mi-scripts-open');
+    await B.waitFor('document.getElementById("script-code")?.value.includes("function sums()")', 'the script on B');
+    await B.click('#script-close');
+    // an endless loop: Stop ends it, and nothing it wrote is applied
+    await A.click('#btn-file'); await pick(A, 'mi-scripts'); await pick(A, 'mi-scripts-open');
+    await A.waitFor('document.querySelectorAll("#script-fn option").length === 3', 'functions again');
+    await A.eval(`document.getElementById('script-fn').value = 'spin'`);
+    await A.click('#script-run');
+    await A.waitFor('document.getElementById("script-stop").disabled === false && document.getElementById("script-run").disabled === true', 'running');
+    await A.click('#script-stop');
+    await A.waitFor('document.getElementById("script-state").textContent.includes("Script stopped")', 'stopped by the Stop button');
+    await A.waitFor('document.getElementById("script-run").disabled === false', 'Run enabled again');
+    assert.equal(await cellText(A, 0, 4), '', 'nothing was applied after Stop');
+    // the timeout (shortened for the test; the default is 30 s)
+    await A.eval(`import('./scripts.js').then((m) => { m.limits.timeoutMs = 1500; })`);
+    await A.click('#script-run');
+    await A.waitFor('document.getElementById("script-state").textContent.includes("ran longer than")', 'timeout', 20000);
+    assert.equal(await cellText(A, 0, 4), '', 'nothing was applied after the timeout');
+    await A.eval(`import('./scripts.js').then((m) => { m.limits.timeoutMs = 30000; })`);
+    // a service that cannot exist here
+    await A.eval(`document.getElementById('script-fn').value = 'bad'`);
+    await A.click('#script-run');
+    await A.waitFor('document.getElementById("script-state").textContent.includes("not available in Evolve Grid")', 'unsupported service message');
+    assert.match(await A.text('#script-state'), /^Line 12: Exception: UrlFetchApp\.fetch is not available in Evolve Grid/);
+    assert.match(await A.text('#script-log'), /nothing was changed/);
+    // narrow screen: the editor stacks, nothing overlaps
+    await A.view(800, 700);
+    const geo = await A.eval(`(() => { const r = (id) => document.getElementById(id).getBoundingClientRect(); const d = r('scripts-dialog'); const ids = ['script-fn', 'script-run', 'script-stop', 'script-code', 'script-log']; return { dlg: [d.left, d.right, d.top, d.bottom], parts: ids.map((i) => { const b = r(i); return [i, b.left, b.right, b.top, b.bottom]; }), wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
+    for (const [i, l, rt, t, b] of geo.parts) assert.ok(l >= geo.dlg[0] - 1 && rt <= geo.dlg[1] + 1 && t >= geo.dlg[2] - 1 && b <= geo.dlg[3] + 1, `${i} inside the dialog at 800px: ${JSON.stringify(geo)}`);
+    const boxes = geo.parts.filter(([i]) => ['script-code', 'script-log'].includes(i));
+    assert.ok(boxes[0][4] <= boxes[1][3] + 1, 'the code box and the log do not overlap');
+    if (shots) await A.shot(join(shots, 'sheet-scripts-narrow.png'));
+    await A.view(1280, 800);
+    await A.click('#script-close');
+    console.log('browser test: scripts ok (lazy engine, run writes one undo step, second device sees script and values, Stop, timeout, unsupported service, narrow layout)');
+  }
 
   // ================= welcome screen: New spreadsheet (this browser only, Emergency Kit first, lands in the sheet) =================
   { const N = await newDevice('N');
