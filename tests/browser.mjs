@@ -1176,10 +1176,10 @@ try {
     await cdp.send('Network.enable', {}, A.session);
     await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, A.session);
     // File menu > Scripts > Open script editor
-    await A.click('#btn-file'); await pick(A, 'mi-scripts');
+    await A.click('#menu-scripts'); await menuOpen(A);
     await A.waitFor('document.getElementById("mi-scripts-open") && document.getElementById("mi-scripts-run") && document.getElementById("mi-scripts-stop")', 'Scripts menu items');
     await A.key('Escape'); await menuGone(A);
-    await A.click('#btn-file'); await pick(A, 'mi-scripts'); await pick(A, 'mi-scripts-open');
+    await A.click('#menu-scripts'); await pick(A, 'mi-scripts-open');
     await A.waitFor('document.getElementById("script-code") && document.getElementById("script-code").value.includes("sumRows")', 'the starter script');
     await A.waitFor('document.querySelectorAll("#script-fn option").length === 1 || document.getElementById("script-state").className.includes("error")', 'function picker lists sumRows');
     assert.equal(await A.eval('document.querySelectorAll("#script-fn option").length'), 1, `picker: ${await A.text('#script-state')} / ${A.logs.join(' | ')}`);
@@ -1225,11 +1225,11 @@ try {
     // a second device sees the script and the values
     await B.waitFor('(() => { const l = [...document.querySelectorAll("#list .sheet-link")].find(e => e.textContent === "Script Test"); if (l) l.click(); return !!document.getElementById("vp"); })()', 'Script Test opens on B', 60000);
     await waitCell(B, 2, 2, '11', 30000);
-    await B.click('#btn-file'); await pick(B, 'mi-scripts'); await pick(B, 'mi-scripts-open');
+    await B.click('#menu-scripts'); await pick(B, 'mi-scripts-open');
     await B.waitFor('document.getElementById("script-code")?.value.includes("function sums()")', 'the script on B');
     await B.click('#script-close');
     // an endless loop: Stop ends it, and nothing it wrote is applied
-    await A.click('#btn-file'); await pick(A, 'mi-scripts'); await pick(A, 'mi-scripts-open');
+    await A.click('#menu-scripts'); await pick(A, 'mi-scripts-open');
     await A.waitFor('document.querySelectorAll("#script-fn option").length === 5', 'functions again');
     await A.eval(`document.getElementById('script-fn').value = 'spin'`);
     await A.click('#script-run');
@@ -1259,6 +1259,12 @@ try {
     assert.ok(boxes[0][4] <= boxes[1][3] + 1, 'the code box and the log do not overlap');
     if (shots) await A.shot(join(shots, 'sheet-scripts-narrow.png'));
     await A.view(1280, 800);
+    await A.click('#script-close');
+    // Scripts > Run > a function (the list is known now) opens the editor and runs it
+    await A.click('#menu-scripts'); await pick(A, 'mi-scripts-run');
+    await A.waitFor('document.getElementById("mi-run-sums") && document.getElementById("mi-run-fib")', 'Run lists the functions');
+    await A.click('#mi-run-sums');
+    await A.waitFor('document.getElementById("script-log")?.textContent.includes("summed 3 rows")', 'ran from the menu');
     await A.click('#script-close');
     console.log('browser test: scripts ok (lazy engine, run writes one undo step, second device sees script and values, Stop, timeout, unsupported service, narrow layout)');
   }
