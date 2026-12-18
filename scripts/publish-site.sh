@@ -9,14 +9,15 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 site="$(cd "$1" && pwd)"
 dest="$site/play/evolve-drive"
-mkdir -p "$dest/pkg"
+mkdir -p "$dest/pkg" "$dest/script-pkg"
 
 cd "$repo/web"
 files=$(find . -maxdepth 1 -type f \( -name index.html -o -name style.css -o -name formula.css -o -name formula-help.json -o -name '*.js' \) \
           ! -name '*.test.js' ! -name '*.spec.js' -printf '%P\n' | sort)
 files="$files
-$(find pkg -type f \( -name '*.wasm' -o -name '*.js' \) ! -name '*.test.js' | sort)"
+$(find pkg script-pkg -type f \( -name '*.wasm' -o -name '*.js' \) ! -name '*.test.js' | sort)"
 files="$(printf '%s\n' "$files" | sed '/^$/d')"
+[ -f script-pkg/evolve_drive_script_bg.wasm ] || { echo "web/script-pkg is not built (run scripts/build-web.sh)" >&2; exit 1; }
 [ -f pkg/evolve_drive_wasm_bg.wasm ] || { echo "web/pkg is not built (run scripts/build-web.sh)" >&2; exit 1; }
 
 # Move aside anything published earlier that is no longer part of the app.
@@ -61,6 +62,7 @@ build = {
     'modified': dirty,
     'working_tree_sha256': tree,
     'wasm_sha256': sha('pkg/evolve_drive_wasm_bg.wasm'),
+    'script_wasm_sha256': sha('script-pkg/evolve_drive_script_bg.wasm'),
     'files_sha256': {f: sha(f) for f in sorted(files)},
 }
 (dest / 'BUILD.json').write_text(json.dumps(build, indent=2) + '\n')

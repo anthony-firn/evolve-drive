@@ -3,6 +3,7 @@
 
 import { createFormulaBar, attachCompletion } from './formula-editor.js';
 import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
+import { scriptsMenu } from './scripts.js';
 
 const RH = 24; // standard row height
 const HW0 = 52; // row header width at 100%
@@ -89,6 +90,8 @@ export function openSheet(ctx) {
   let textColor = '#000000', fillColor = '#ffff00'; // last colours picked, shown under the toolbar icons
   let painting = null; // { json, sticky } while the paint format brush is armed
 
+  // Scripts (web/scripts.js): what the editor needs from this sheet
+  const scriptCtx = { engine: () => E(), id, h, name: () => ctx.name, tab: () => tab, changed: () => changed(), touched: () => scheduleSync(), returnFocus: () => $grid.focus() };
   const guard = (fn) => (...a) => { try { return fn(...a); } catch (e) { say(String(e && e.message ? e.message : e), true); console.error(e); } };
 
   // ---- page ----
@@ -980,7 +983,7 @@ export function openSheet(ctx) {
     { id: 'file', label: 'File', items: fileMenu }, { id: 'edit', label: 'Edit', items: editMenu }, { id: 'view', label: 'View', items: viewItems },
     { id: 'insert', label: 'Insert', items: insertMenu }, { id: 'format', label: 'Format', items: formatMenu }, { id: 'data', label: 'Data', items: dataMenu },
     { id: 'tools', label: 'Tools', items: () => [] }, // nothing real to put here yet: left out of the bar until there is
-    { id: 'scripts', label: 'Scripts', items: () => [] }, { id: 'help', label: 'Help', items: helpMenu }];
+    { id: 'scripts', label: 'Scripts', items: () => scriptsMenu(scriptCtx) }, { id: 'help', label: 'Help', items: helpMenu }];
   function menuDefs() {
     const list = BASE_MENUS.map((m) => EXTRA_MENUS.find((x) => x.id === m.id) || m).map((m) => ({ id: m.id, label: m.label, items: () => m.items(api) }));
     for (const x of EXTRA_MENUS) {

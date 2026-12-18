@@ -259,3 +259,38 @@ label.palbtn { margin: 0; }
 .zoomind { margin: 0 0 0.15rem; padding: 0.1rem 0.5rem; font-size: 0.8rem; background: none; border-color: transparent; color: var(--muted); }
 .tabsbar .tab, .tabsbar .tabgroup, .tabadd, .zoomind { flex: none; white-space: nowrap; }
 .tabsbar { scrollbar-width: thin; }
+/* Scripts: the editor dialog (web/scripts.js) */
+.shade.scripts-shade { align-items: stretch; padding: 4vh 3vw; }
+.dialog.scripts { width: min(72rem, 100%); max-width: none; display: flex; flex-direction: column; min-height: 0; padding: 0.7rem 0.9rem; }
+.sc-head { display: flex; align-items: baseline; gap: 0.7rem; flex-wrap: wrap; }
+.sc-head h2 { margin: 0; }
+.sc-head button { margin: 0; }
+.sc-main { display: flex; gap: 0.8rem; flex: 1; min-height: 0; margin-top: 0.5rem; }
+.sc-side { width: 12rem; flex: none; display: flex; flex-direction: column; gap: 0.4rem; min-height: 0; }
+.sc-sidebtns { display: flex; gap: 0.3rem; flex-wrap: wrap; }
+.sc-sidebtns button { margin: 0; padding: 0.2rem 0.5rem; }
+.sc-name { width: 100%; box-sizing: border-box; }
+.sc-files { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+.sc-file { margin: 0; text-align: left; border: 1px solid transparent; background: none; padding: 0.3rem 0.5rem; border-radius: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sc-file.on { background: var(--accent-soft); border-color: var(--accent); }
+.sc-note { font-size: 0.82rem; }
+.linklike { margin: 0; padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; }
+.sc-edit { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.4rem; min-height: 0; }
+.sc-bar { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.sc-bar > * { margin: 0; }
+.sc-fn { min-width: 9rem; max-width: 100%; }
+.sc-state { font-size: 0.86rem; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.sc-state.error { color: var(--danger); }
+.sc-code { flex: 1; min-height: 12rem; width: 100%; box-sizing: border-box; resize: none; font: 0.86rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; tab-size: 2; white-space: pre; overflow: auto; background: var(--panel); color: var(--text); border: 1px solid var(--line2); border-radius: 6px; padding: 0.5rem 0.6rem; }
+.sc-log { height: 7.5rem; flex: none; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 0.3rem 0.5rem; font: 0.82rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); }
+.sc-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.sc-line.sc-ok { color: var(--muted); }
+.sc-line.sc-err { color: var(--danger); }
+.sc-line.jump { cursor: pointer; text-decoration: underline; }
+@media (max-width: 800px) {
+  .shade.scripts-shade { padding: 0; }
+  .dialog.scripts { border-radius: 0; }
+  .sc-main { flex-direction: column; }
+  .sc-side { width: auto; }
+  .sc-files { flex-direction: row; flex-wrap: wrap; max-height: 5.5rem; }
+}
