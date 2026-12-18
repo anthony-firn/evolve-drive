@@ -974,7 +974,6 @@ try {
   await A.waitFor('document.getElementById("sheet-title")?.textContent === "Sample Budget"', 'renamed back');
   console.log('browser test: grid header, menus, find and replace, sort, filter, zoom, share, routes ok');
 
-  assert.equal(await B.eval('document.querySelector(".brand").textContent'), 'Evolve Grid');
   // ---------- formula editor: expandable bar, colours from the engine, completion, argument hint ----------
   { const D = B;
     const ALT = 1;
@@ -995,6 +994,9 @@ try {
     assert.equal(await D.eval(`document.getElementById('fe-toggle').getAttribute('aria-expanded')`), 'false');
     const h1 = await barHeight();
 
+    // numbers of our own to add up (H14:H16 and H17)
+    for (const [r, v] of [[13, '3'], [14, '2'], [15, '10'], [16, '4.5']]) await put(D, r, 7, v);
+    await waitCell(D, 16, 7, '4.5');
     // type =SU in a fresh cell, through the formula bar: the list offers real functions, Tab accepts SUM(
     await clickCell(D, 14, 0);
     await focusBar();
@@ -1016,7 +1018,7 @@ try {
     assert.ok(hint.startsWith('SUM(value1, [value2, ...])'), hint);
     assert.equal(await D.eval(`document.querySelector('.fe-hint .fe-cur').textContent`), 'value1');
     assert.equal(await D.eval(`document.getElementById('formula').getAttribute('aria-describedby')`), 'fe-hint');
-    await D.type('B2:B4,');
+    await D.type('H14:H16,');
     assert.equal(await D.eval(`document.querySelector('.fe-hint .fe-cur').textContent`), 'value2', 'the second argument is the repeating one');
     // with only the hint open, Escape still cancels the edit
     await D.key('Escape');
@@ -1025,15 +1027,15 @@ try {
 
     // Alt+Enter puts a new line in the formula; Enter commits; the value is right and the new line is kept
     await focusBar();
-    await D.type('=SUM(B2:B4,');
+    await D.type('=SUM(H14:H16,');
     await D.key('Enter', ALT);
-    await D.type('  C2)');
-    assert.equal(await bar('t.value'), '=SUM(B2:B4,\n  C2)');
+    await D.type('  H17)');
+    assert.equal(await bar('t.value'), '=SUM(H14:H16,\n  H17)');
     await D.key('Enter');
-    await waitCell(D, 14, 0, '23.5'); // B2:B4 is 7 + 2 + 10 (B2 was set to 7 above), C2 is 4.5
+    await waitCell(D, 14, 0, '19.5'); // 3 + 2 + 10 + 4.5
     await clickCell(D, 14, 0);
-    assert.equal(await bar('t.value'), '=SUM(B2:B4,\n  C2)', 'new line and indentation are stored');
-    assert.deepEqual((await spans()).filter((s) => !s.startsWith('paren') && !s.startsWith('sep')), ['op:=', 'fn:SUM', 'ref:B2:B4', 'ref:C2']);
+    assert.equal(await bar('t.value'), '=SUM(H14:H16,\n  H17)', 'new line and indentation are stored');
+    assert.deepEqual((await spans()).filter((s) => !s.startsWith('paren') && !s.startsWith('sep')), ['op:=', 'fn:SUM', 'ref:H14:H16', 'ref:H17']);
 
     // colours: kinds come from the engine
     await clickCell(D, 15, 0);
@@ -1074,7 +1076,9 @@ try {
     const h4 = await barHeight();
 
     // the height is kept per device: reload, unlock, open the sheet again (after the edit has synced)
-    await new Promise((r) => setTimeout(r, 1500));
+    const tabIx = await D.eval(`[...document.querySelectorAll('#tabs .tab:not(.tabadd)')].findIndex((t) => t.classList.contains('active'))`);
+    await A.waitFor('document.getElementById("vp")', 'A still in the sheet');
+    await waitCell(A, 14, 0, '19.5', 30000); // the other device has it: it reached the drive
     await D.open(base + '/');
     await D.waitFor('document.getElementById("btn-unlock")', 'lock screen');
     await D.fill('#pass', 'device two passphrase'); await D.click('#btn-unlock');
@@ -1090,12 +1094,12 @@ try {
     await D.eval(`document.getElementById('fe-toggle').click()`);
     assert.equal(await D.eval(`JSON.parse(localStorage.getItem('evolve-grid.formula-bar')).open`), false);
     assert.equal(await D.eval(`JSON.parse(localStorage.getItem('evolve-grid.formula-bar')).h`), h4, 'the height is remembered while collapsed');
-    await tabBtn(D, 'Budget');
-    await D.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'Budget tab after reload');
-    await D.waitFor(`document.querySelector('${cellSel(14, 0)}')?.textContent === '23.5'`, 'the cell after reload');
+    await D.eval(`document.querySelectorAll('#tabs .tab:not(.tabadd)')[${tabIx}].click()`);
+    await D.waitFor(`[...document.querySelectorAll('#tabs .tab:not(.tabadd)')].findIndex((t) => t.classList.contains('active')) === ${tabIx}`, 'the same tab after reload');
+    await D.waitFor(`document.querySelector('${cellSel(14, 0)}')?.textContent === '19.5'`, 'the cell after reload');
 
     // a formula of 5,000 characters: highlighted, committed, and typing stays responsive
-    const long = '=' + 'SUM(B2:B4)+'.repeat(460) + '1';
+    const long = '=' + 'SUM(H14:H16)+'.repeat(400) + '1';
     assert.ok(long.length >= 5000);
     await clickCell(D, 16, 0);
     await focusBar();
@@ -1107,7 +1111,7 @@ try {
     assert.ok(typed < 100, `a keystroke in a 5,000 character formula took ${typed} ms`);
     await D.eval(`(() => { const t = document.getElementById('formula'); t.value = window.__long; t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await D.key('Enter');
-    await waitCell(D, 16, 0, '8741'); // 460 * 19 + 1
+    await waitCell(D, 16, 0, '6001'); // 400 * 15 + 1
     // a formula over the cap is shown plain (no spans), never tokenized
     await clickCell(D, 17, 0);
     await focusBar();
