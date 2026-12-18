@@ -332,6 +332,54 @@ impl Engine {
         let s = js(self.d.sheet(id))?;
         Ok(json(&[s.can_undo(), s.can_redo()]))
     }
+    // ---- data tools: sort, filter, find and replace (core/src/sheet/data.rs) ----
+    #[wasm_bindgen(js_name = sheetSort)]
+    pub fn sheet_sort(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, key: u32, asc: bool, header: bool) -> Result<u32, JsError> {
+        let n = js(js(self.d.sheet(id))?.sort_range(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize, key as usize, asc, header))?;
+        Ok(n as u32)
+    }
+    /// `[first row, first column, last row, last column]` of the block of data around a cell.
+    #[wasm_bindgen(js_name = sheetRegion)]
+    pub fn sheet_region(&mut self, id: &str, tab: &str, row: u32, col: u32) -> Result<String, JsError> {
+        let (a, b, c, d) = js(js(self.d.sheet(id))?.data_region(tab, row as usize, col as usize))?;
+        Ok(json(&[a, b, c, d]))
+    }
+    #[wasm_bindgen(js_name = sheetFilterSet)]
+    pub fn sheet_filter_set(&mut self, id: &str, tab: &str, header: u32, c0: u32, c1: u32) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_filter(tab, header as usize, c0 as usize, c1 as usize))
+    }
+    #[wasm_bindgen(js_name = sheetFilterClear)]
+    pub fn sheet_filter_clear(&mut self, id: &str, tab: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.clear_filter(tab))
+    }
+    #[wasm_bindgen(js_name = sheetFilterCondition)]
+    pub fn sheet_filter_condition(&mut self, id: &str, tab: &str, col: u32, cond: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.set_filter_condition(tab, col as usize, cond))
+    }
+    /// The filter `{range: [header, first col, last col], conds: [[col, condition]]}` or `null`.
+    #[wasm_bindgen(js_name = sheetFilterInfo)]
+    pub fn sheet_filter_info(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
+        Ok(json(&js(js(self.d.sheet(id))?.filter_info(tab))?))
+    }
+    /// `[[value, count], ...]` and whether there were more distinct values than are listed.
+    #[wasm_bindgen(js_name = sheetFilterValues)]
+    pub fn sheet_filter_values(&mut self, id: &str, tab: &str, col: u32) -> Result<String, JsError> {
+        Ok(json(&js(js(self.d.sheet(id))?.filter_values(tab, col as usize))?))
+    }
+    /// Matches as `{hits: [{tab, r, c}], more}`. `tab` empty: every tab. `opts` is JSON `{case, whole, formulas}`.
+    #[wasm_bindgen(js_name = sheetFind)]
+    pub fn sheet_find(&mut self, id: &str, tab: &str, query: &str, opts: &str) -> Result<String, JsError> {
+        let o: core::sheet::FindOpts = serde_json::from_str(opts).map_err(|_| JsError::new("bad search options"))?;
+        Ok(json(&js(js(self.d.sheet(id))?.find(opt(Some(tab.to_string())).as_deref(), query, &o))?))
+    }
+    /// Replaces in every match, or (`at_tab` not empty) only in the cell `at_tab`, `at_row`, `at_col`.
+    #[wasm_bindgen(js_name = sheetReplace)]
+    pub fn sheet_replace(&mut self, id: &str, tab: &str, query: &str, with: &str, opts: &str, at_tab: &str, at_row: u32, at_col: u32) -> Result<String, JsError> {
+        let o: core::sheet::FindOpts = serde_json::from_str(opts).map_err(|_| JsError::new("bad search options"))?;
+        let only = (!at_tab.is_empty()).then_some((at_tab, at_row as usize, at_col as usize));
+        Ok(json(&js(js(self.d.sheet(id))?.replace(opt(Some(tab.to_string())).as_deref(), query, with, &o, only))?))
+    }
+
     #[wasm_bindgen(js_name = sheetExportCsv)]
     pub fn sheet_export_csv(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
         js(js(self.d.sheet(id))?.export_csv(tab))

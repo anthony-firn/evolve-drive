@@ -665,6 +665,37 @@ mod tests {
     }
 
     #[test]
+    fn entry_ids_are_stable_for_links_and_hostile_ids_are_refused() {
+        let mut a = drive();
+        let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));
+        let folder = a.mkdir(None, "Plans").unwrap();
+        let sid = a.new_sheet(Some(&folder), "Budget").unwrap();
+        let u = a.prepare_update().unwrap().unwrap();
+        a.ack_update();
+        b.apply_update(&u).unwrap();
+        // the id of a sheet and of a folder is the same on a second device, and after rename and move
+        assert_eq!(b.get(&sid).unwrap().name, "Budget");
+        a.rename(&sid, "Budget 2027").unwrap();
+        a.mv(&sid, None).unwrap();
+        a.rename(&folder, "Old plans").unwrap();
+        let u = a.prepare_update().unwrap().unwrap();
+        b.apply_update(&u).unwrap();
+        for d in [&a, &b] {
+            let e = d.get(&sid).unwrap();
+            assert_eq!((e.id.as_str(), e.name.as_str(), e.parent.as_str(), e.kind.as_str()), (sid.as_str(), "Budget 2027", "", "sheet"));
+            assert_eq!(d.get(&folder).unwrap().name, "Old plans");
+        }
+        // an id is only the tree id: no names in it
+        assert!(sid.chars().all(|c| c.is_ascii_digit() || c == '@'), "{sid}");
+        // deleted, unknown and malformed ids are errors, never a panic
+        a.delete(&sid).unwrap();
+        assert!(a.get(&sid).is_err());
+        for bad in ["", "x", "12@", "@5", "99999@99999", "1@2@3", "-1@2", "0@18446744073709551616", &"9".repeat(10_000), "../../etc", "12@123456\0"] {
+            assert!(a.get(bad).is_err(), "{bad:.20}");
+        }
+    }
+
+    #[test]
     fn cache_keeps_unsent_work_and_continues_the_same_peer() {
         let mut a = drive();
         let mut b = Drive::from_parts(a.keyring.clone(), DeviceKeys::generate(), SecretKey(a.secret_key.0));

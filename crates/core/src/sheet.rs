@@ -654,6 +654,12 @@ pub struct TabSize {
     pub fc: usize,
     /// show gridlines
     pub gl: bool,
+    /// the filter `[header row, first column, last column]`, the columns that have a condition, the rows it hides
+    /// (the view only: the data is untouched), and whether the filter was too large to apply
+    pub flt: Option<[usize; 3]>,
+    pub fcols: Vec<usize>,
+    pub fh: Vec<usize>,
+    pub fover: bool,
 }
 
 pub fn valid_tab_name(n: &str) -> Result<()> {
@@ -705,6 +711,9 @@ struct TabFmt {
     fr: usize,
     fc: usize,
     grid: bool,
+    /// the filter: `[header row id, first column id, last column id]`, and its conditions by column id (see data.rs)
+    filter: Option<[String; 3]>,
+    fconds: Vec<(String, String)>,
 }
 
 fn read_fmt(h: &TabH) -> TabFmt {
@@ -744,6 +753,15 @@ fn read_fmt(h: &TabH) -> TabFmt {
                     f.merges.push((id.to_string(), [p[0].into(), p[1].into(), p[2].into(), p[3].into()]));
                 }
             }
+            (Some(("fv", id)), LoroValue::String(s)) if ids_ok(id) && s.len() <= data::MAX_COND_BYTES && f.fconds.len() < MAX_COLS => {
+                f.fconds.push((id.to_string(), s.to_string()));
+            }
+            (None, LoroValue::String(s)) if k == "fl" => {
+                let p: Vec<&str> = s.split('.').collect();
+                if p.len() == 3 && p.iter().all(|x| ids_ok(x)) {
+                    f.filter = Some([p[0].into(), p[1].into(), p[2].into()]);
+                }
+            }
             (None, LoroValue::I64(n)) if k == "fr" => f.fr = (n.max(0) as usize).min(MAX_FREEZE_ROWS),
             (None, LoroValue::I64(n)) if k == "fc" => f.fc = (n.max(0) as usize).min(MAX_FREEZE_COLS),
             (None, LoroValue::Bool(b)) if k == "gl" => f.grid = b,
@@ -755,6 +773,9 @@ fn read_fmt(h: &TabH) -> TabFmt {
 
 pub const MIN_ROW_H: f64 = 8.0;
 pub const MAX_ROW_H: f64 = 400.0;
+
+mod data;
+pub use data::{FilterInfo, FindOpts, FindResult, Hit, ReplaceResult};
 
 /// A merged area in positions, inclusive.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1172,6 +1193,7 @@ impl SheetDoc {
     pub fn tab_size(&mut self, tab: &str) -> Result<TabSize> {
         let ix = self.tab_ix(tab)?;
         self.ensure_fmt(tab)?;
+        let (flt, fcols, fh, fover) = self.filter_state(tab)?;
         let h = tab_handles(&self.doc, tab)?;
         let t = &self.layout.as_ref().unwrap().1.tabs[ix];
         let f = &self.fmts[tab].1;
@@ -1198,7 +1220,7 @@ impl SheetDoc {
         }
         let mut mg: Vec<[usize; 4]> = resolve_merges(f, t).into_iter().map(|(_, m)| [m.r0, m.c0, m.r1, m.c1]).collect();
         mg.sort_unstable();
-        Ok(TabSize { rows: t.rows.len(), cols: t.cols.len(), widths, rh, hr, hc, mg, fr: f.fr.min(t.rows.len().saturating_sub(1)), fc: f.fc.min(t.cols.len().saturating_sub(1)), gl: f.grid })
+        Ok(TabSize { rows: t.rows.len(), cols: t.cols.len(), widths, rh, hr, hc, mg, fr: f.fr.min(t.rows.len().saturating_sub(1)), fc: f.fc.min(t.cols.len().saturating_sub(1)), gl: f.grid, flt, fcols, fh, fover })
     }
 
     /// Reads the formats and layout of a tab again if the document changed since they were last read.
