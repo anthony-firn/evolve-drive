@@ -1,6 +1,7 @@
 // Evolve Grid: the spreadsheet screen. The grid is drawn here (virtualised: only the cells on screen exist
 // in the page); all data, formulas and sync live in the WASM core. Cell text is only ever set with textContent.
 
+import { createFormulaBar, attachCompletion } from './formula-editor.js';
 import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
 
 const RH = 24; // standard row height
@@ -81,6 +82,7 @@ export function openSheet(ctx) {
   let FW = 0, FH = 0; // width of the frozen columns and height of the frozen rows
   let anchor = { r: 0, c: 0 }, focus = { r: 0, c: 0 };
   let editing = null; // { r, c, orig }
+  let refList = [], refBoxes = []; // ranges named in the formula being edited, and their outlines in the grid
   let lastCopy = null; // { text, r, c } of the last copy made here
   let syncTimer = null, frame = 0, alive = true;
   let bdStyle = 'thin', bdColor = matchMedia('(prefers-color-scheme: dark)').matches ? '#cccccc' : '#000000'; // what the Borders panel applies
@@ -107,8 +109,11 @@ export function openSheet(ctx) {
   const csvInput = h('input', { type: 'file', id: 'csv-input', accept: '.csv,text/csv,text/plain', hidden: true, onchange: (ev) => importCsv(ev.target.files[0]).catch((e) => say(String(e.message || e), true)) });
   const xlsxInput = h('input', { type: 'file', id: 'xlsx-input', accept: '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', hidden: true, onchange: (ev) => importXlsx(ev.target.files[0]).catch((e) => say(String(e.message || e), true)) });
   const $name = h('span', { id: 'cellname', class: 'cellname' }, 'A1');
-  const $bar = h('input', { id: 'formula', type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Formula bar' });
-  const $editor = h('input', { id: 'editor', type: 'text', class: 'editor', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Cell editor' });
+  // the formula bar and the cell editor are text areas (formula text may hold new lines); formula-editor.js adds the colours and completion
+  const FB = createFormulaBar({ sheets: () => tabs.map((t) => t.name), onRefs: (list) => { refList = list; drawRefs(); } });
+  const $bar = FB.input;
+  const $editor = h('textarea', { id: 'editor', class: 'editor fe-cell', rows: '1', wrap: 'off', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Cell editor' });
+  attachCompletion($editor, { sheets: () => tabs.map((t) => t.name) });
   const $chF = h('div', { class: 'hzone' }), $chS = h('div', { class: 'hzone' });
   const $rhF = h('div', { class: 'hzone' }), $rhS = h('div', { class: 'hzone' });
   const $colhead = h('div', { class: 'colhead' }, $chS, $chF);
@@ -168,7 +173,7 @@ export function openSheet(ctx) {
         dd('btn-valign', 'valignbottom', 'Vertical align', (b) => openMenuAt(b, vAlignItems(), 'below')),
         dd('btn-wrap', 'wrap', 'Text wrapping', (b) => openMenuAt(b, wrapItems(), 'below'))),
       csvInput, xlsxInput),
-    h('div', { class: 'fbar' }, $name, h('span', { class: 'fx', 'aria-hidden': 'true' }, 'fx'), $bar),
+    h('div', { class: 'fbar' }, $name, h('span', { class: 'fx', 'aria-hidden': 'true' }, 'fx'), FB.field, FB.toggle),
     $wait, $grid, $tabs);
 
   // ---- state ----
@@ -329,6 +334,7 @@ export function openSheet(ctx) {
     if (fm) place($active, fm[0], fm[1], fm[2], fm[3]); else place($active, focus.r, focus.c, focus.r, focus.c);
     drawFilterButtons([...fCols, ...sCols], [...fRows, ...sRows]);
     if (editing) placeEditor();
+    drawRefs();
     $fzv.style.display = fc ? 'block' : 'none'; $fzv.style.left = fw - 1 + 'px'; $fzv.style.height = bh + 'px';
     $fzh.style.display = fr ? 'block' : 'none'; $fzh.style.top = fh - 1 + 'px'; $fzh.style.width = bw + 'px';
     $grid.dataset.rendered = String(count);
@@ -442,6 +448,22 @@ export function openSheet(ctx) {
     setBox(e, g.L, g.T, g.W, g.H);
     e.style.display = g.W > 0 && g.H > 0 ? '' : 'none';
   }
+  // ranges named in the formula being edited, outlined in the colour they have in the formula bar
+  function drawRefs() {
+    for (const b of refBoxes) b.remove();
+    refBoxes = [];
+    if (!editing || !size.rows) return;
+    const here = (tabs.find((t) => t.id === tab)?.name || '').toLowerCase();
+    for (const f of refList.slice(0, 40)) {
+      if (f.sh && f.sh.toLowerCase() !== here) continue;
+      const [r0, c0] = f.r, r1 = Math.min(f.r[2], size.rows - 1), c1 = Math.min(f.r[3], size.cols - 1);
+      if (r0 > r1 || c0 > c1) continue;
+      const b = h('div', { class: 'refbox fe-r' + f.i });
+      place(b, r0, c0, r1, c1);
+      $body.append(b);
+      refBoxes.push(b);
+    }
+  }
   function placeEditor() {
     const m = mergeOf(editing.r, editing.c), g = m ? rectOf(m[0], m[1], m[2], m[3]) : rectOf(editing.r, editing.c, editing.r, editing.c);
     setBox($editor, g.L, g.T, g.W, g.H);
@@ -539,11 +561,13 @@ export function openSheet(ctx) {
     $bar.value = $editor.value;
     $editor.style.display = 'block';
     placeEditor();
+    drawRefs();
     if (!focusBar) { $editor.focus(); const n = $editor.value.length; $editor.setSelectionRange(n, n); }
   }
   function endEdit() {
     editing = null;
     $editor.style.display = 'none';
+    drawRefs();
   }
   function commit() {
     if (!editing) return;
@@ -1444,6 +1468,7 @@ export function openSheet(ctx) {
     document.removeEventListener('cut', onCut);
     document.removeEventListener('paste', onPaste);
     window.removeEventListener('resize', onResize);
+    FB.destroy();
     ctx.sync().catch(() => {});
   }
 

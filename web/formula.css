@@ -1,0 +1,89 @@
+/* The formula bar editor (web/formula-editor.js): an expandable text area with syntax colours and completion.
+   Colours are checked for 4.5:1 contrast against --panel and --raised in both themes by tests/formula-contrast.mjs. */
+:root {
+  --fe-fn: #82aaff; --fe-unknown: #ff8a80; --fe-name: #e0b0ff; --fe-num: #ffb86b; --fe-str: #9ece6a; --fe-bool: #c3a6ff;
+  --fe-op: #aab5bb; --fe-sep: #aab5bb; --fe-err: #ff8a80;
+  --fe-p0: #e6eaec; --fe-p1: #f0c674; --fe-p2: #7dcfe8; --fe-p3: #f4a3c4;
+  --fe-r0: #ff8f8f; --fe-r1: #7fd48b; --fe-r2: #e5c07b; --fe-r3: #c39bff; --fe-r4: #5ad1d8; --fe-r5: #ffa266; --fe-r6: #f58fc3; --fe-r7: #b9cc6a;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --fe-fn: #1d4ed8; --fe-unknown: #b3261e; --fe-name: #7b2cbf; --fe-num: #9a3412; --fe-str: #166534; --fe-bool: #6d28d9;
+    --fe-op: #4f5b62; --fe-sep: #4f5b62; --fe-err: #b3261e;
+    --fe-p0: #1c2327; --fe-p1: #8a5a00; --fe-p2: #0b6b78; --fe-p3: #a3205f;
+    --fe-r0: #b4232a; --fe-r1: #176b2c; --fe-r2: #8a5a00; --fe-r3: #6d28d9; --fe-r4: #0b6b78; --fe-r5: #a8480a; --fe-r6: #a3205f; --fe-r7: #556b00;
+  }
+}
+
+.fbar { align-items: flex-start; }
+.fbar .cellname, .fbar .fx { margin-top: 0.15rem; }
+.fe { flex: 1; min-width: 0; position: relative; }
+.fe-box { position: relative; height: 2rem; min-height: 2rem; max-height: 50vh; background: var(--panel); border: 1px solid var(--line2); border-radius: var(--r); }
+.fe-box:focus-within { border-color: var(--accent); }
+.fe-ta, .fe-mirror {
+  position: absolute; inset: 0; box-sizing: border-box; margin: 0; width: 100%; height: 100%;
+  padding: 0.3rem 0.55rem; border: 0; border-radius: var(--r);
+  font-family: ui-monospace, monospace; font-size: 0.9rem; line-height: 1.4; letter-spacing: normal; tab-size: 2;
+  white-space: pre; overflow-wrap: normal; word-break: normal; overflow: hidden; text-align: left;
+}
+.fe-mirror { color: var(--text); pointer-events: none; user-select: none; }
+.fe-ta { resize: none; background: transparent; color: transparent; caret-color: var(--text); outline: none; max-width: none; }
+.fe-ta::selection { background: #14b8a666; color: transparent; }
+.fe-ta::placeholder { color: transparent; }
+.fe.open .fe-ta, .fe.open .fe-mirror { white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-gutter: stable; }
+.fe.open .fe-ta { overflow-y: auto; }
+.fe-grip {
+  position: absolute; left: 0; right: 0; bottom: -5px; height: 9px; cursor: row-resize; touch-action: none; z-index: 2;
+}
+.fe-grip::after { content: ""; position: absolute; left: 50%; bottom: 3px; width: 2rem; margin-left: -1rem; height: 3px; border-radius: 2px; background: var(--line2); }
+.fe-grip:hover::after, .fe-grip:focus-visible::after, .fe-grip.drag::after { background: var(--accent); }
+.fe-toggle { margin: 0.15rem 0 0 0; padding: 0.25rem 0.35rem; background: none; border-color: transparent; color: var(--muted); }
+.fe-toggle:hover:not(:disabled) { color: var(--text); background: var(--accent-soft); border-color: transparent; }
+.fe-toggle .ico { transition: transform 0.12s; }
+.fe-toggle[aria-expanded="true"] .ico { transform: rotate(180deg); }
+
+/* token colours */
+.fe-fn { color: var(--fe-fn); font-weight: 600; }
+.fe-unknown { color: var(--fe-unknown); text-decoration: underline wavy; text-underline-offset: 3px; }
+.fe-name { color: var(--fe-name); }
+.fe-num { color: var(--fe-num); }
+.fe-str { color: var(--fe-str); }
+.fe-bool { color: var(--fe-bool); font-weight: 600; }
+.fe-error { color: var(--fe-err); text-decoration: underline wavy; text-underline-offset: 3px; }
+.fe-op { color: var(--fe-op); }
+.fe-sep { color: var(--fe-sep); }
+.fe-paren.fe-d0 { color: var(--fe-p0); } .fe-paren.fe-d1 { color: var(--fe-p1); } .fe-paren.fe-d2 { color: var(--fe-p2); } .fe-paren.fe-d3 { color: var(--fe-p3); }
+.fe-paren.fe-bad { color: var(--fe-err); text-decoration: underline wavy; text-underline-offset: 3px; }
+.fe-paren.fe-match { outline: 1px solid currentColor; outline-offset: -1px; border-radius: 2px; background: var(--accent-soft); }
+.fe-r0 { color: var(--fe-r0); } .fe-r1 { color: var(--fe-r1); } .fe-r2 { color: var(--fe-r2); } .fe-r3 { color: var(--fe-r3); }
+.fe-r4 { color: var(--fe-r4); } .fe-r5 { color: var(--fe-r5); } .fe-r6 { color: var(--fe-r6); } .fe-r7 { color: var(--fe-r7); }
+
+/* completion list and argument hint */
+.fe-float { position: fixed; z-index: 60; min-width: 16rem; max-width: min(34rem, 94vw); display: none; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; }
+.fe-float.on { display: flex; }
+.fe-hint, .fe-list { background: var(--raised); border: 1px solid var(--line2); border-radius: 8px; box-shadow: var(--shadow); }
+.fe-hint { padding: 0.35rem 0.6rem; font-family: ui-monospace, monospace; }
+.fe-hint .fe-desc { display: block; margin-top: 0.15rem; font-family: system-ui, sans-serif; color: var(--muted); font-size: 0.8rem; }
+.fe-hint .fe-cur { font-weight: 800; color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.fe-hint .fe-arg { color: var(--muted); }
+.fe-list { max-height: 15rem; overflow-y: auto; padding: 0.2rem; }
+.fe-opt { display: flex; flex-direction: column; padding: 0.2rem 0.45rem; border-radius: 5px; cursor: pointer; }
+.fe-opt[aria-selected="true"] { background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px; }
+.fe-opt .fe-sig { font-family: ui-monospace, monospace; color: var(--text); }
+.fe-opt .fe-sig b { color: var(--fe-fn); }
+.fe-opt .fe-desc { color: var(--muted); font-size: 0.78rem; }
+.fe-opt .fe-tag { color: var(--muted); font-size: 0.72rem; }
+
+/* the cell editor borrows completion only */
+.editor.fe-cell { resize: none; white-space: pre; overflow: hidden; line-height: 1.4; padding: 2px 6px; box-sizing: border-box; }
+
+/* ranges named in the formula, outlined in the grid in the colour they have in the bar */
+.refbox { position: absolute; pointer-events: none; box-sizing: border-box; border: 2px solid currentColor; z-index: 1; }
+.refbox.fe-r0 { background: #ff8f8f1f; } .refbox.fe-r1 { background: #7fd48b1f; } .refbox.fe-r2 { background: #e5c07b1f; } .refbox.fe-r3 { background: #c39bff1f; }
+.refbox.fe-r4 { background: #5ad1d81f; } .refbox.fe-r5 { background: #ffa2661f; } .refbox.fe-r6 { background: #f58fc31f; } .refbox.fe-r7 { background: #b9cc6a1f; }
+
+@media (forced-colors: active) {
+  .fe-ta { color: CanvasText; }
+  .fe-mirror { visibility: hidden; }
+}
+@media (prefers-reduced-motion: reduce) { .fe-toggle .ico { transition: none; } }

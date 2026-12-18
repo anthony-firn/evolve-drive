@@ -974,6 +974,165 @@ try {
   await A.waitFor('document.getElementById("sheet-title")?.textContent === "Sample Budget"', 'renamed back');
   console.log('browser test: grid header, menus, find and replace, sort, filter, zoom, share, routes ok');
 
+  assert.equal(await B.eval('document.querySelector(".brand").textContent'), 'Evolve Grid');
+  // ---------- formula editor: expandable bar, colours from the engine, completion, argument hint ----------
+  { const D = B;
+    const ALT = 1;
+    const bar = (expr) => D.eval(`(() => { const t = document.getElementById('formula'); return ${expr}; })()`);
+    const spans = () => D.eval(`[...document.querySelectorAll('.fe-mirror span')].map((s) => s.className.split(' ')[0].slice(3) + ':' + s.textContent)`);
+    const focusBar = () => D.eval(`document.getElementById('formula').focus()`);
+    const barHeight = () => D.eval(`Math.round(document.querySelector('.fe-box').getBoundingClientRect().height)`);
+    const popup = () => D.eval(`[...document.querySelectorAll('.fe-float.on .fe-opt .fe-sig')].map((e) => e.textContent)`);
+    const noScroll = () => D.eval(`document.scrollingElement.scrollHeight <= document.scrollingElement.clientHeight + 1 && document.scrollingElement.scrollTop === 0`);
+    assert.equal(await D.eval(`document.getElementById('formula').tagName`), 'TEXTAREA');
+    assert.equal(await D.eval(`document.getElementById('formula').getAttribute('aria-label')`), 'Formula bar');
+    assert.equal(await D.eval(`document.querySelector('.fe-mirror').getAttribute('aria-hidden')`), 'true');
+    assert.equal(await D.eval(`document.getElementById('formula').getAttribute('role')`), 'combobox');
+    assert.equal(await D.eval(`document.querySelector('.fe-list').getAttribute('role')`), 'listbox');
+    assert.equal(await D.eval(`document.getElementById('fe-toggle').getAttribute('aria-expanded')`), 'false');
+    const h1 = await barHeight();
+
+    // type =SU in a fresh cell, through the formula bar: the list offers real functions, Tab accepts SUM(
+    await clickCell(D, 14, 0);
+    await focusBar();
+    await D.type('=SU');
+    await D.waitFor(`document.querySelector('.fe-float.on .fe-opt')`, 'completion list');
+    const offered = await popup();
+    assert.ok(offered.some((o) => o.startsWith('SUM(')) && offered.some((o) => o.startsWith('SUMIF(')), offered.join('|'));
+    assert.ok(offered.every((o) => o.startsWith('SU')), 'only matching names');
+    assert.equal(await bar(`t.getAttribute('aria-expanded')`), 'true');
+    const act = await bar(`t.getAttribute('aria-activedescendant')`);
+    assert.equal(await D.eval(`document.getElementById(${JSON.stringify(act)}).getAttribute('role') + document.getElementById(${JSON.stringify(act)}).getAttribute('aria-selected')`), 'optiontrue');
+    await D.key('ArrowDown'); await D.key('ArrowUp'); // moves and comes back; the editing goes on
+    await D.key('Tab');
+    assert.equal(await bar('t.value'), '=SUM(', 'Tab accepts');
+    assert.equal(await D.eval(`document.getElementById('editor').value`), '=SUM(', 'the cell editor follows');
+    await D.waitFor(`!document.querySelector('.fe-list') || document.querySelector('.fe-list').hidden`, 'list closed');
+    assert.equal(await bar('t.selectionStart'), 5, 'caret inside the parenthesis');
+    const hint = await D.eval(`document.querySelector('.fe-hint').textContent`);
+    assert.ok(hint.startsWith('SUM(value1, [value2, ...])'), hint);
+    assert.equal(await D.eval(`document.querySelector('.fe-hint .fe-cur').textContent`), 'value1');
+    assert.equal(await D.eval(`document.getElementById('formula').getAttribute('aria-describedby')`), 'fe-hint');
+    await D.type('B2:B4,');
+    assert.equal(await D.eval(`document.querySelector('.fe-hint .fe-cur').textContent`), 'value2', 'the second argument is the repeating one');
+    // with only the hint open, Escape still cancels the edit
+    await D.key('Escape');
+    assert.equal(await bar('t.value'), '', 'Escape cancels the edit');
+    assert.equal(await cellText(D, 14, 0), '');
+
+    // Alt+Enter puts a new line in the formula; Enter commits; the value is right and the new line is kept
+    await focusBar();
+    await D.type('=SUM(B2:B4,');
+    await D.key('Enter', ALT);
+    await D.type('  C2)');
+    assert.equal(await bar('t.value'), '=SUM(B2:B4,\n  C2)');
+    await D.key('Enter');
+    await waitCell(D, 14, 0, '23.5'); // B2:B4 is 7 + 2 + 10 (B2 was set to 7 above), C2 is 4.5
+    await clickCell(D, 14, 0);
+    assert.equal(await bar('t.value'), '=SUM(B2:B4,\n  C2)', 'new line and indentation are stored');
+    assert.deepEqual((await spans()).filter((s) => !s.startsWith('paren') && !s.startsWith('sep')), ['op:=', 'fn:SUM', 'ref:B2:B4', 'ref:C2']);
+
+    // colours: kinds come from the engine
+    await clickCell(D, 15, 0);
+    await focusBar();
+    await D.type('=IF(A1>=1,"it""s",NOPE(1))+Sheet2!A1+B2+B2+#REF!+TRUE+{1;2}');
+    const sp = await spans();
+    for (const want of ['op:=', 'fn:IF', 'ref:A1', 'op:>=', 'num:1', 'str:"it""s"', 'unknown:NOPE', 'sheetref:Sheet2!A1', 'ref:B2', 'error:#REF!', 'bool:TRUE', 'sep:;']) assert.ok(sp.includes(want), `${want} in ${sp.join(' ')}`);
+    const colours = await D.eval(`[...document.querySelectorAll('.fe-mirror .fe-ref')].map((s) => s.textContent + '=' + [...s.classList].find((c) => /^fe-r\\d$/.test(c)))`);
+    assert.equal(colours[0].split('=')[1] !== colours[2].split('=')[1], true, 'different ranges, different colours');
+    assert.equal(colours[2].split('=')[1], colours[3].split('=')[1], 'the same range keeps its colour');
+    assert.ok((await D.eval(`document.querySelectorAll('.refbox').length`)) >= 2, 'ranges are outlined in the grid while editing');
+    await D.key('Escape');
+    assert.equal(await D.eval(`document.querySelectorAll('.refbox').length`), 0, 'outlines go with the edit');
+    // brackets: the partner of the bracket at the caret is marked; a lone one is flagged
+    await focusBar();
+    await D.type('=SUM((1+2)');
+    assert.equal(await D.eval(`document.querySelectorAll('.fe-paren.fe-bad').length`), 1, 'the unclosed bracket is flagged');
+    assert.equal(await D.eval(`document.querySelectorAll('.fe-paren.fe-match').length`), 2, 'the bracket before the caret and its partner');
+    await D.key('Escape'); await D.key('Escape');
+
+    // expand with the chevron; the grid shrinks, the page does not scroll; wide formulas wrap
+    await focusBar();
+    await D.eval(`document.getElementById('fe-toggle').click()`);
+    assert.equal(await D.eval(`document.getElementById('fe-toggle').getAttribute('aria-expanded')`), 'true');
+    assert.equal(await D.eval(`document.activeElement.id`), 'formula', 'the focus stays in the formula bar');
+    const h2 = await barHeight();
+    assert.ok(h2 >= h1 + 100, `expanded ${h1} -> ${h2}`);
+    assert.ok(await noScroll(), 'no page scroll when expanded');
+    // drag the grip down: taller, never past half the window
+    const g = await D.eval(`(() => { const b = document.querySelector('.fe-grip').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+    await D.mouse('mouseMoved', g.x, g.y); await D.mouse('mousePressed', g.x, g.y); await D.mouse('mouseMoved', g.x, g.y + 60); await D.mouse('mouseMoved', g.x, g.y + 2000); await D.mouse('mouseReleased', g.x, g.y + 2000);
+    const h3 = await barHeight();
+    assert.ok(h3 > h2 && h3 <= 400, `dragged ${h2} -> ${h3}`);
+    assert.ok(await noScroll(), 'no page scroll after dragging');
+    // keyboard on the grip
+    await D.eval(`document.querySelector('.fe-grip').focus()`);
+    await D.key('ArrowUp');
+    assert.ok((await barHeight()) < h3, 'ArrowUp on the grip shortens the bar');
+    const h4 = await barHeight();
+    await D.key('Escape');
+
+    // the height is kept per device: reload, unlock, open the sheet again
+    await D.open(base + '/');
+    await D.waitFor('document.getElementById("btn-unlock")', 'lock screen');
+    await D.fill('#pass', 'device two passphrase'); await D.click('#btn-unlock');
+    await D.waitFor('document.getElementById("file-input")', 'unlocked');
+    await D.waitFor('[...document.querySelectorAll("#list .sheet-link")].some(e => e.textContent === "Sample Budget")', 'sheet in the list', 30000);
+    await D.eval(`[...document.querySelectorAll('#list .sheet-link')].find(e => e.textContent === 'Sample Budget').click()`);
+    await D.waitFor('document.getElementById("vp")', 'grid after reload');
+    await D.waitFor('document.querySelector(".fe.open")', 'the bar opens expanded again');
+    assert.equal(await barHeight(), h4, 'height kept after reload');
+    assert.equal(await D.eval(`JSON.parse(localStorage.getItem('evolve-grid.formula-bar')).h`), h4);
+    await D.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length >= 3', 'tabs after reload', 60000);
+    await D.waitFor(`document.querySelector('${cellSel(14, 0)}')?.textContent === '23.5'`, 'the cell after reload');
+
+    // a formula of 5,000 characters: highlighted, committed, and typing stays responsive
+    const long = '=' + 'SUM(B2:B4)+'.repeat(450) + '1';
+    assert.ok(long.length >= 5000);
+    await clickCell(D, 16, 0);
+    await focusBar();
+    await D.eval(`window.__long = ${JSON.stringify(long)}`);
+    const ms = await D.eval(`(() => { const t = document.getElementById('formula'); const t0 = performance.now(); t.value = window.__long; t.dispatchEvent(new Event('input', { bubbles: true })); return performance.now() - t0; })()`);
+    assert.ok(ms < 300, `5,000 characters took ${ms} ms to colour`);
+    assert.ok((await D.eval(`document.querySelectorAll('.fe-mirror span').length`)) > 3000);
+    const typed = await D.eval(`(async () => { const t = document.getElementById('formula'); const t0 = performance.now(); for (let i = 0; i < 20; i++) { t.setRangeText('+', t.value.length, t.value.length, 'end'); t.dispatchEvent(new Event('input', { bubbles: true })); } return (performance.now() - t0) / 20; })()`);
+    assert.ok(typed < 100, `a keystroke in a 5,000 character formula took ${typed} ms`);
+    await D.eval(`(() => { const t = document.getElementById('formula'); t.value = window.__long; t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await D.key('Enter');
+    await waitCell(D, 16, 0, '8551'); // 450 * 19 + 1
+    // a formula over the cap is shown plain (no spans), never tokenized
+    await clickCell(D, 17, 0);
+    await focusBar();
+    const over = await D.eval(`(() => { const t = document.getElementById('formula'); t.value = '=' + '1+'.repeat(40000); t.dispatchEvent(new Event('input', { bubbles: true })); return document.querySelectorAll('.fe-mirror span').length; })()`);
+    assert.equal(over, 0, 'over 64 KB: plain text');
+    await D.key('Escape');
+
+    // the screenshot: a long, multi-line, coloured formula with the list open
+    await clickCell(D, 18, 0);
+    await focusBar();
+    await D.eval(`document.getElementById('formula').value = ''`);
+    const lines = ['=IF(', '  SUM(B2:B4, C2:C4) > 100,', '  "Over budget: ""check"" the totals",', '  LET(', '    total, SUM(Budget!B2:B4),', '    rate, 0.2 * (total + C2),', '    ROUND(rate * (1 + D2:D4), 2)', '  )', ')'];
+    for (let i = 0; i < lines.length; i++) { await D.type(lines[i]); if (i < lines.length - 1) await D.key('Enter', ALT); }
+    await D.type(' + SU');
+    await D.waitFor(`document.querySelector('.fe-float.on .fe-opt')`, 'list for the screenshot');
+    if (shots) await D.shot(join(shots, 'sheet-formula-expanded.png'));
+    await D.key('Escape'); // closes the list
+    assert.equal(await D.eval(`document.getElementById('formula').value.includes('SU')`), true, 'Escape closed only the list');
+    await D.key('Escape'); // cancels
+    assert.equal(await bar('t.value'), '');
+    // collapse again; the choice is kept
+    await D.eval(`document.getElementById('fe-toggle').click()`);
+    assert.equal(await D.eval(`JSON.parse(localStorage.getItem('evolve-grid.formula-bar')).open`), false);
+    // the cell editor completes too
+    await clickCell(D, 18, 0);
+    await D.type('=AVER');
+    await D.waitFor(`document.querySelector('.fe-float.on .fe-opt')`, 'list in the cell editor');
+    assert.ok((await popup()).some((o) => o.startsWith('AVERAGE(')));
+    await D.key('Tab');
+    assert.equal(await D.eval(`document.getElementById('editor').value`), '=AVERAGE(');
+    await D.key('Escape'); await D.key('Escape');
+    console.log(`browser test: formula editor ok (completion, hint, colours, ${offered.length} matches for =SU, expand ${h1} -> ${h2} -> ${h3} px, 5,000 characters in ${ms.toFixed(0)} ms)`);
+  }
   await B.click('#btn-back');
   await B.waitFor('document.querySelector("#list .sheet-link")', 'back to the drive list');
 

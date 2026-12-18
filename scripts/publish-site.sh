@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy the web app into an evolvetech.dev checkout: scripts/publish-site.sh <site public dir>
-# Writes <dir>/play/evolve-drive/ (index.html, *.js, style.css, pkg/ runtime files) and BUILD.json.
+# Writes <dir>/play/evolve-drive/ (index.html, *.js, *.css, formula-help.json, pkg/ runtime files) and BUILD.json.
 # Never deletes: files already in the target that the app no longer has are moved to
 # <dir>/../.stale-evolve-drive/<timestamp>/ (outside public/). Afterwards, in the site checkout, run
 # tools/build_legal.py (app bar, legal links, status/builds.json) before committing.
@@ -12,7 +12,7 @@ dest="$site/play/evolve-drive"
 mkdir -p "$dest/pkg"
 
 cd "$repo/web"
-files=$(find . -maxdepth 1 -type f \( -name index.html -o -name style.css -o -name '*.js' \) \
+files=$(find . -maxdepth 1 -type f \( -name index.html -o -name style.css -o -name formula.css -o -name formula-help.json -o -name '*.js' \) \
           ! -name '*.test.js' ! -name '*.spec.js' -printf '%P\n' | sort)
 files="$files
 $(find pkg -type f \( -name '*.wasm' -o -name '*.js' \) ! -name '*.test.js' | sort)"

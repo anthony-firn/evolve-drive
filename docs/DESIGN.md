@@ -137,6 +137,24 @@ t      map: tab id -> map {
 - **Tab names** must be unique ignoring case for IronCalc; if two devices create the same name concurrently, the later
   one shows as `Name (2)`.
 
+### Formula editor (`web/formula-editor.js`, `web/formula.css`, `core/src/formula.rs`)
+
+The formula bar is a `<textarea>` over a mirror `<div>`: the textarea has transparent text and keeps the caret,
+selection, IME and the text a screen reader reads; the mirror is `aria-hidden` and holds the same text in coloured
+`<span>`s made with `createElement` and `textContent` (no HTML strings, no style attributes: CSP stays strict). The
+tokens come from the engine: `core::formula::tokenize` runs IronCalc's own lexer and the wasm export `formulaTokens`
+returns kind, UTF-16 span, bracket depth, and for references the range and sheet. Kinds: `fn`, `unknown` (a name the
+engine does not have), `ref`, `sheetref`, `name`, `num`, `str`, `bool`, `error`, `op`, `paren`, `sep`. Input over
+64 KB is not tokenized (plain text), at most 20,000 tokens are returned, and nothing in the module can panic (tested
+with garbage, unbalanced quotes and brackets, and 64 KB inputs). Each distinct range gets one of eight colours, and
+while a cell is edited the same ranges are outlined in the grid. `formulaFunctions` lists every function the engine
+supports, which feeds completion; `web/formula-help.json` (data, not code) gives a signature and a sentence for the
+common ones, and a test checks it only names engine functions. Completion (Tab or Enter accepts, arrows move, Esc
+closes) works in the bar and in the in-cell editor; the argument hint shows the current argument in bold. The bar
+expands with the chevron (Ctrl+Shift+F) or by dragging its lower edge; the height is kept in `localStorage`
+(`evolve-grid.formula-bar`) and capped at half the window. Alt+Enter or Ctrl+Enter inserts a new line, which is stored
+in the formula as typed. `tests/formula-contrast.mjs` checks every colour for 4.5:1 contrast in both themes.
+
 ### Screen (`web/sheet.js`)
 
 Plain DOM, no framework. The grid is virtualised: a spacer gives the scrollbars the size of the whole sheet (24 px
