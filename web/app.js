@@ -32,7 +32,13 @@ function h(tag, attrs = {}, ...kids) {
   return e;
 }
 function show(...nodes) { $app.replaceChildren(...nodes); }
-function say(msg, isError = false) { $status.textContent = msg; $status.className = isError ? 'error' : ''; }
+let sayTimer = 0;
+function say(msg, isError = false) {
+  $status.textContent = msg; $status.className = isError ? 'error' : '';
+  // on a sheet the message is a toast over the grid: it goes away by itself
+  clearTimeout(sayTimer);
+  if (document.body.classList.contains('wide')) sayTimer = setTimeout(() => { if (document.body.classList.contains('wide')) { $status.textContent = ''; $status.className = ''; } }, isError ? 9000 : 5000);
+}
 async function guarded(fn) {
   try { return await fn(); } catch (e) { say(String(e && e.message ? e.message : e), true); console.error(e); }
 }

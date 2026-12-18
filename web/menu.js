@@ -64,7 +64,7 @@ export function closeMenu() { if (current) current.close(); }
 export const isMenuOpen = () => !!current;
 
 /** Opens a menu at viewport point (x, y). Returns focus to `returnTo` on close. */
-export function openMenu(x, y, items, { returnTo = document.activeElement, onEdge = null, runFocus = null } = {}) {
+export function openMenu(x, y, items, { returnTo = document.activeElement, onEdge = null, runFocus = null, onClose = null } = {}) {
   closeMenu();
   let stack = [{ items, title: '' }];
   const el = document.createElement('div');
@@ -89,6 +89,7 @@ export function openMenu(x, y, items, { returnTo = document.activeElement, onEdg
     document.removeEventListener('pointerdown', away, true);
     document.removeEventListener('keydown', onKey, true);
     removeEventListener('resize', close); removeEventListener('blur', close);
+    if (onClose) onClose();
     if (returnTo && returnTo.isConnected && returnTo.focus) returnTo.focus();
   };
   const away = (ev) => { if (!el.contains(ev.target)) close(); };
@@ -196,9 +197,8 @@ export function menubar(defs, label = 'Menu', { focusAfter = null } = {}) {
     const items = list[i].items();
     for (const x of buttons()) x.setAttribute('aria-expanded', String(x === b));
     openFor = b;
-    const el = openMenuAt(b, items, 'below', { runFocus: focusAfter, onEdge: (d) => { const n = (i + d + list.length) % list.length; show(n); } });
-    // the menu says when it is gone (focus returns to the button)
-    const t = setInterval(() => { if (!el.isConnected) { clearInterval(t); if (openFor === b) { openFor = null; b.setAttribute('aria-expanded', 'false'); } } }, 60);
+    openMenuAt(b, items, 'below', { runFocus: focusAfter, onEdge: (d) => { const n = (i + d + list.length) % list.length; show(n); },
+      onClose: () => { if (openFor === b) { openFor = null; b.setAttribute('aria-expanded', 'false'); } } });
   };
   const build = () => {
     list = defs.filter((d) => d.items().length);

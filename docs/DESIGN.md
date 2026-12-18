@@ -148,6 +148,50 @@ text (cell inputs, so formulas travel; pasting something copied in the same page
 CSV export writes the computed values of the tab; CSV import creates a new tab. Edits are sent a moment after they
 are made and other devices' edits arrive with the 5 second sync poll.
 
+### Header, menus, routes
+
+The sheet screen has no app header: top left a home button (back to the folder), then the file name as the largest
+text (click to rename in place; Enter or blur saves through the drive's rename, Esc cancels, the core's name rules
+apply), the sync state ("Synced automatically", "Saving...", "Offline"), and a Share button on the right. Under the
+name is a menu bar (File, Edit, View, Insert, Format, Data, Help; Tools and Scripts are left out of the bar until
+they have real items), then the formatting toolbar and the formula bar. Menus are data (`BASE_MENUS` in
+`web/sheet.js`); other code adds one with `registerMenu({ id, label, after, items })`, and registering items for
+`scripts` puts that menu between Tools and Help. The menu bar is `role=menubar` with arrow keys, Esc and focus
+return (`menubar` in `web/menu.js`). The page itself never scrolls on a sheet: header, menus, toolbar and formula
+bar are fixed, the grid is the only scrolling area and fills the window edge to edge, and the sheet tabs are the
+last row. Share has "Download a copy" (xlsx and CSV), "Your devices" (the Devices screen; in this-browser mode an
+explanation) and "Copy link". The link opens on your own devices (it needs an unlocked device of the same drive);
+link sharing with other people is not built.
+
+The address bar holds ids, never names (a hash route, so nothing reaches a server): `#/` the drive, `#/d/<folder id>`
+a folder, `#/f/<file id>` a file, and for a sheet `?tab=<tab id>&range=A1` or `A1:C9`. The id is the entry's tree id
+(`counter@peer`): it does not change on rename, move or sync (tested in `drive.rs`). Opening a folder or file pushes
+a history entry, Back and Forward move between them; the tab and selection only `replaceState`, debounced. The hash
+is hostile input: at most 200 characters, strict patterns, then the core looks the id up; anything unknown, deleted
+or malformed shows "This file isn't in your drive (or was deleted)" with a way back. A route is kept through the
+lock screen and onboarding (the hash is not touched until the drive is shown).
+
+### Data tools (`crates/core/src/sheet/data.rs`)
+
+- **Sort** (`sort_range`): one commit, so one undo step and one set of operations. Cells and their formats move
+  within the range; blank cells always go last, numbers before text before booleans before errors, text ignores case,
+  equal keys keep their order. A formula that refers to its own row without `$` on the row follows the row
+  (`=B2*C2` in a moved row still multiplies that row's cells). Every other reference keeps pointing at the same
+  address, so `=SUM(D2:D9)` still totals the range and `=A3` still reads A3, whatever is there after the sort (the
+  address semantics of other spreadsheets). Ranges with merged cells are refused. Sort sheet uses the rows below the
+  frozen ones; Sort range has a "header row" option. At most 300,000 cells per sort.
+- **Filter** (`set_filter`, `set_filter_condition`): per column, either the values to show or a text condition
+  (contains, does not contain, starts with, ends with, is exactly, is empty, is not empty). It hides rows in the view
+  only. The filter and its conditions are stored in the layout map (`fl`, `fv.<column id>`) and therefore **sync**
+  between devices, as in other spreadsheets; the hidden rows are computed from the data on every device and never
+  stored, so they follow edits. The data rows run from the header row down to the first row that is empty in the
+  filter's columns. A filter that would evaluate more than 300,000 cells hides nothing and reports it.
+- **Find and replace** (`find`, `replace`): match case, whole cell, search formulas (A1 text) instead of shown
+  values; this tab or all tabs. Replace all is one commit (one undo step) and syncs like any edit; a match that is the
+  result of a formula is left alone unless formulas are searched. Bounds: 200 characters of query, 1,000,000 cells
+  scanned, 10,000 matches (replace all refuses beyond that), 50,000 characters of a cell examined.
+- **Zoom**: 50 to 200 percent, a setting of this device (`localStorage`, never synced).
+
 ### Limits (phase 2)
 
 - Concurrent edits of one cell: last writer wins (no merging of text). An edit in progress is not moved if another
@@ -159,7 +203,7 @@ are made and other devices' edits arrive with the 5 second sync poll.
 - CSV export marks text that starts with `=`, `+`, `-` or `@` (not plain numbers) with a leading `'`; see Limits (phase 1).
 - Functions: whatever IronCalc implements (it covers most common Google Sheets functions; not all, and no
   `QUERY`, `IMPORTRANGE`, `ARRAYFORMULA` and similar). Number formats are the five in the toolbar. No charts, cell
-  colours, merged cells, data validation, conditional formats, frozen panes, sorting or filtering.
+  colours, merged cells, data validation or conditional formats.
 - Sizes: up to 100,000 rows and 702 columns (A to ZZ) per tab. A new tab has 1,000 rows and 26 columns; arrow-down
   at the end, a reference to a farther cell, a paste or an import make it grow.
 - Everything is held in memory in the page (all sheets of the account are applied at start, as the tree is).

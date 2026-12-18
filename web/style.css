@@ -257,3 +257,5 @@ label.palbtn { margin: 0; }
 .missing h2 { margin: 0 0 0.6rem; }
 
 .zoomind { margin: 0 0 0.15rem; padding: 0.1rem 0.5rem; font-size: 0.8rem; background: none; border-color: transparent; color: var(--muted); }
+.tabsbar .tab, .tabsbar .tabgroup, .tabadd, .zoomind { flex: none; white-space: nowrap; }
+.tabsbar { scrollbar-width: thin; }

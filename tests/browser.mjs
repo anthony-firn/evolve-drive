@@ -87,7 +87,7 @@ async function newDevice(name) {
   const dev = {
     logs,
     name,
-    async eval(expr) { const r = await s('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; },
+    async eval(expr) { const r = await s('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception?.description || r.exceptionDetails.text) + `\n  in ${name}: ${expr.slice(0, 160)}`); return r.result.value; },
     async waitFor(expr, what, ms = 60000) { const t = Date.now(); for (;;) { const v = await dev.eval(`(() => { try { return ${expr}; } catch { return false; } })()`); if (v) return v; if (Date.now() - t > ms) throw new Error(`${name}: timed out waiting for ${what}. status="${await dev.eval('document.getElementById("status").textContent')}"`); await new Promise((r) => setTimeout(r, 150)); } },
     click: (sel) => dev.eval(`document.querySelector(${JSON.stringify(sel)}).click()`),
     async fill(sel, v) { await dev.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(v)}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`); },
@@ -866,6 +866,7 @@ try {
   // --- zoom: View menu and Ctrl+wheel, 50 to 200 percent, this device only
   await bar(A, 'view', 'mi-zoom', 'mi-zoom-50');
   await A.waitFor('document.getElementById("zoom-ind").textContent === "50%" && document.querySelector(\'.rh[data-row="0"]\').style.height === "12px"', 'zoom 50%');
+  assert.ok(await A.eval('!document.querySelector(".menubar [aria-expanded=true]")'), 'no menu button is left marked open');
   { const p = await xy(A, 3, 1); await A.wheel(p.x, p.y, -100, CTRL); }
   await A.waitFor('document.getElementById("zoom-ind").textContent === "60%"', 'Ctrl+wheel zooms in');
   for (let i = 0; i < 20; i++) { const p = await xy(A, 3, 1); await A.wheel(p.x, p.y, -100, CTRL); }
@@ -902,6 +903,7 @@ try {
   // --- layout: the page never scrolls, the grid is edge to edge, no bubble around it
   for (const [w, hh] of [[1280, 800], [800, 600], [420, 700]]) {
     await A.view(w, hh);
+    await A.eval('new Promise((r) => setTimeout(r, 400))'); // the resize event closes popups: let it pass first
     await A.click('#btn-share'); await A.waitFor('document.querySelector(".sharebox")', 'share at ' + w);
     const m = await A.eval(`(() => { const g = document.getElementById('grid').getBoundingClientRect(), c = document.querySelector('.rh').getBoundingClientRect(), se = document.scrollingElement, sb = document.querySelector('.sharebox').getBoundingClientRect(); const gs = getComputedStyle(document.getElementById('grid')); return { sh: se.scrollHeight, ih: innerHeight, sw: se.scrollWidth, iw: innerWidth, gl: g.left, gr: g.right, rl: c.left, rad: gs.borderRadius, shadow: gs.boxShadow, tabs: document.getElementById('tabs').getBoundingClientRect().bottom, sbr: sb.right, sbb: sb.bottom }; })()`);
     assert.ok(m.sh <= m.ih && m.sw <= m.iw, `no page scroll at ${w}x${hh}: ${JSON.stringify(m)}`);
@@ -909,7 +911,7 @@ try {
     assert.ok(m.rad === '0px' && m.shadow === 'none', 'no bubble around the grid');
     assert.ok(Math.abs(m.tabs - m.ih) < 1.5, 'the sheet tabs are the last thing on the page');
     assert.ok(m.sbr <= m.iw && m.sbb <= m.ih, 'the Share panel fits');
-    await A.key('Escape');
+    await A.key('Escape'); await A.waitFor('!document.querySelector(".sharebox")', 'share closed');
     await A.key('f', CTRL); await A.waitFor('document.getElementById("findbox")', 'find at ' + w);
     const fb = await A.eval(`(() => { const b = document.getElementById('findbox').getBoundingClientRect(); return { r: b.right, b: b.bottom, sh: document.scrollingElement.scrollHeight, ih: innerHeight, sw: document.scrollingElement.scrollWidth, iw: innerWidth }; })()`);
     assert.ok(fb.r <= fb.iw && fb.b <= fb.ih && fb.sh <= fb.ih && fb.sw <= fb.iw, 'find box fits at ' + w + ': ' + JSON.stringify(fb));
@@ -1046,6 +1048,11 @@ try {
     await L.waitFor('document.getElementById("vp")', 'grid (local)');
     await clickCell(L, 0, 0); await L.type('kept'); await L.key('Enter');
     await waitCell(L, 0, 0, 'kept');
+    // Share in this-browser mode: no devices to manage, an honest note, and the link says where it opens
+    await L.click('#btn-share'); await L.waitFor('document.querySelector(".sharebox")', 'share panel (this browser)');
+    assert.ok(await L.eval('!!document.getElementById("share-local-note") && !document.getElementById("share-devices")'));
+    assert.match(await L.text('#share-copylink'), /opens in this browser/);
+    await L.key('Escape');
     await L.click('#btn-back'); await L.waitFor('document.querySelector("#list .sheet-link")', 'list');
     assert.equal(await L.eval('Object.keys(localStorage).includes("evd.sealedState") && localStorage.getItem("evd.mode")'), 'local');
     // nothing went to a node: node3 has no account yet
