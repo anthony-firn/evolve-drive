@@ -215,7 +215,10 @@ export function attachCompletion(ta, opts = {}) {
     let found = [];
     if (cx) {
       const up = cx.w.toUpperCase();
-      for (const n of engineFunctions()) { if (n.startsWith(up)) { found.push({ kind: 'fn', text: n, typed: up.length }); if (found.length >= OPT_LIMIT) break; } }
+      // the documented (common) functions first, shorter names before longer ones, then alphabetical
+      const rank = (n) => (help[n] ? 0 : 1000) + n.length;
+      found = engineFunctions().filter((n) => n.startsWith(up)).sort((x, y) => rank(x) - rank(y) || (x < y ? -1 : 1)).slice(0, OPT_LIMIT)
+        .map((n) => ({ kind: 'fn', text: n, typed: up.length }));
       if (found.length < OPT_LIMIT) {
         for (const s of (opts.sheets ? opts.sheets() : [])) {
           if (s.toUpperCase().startsWith(up) && s.length > 0) found.push({ kind: 'sheet', text: s, typed: up.length });
