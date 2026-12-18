@@ -40,7 +40,7 @@ const base3 = await startNode('node3', ['--app', join(root, 'web')]);
 // "hosted" case: the app comes from a static file server with no node behind it (like evolvetech.dev),
 // the node is another origin that allows it with --origin. The static server sends the same CSP the node sends.
 const prodCsp = (await fetch(base + '/v1/health')).headers.get('content-security-policy');
-assert.ok(prodCsp && prodCsp.includes("require-trusted-types-for 'script'") && prodCsp.includes("trusted-types 'none'") && prodCsp.includes("default-src 'none'"), prodCsp);
+assert.ok(prodCsp && prodCsp.includes("require-trusted-types-for 'script'") && prodCsp.endsWith('trusted-types evolve-script-worker') && prodCsp.includes("default-src 'none'"), prodCsp);
 const types = { html: 'text/html', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm', json: 'application/json' };
 const webRoot = join(root, 'web');
 const staticServer = createServer((req, res) => {
@@ -1181,7 +1181,8 @@ try {
     await A.key('Escape'); await menuGone(A);
     await A.click('#btn-file'); await pick(A, 'mi-scripts'); await pick(A, 'mi-scripts-open');
     await A.waitFor('document.getElementById("script-code") && document.getElementById("script-code").value.includes("sumRows")', 'the starter script');
-    await A.waitFor('document.querySelectorAll("#script-fn option").length === 1', 'function picker lists sumRows');
+    await A.waitFor('document.querySelectorAll("#script-fn option").length === 1 || document.getElementById("script-state").className.includes("error")', 'function picker lists sumRows');
+    assert.equal(await A.eval('document.querySelectorAll("#script-fn option").length'), 1, `picker: ${await A.text('#script-state')} / ${A.logs.join(' | ')}`);
     const code = [
       "function sums() {",
       "  const s = SpreadsheetApp.getActiveSheet();",
@@ -1193,13 +1194,18 @@ try {
       "  SpreadsheetApp.getActiveSheet().getRange('E1').setValue('must not appear');",
       "  while (true) {}",
       "}",
+      "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }",
+      "function slow() {",
+      "  SpreadsheetApp.getActiveSheet().getRange('E1').setValue('must not appear');",
+      "  fib(60);",
+      "}",
       "function bad() {",
       "  UrlFetchApp.fetch('https://example.com');",
       "}",
       ''].join('\n');
     await A.fill('#script-code', code);
-    await A.waitFor('document.querySelectorAll("#script-fn option").length === 3', 'function picker lists the three functions');
-    assert.deepEqual(await A.eval('[...document.querySelectorAll("#script-fn option")].map((o) => o.value)'), ['bad', 'spin', 'sums']);
+    await A.waitFor('document.querySelectorAll("#script-fn option").length === 5', 'function picker lists the functions');
+    assert.deepEqual(await A.eval('[...document.querySelectorAll("#script-fn option")].map((o) => o.value)'), ['bad', 'fib', 'slow', 'spin', 'sums']);
     // nothing ran by itself
     assert.equal(await cellText(A, 0, 2), '', 'scripts never run on their own');
     // Run sums: one write, one undo step
@@ -1212,7 +1218,7 @@ try {
     assert.ok(net.some((u) => u.includes('script-worker.js')) && net.some((u) => u.includes('evolve_drive_script_bg.wasm')), `the engine loaded once Scripts ran: ${net.filter((u) => /script/.test(u)).join(' ')}`);
     await A.click('#script-close'); await A.waitFor('!document.getElementById("scripts-dialog")', 'editor closed');
     await clickCell(A, 0, 0); await A.key('z', CTRL);
-    await A.waitFor(`document.querySelector('${cellSel(0, 2)}')?.textContent === '' && document.querySelector('${cellSel(1, 2)}')?.textContent === '' && document.querySelector('${cellSel(2, 2)}')?.textContent === ''`, 'one Ctrl+Z undid the whole run');
+    await A.waitFor(`[0, 1, 2].every((r) => (document.querySelector('#grid .c[data-r="' + r + '"][data-c="2"]')?.textContent ?? '') === '')`, 'one Ctrl+Z undid the whole run');
     assert.equal(await cellText(A, 2, 1), '6', 'the inputs are untouched');
     await A.key('y', CTRL);
     await waitCell(A, 2, 2, '11');
@@ -1224,7 +1230,7 @@ try {
     await B.click('#script-close');
     // an endless loop: Stop ends it, and nothing it wrote is applied
     await A.click('#btn-file'); await pick(A, 'mi-scripts'); await pick(A, 'mi-scripts-open');
-    await A.waitFor('document.querySelectorAll("#script-fn option").length === 3', 'functions again');
+    await A.waitFor('document.querySelectorAll("#script-fn option").length === 5', 'functions again');
     await A.eval(`document.getElementById('script-fn').value = 'spin'`);
     await A.click('#script-run');
     await A.waitFor('document.getElementById("script-stop").disabled === false && document.getElementById("script-run").disabled === true', 'running');
@@ -1234,6 +1240,7 @@ try {
     assert.equal(await cellText(A, 0, 4), '', 'nothing was applied after Stop');
     // the timeout (shortened for the test; the default is 30 s)
     await A.eval(`import('./scripts.js').then((m) => { m.limits.timeoutMs = 1500; })`);
+    await A.eval(`document.getElementById('script-fn').value = 'slow'`);
     await A.click('#script-run');
     await A.waitFor('document.getElementById("script-state").textContent.includes("ran longer than")', 'timeout', 20000);
     assert.equal(await cellText(A, 0, 4), '', 'nothing was applied after the timeout');
@@ -1242,7 +1249,7 @@ try {
     await A.eval(`document.getElementById('script-fn').value = 'bad'`);
     await A.click('#script-run');
     await A.waitFor('document.getElementById("script-state").textContent.includes("not available in Evolve Grid")', 'unsupported service message');
-    assert.match(await A.text('#script-state'), /^Line 12: Exception: UrlFetchApp\.fetch is not available in Evolve Grid/);
+    assert.match(await A.text('#script-state'), /^Line 17: Exception: UrlFetchApp\.fetch is not available in Evolve Grid/);
     assert.match(await A.text('#script-log'), /nothing was changed/);
     // narrow screen: the editor stacks, nothing overlaps
     await A.view(800, 700);

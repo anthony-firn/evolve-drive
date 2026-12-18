@@ -290,8 +290,8 @@
   for (const n of ['openById', 'openByUrl', 'create', 'getUi', 'newDataValidation', 'newConditionalFormatRule', 'newRichTextValue', 'getSelection', 'getCurrentCell'])
     SpreadsheetApp[n] = function () { return unavailable('SpreadsheetApp.' + n); };
 
-  // ---- services that cannot exist here: every use says so ----
-  const gone = (name) => new Proxy({}, { get(_, p) { if (p === Symbol.toPrimitive || p === 'toString' || p === 'then' || typeof p === 'symbol') return undefined; return unavailable(name + '.' + String(p)); }, set() { return unavailable(name); } });
+  // ---- services that cannot exist here: every call says so (the throw happens in a call, so its line number is the script's) ----
+  const gone = (name) => new Proxy({}, { get(_, p) { if (p === Symbol.toPrimitive || p === 'toString' || p === 'then' || typeof p === 'symbol') return undefined; return function () { return unavailable(name + '.' + String(p)); }; }, set() { return unavailable(name); } });
   const SERVICES = ['UrlFetchApp', 'GmailApp', 'MailApp', 'DriveApp', 'DocumentApp', 'SlidesApp', 'FormApp', 'CalendarApp', 'ContactsApp', 'PropertiesService', 'CacheService', 'LockService', 'ScriptApp',
     'HtmlService', 'ContentService', 'Session', 'Utilities', 'XmlService', 'Charts', 'DataStudioApp', 'CardService', 'ChartsService', 'LanguageApp', 'Maps', 'BigQuery', 'Sheets', 'Drive', 'Gmail', 'Calendar', 'JdbcService', 'UserProperties', 'ScriptProperties', 'ScriptDb', 'OAuth2', 'Browser', 'MimeType'];
   for (const n of SERVICES) G[n] = gone(n);

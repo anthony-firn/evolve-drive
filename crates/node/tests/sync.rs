@@ -447,7 +447,7 @@ fn cors_is_same_origin_unless_configured_and_csp_is_sent() {
     let r = ureq::get(&format!("{}/v1/health", node.url())).set("origin", "https://evil.example").call().unwrap();
     assert!(r.header("access-control-allow-origin").is_none(), "no CORS headers by default");
     assert_eq!(r.header("content-security-policy"), Some(evolve_drive_node::CSP));
-    assert!(evolve_drive_node::CSP.contains("require-trusted-types-for 'script'") && evolve_drive_node::CSP.contains("trusted-types 'none'"));
+    assert!(evolve_drive_node::CSP.contains("require-trusted-types-for 'script'") && evolve_drive_node::CSP.contains("trusted-types evolve-script-worker"));
     let page = ureq::get(&format!("{}/", node.url())).call().unwrap();
     assert_eq!(page.header("content-security-policy"), Some(evolve_drive_node::CSP));
 

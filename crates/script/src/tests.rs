@@ -195,6 +195,8 @@ fn errors_carry_line_numbers() {
     let v = go("function main(){\n\n  SpreadsheetApp.getActiveSheet().getRange(0, 0);\n}");
     assert_eq!(v["line"], 3, "{v}");
     assert!(v["error"].as_str().unwrap().starts_with("Exception: "));
+    let v = go("function main(){\n\n\n  UrlFetchApp.fetch('x');\n}");
+    assert_eq!(v["line"], 4, "{v}");
     let v = go("function main(){\n  throw new Error('boom');\n}");
     assert_eq!(v["line"], 2);
     assert!(v["error"].as_str().unwrap().contains("boom"));
@@ -246,4 +248,12 @@ fn script_cannot_forge_ops_through_the_api_surface() {
     // writes are only what the API recorded: shadowing the API in the script changes nothing the host trusts
     let v = ok("function main(){ SpreadsheetApp.getActiveSheet().getRange('A1').setValue('real'); SpreadsheetApp = null; }");
     assert_eq!(v["ops"], json!([{ "op": "set", "tab": "Data", "r": 0, "c": 0, "data": [["real"]] }]));
+}
+
+#[test]
+fn nested_loops_each_get_their_own_budget_so_the_worker_timeout_is_the_backstop() {
+    // documented limit: the iteration cap is per loop, so many short inner loops are not stopped by it
+    // (the host's 30 second timeout and worker.terminate() are). Here the outer loop is the one that trips.
+    let e = err("function main(){ for (;;) { for (let i = 0; i < 10; i++) {} } }");
+    assert!(e.contains("loop ran more than"), "{e}");
 }

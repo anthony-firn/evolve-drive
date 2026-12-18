@@ -21,7 +21,16 @@ let running = null; // { stop(reason) } while a script runs (one at a time in th
 const listed = new Map(); // sheet id -> Map(file name -> { source, fns })
 let lister = null; // the worker that lists functions (reused; replaced if it hangs)
 
-function newWorker() { return new Worker(WORKER_URL, { type: 'module' }); }
+// The page's policy forbids every Trusted Types policy except this one, which can only ever name the worker script of
+// this app (same origin, this exact file): `trusted-types evolve-script-worker` is the one thing Scripts adds to it.
+let policy = null;
+function workerUrl() {
+  const tt = globalThis.trustedTypes;
+  if (!tt) return WORKER_URL.href;
+  policy ||= tt.createPolicy('evolve-script-worker', { createScriptURL: (u) => { if (new URL(u, location.href).href !== WORKER_URL.href) throw new TypeError('not the script worker'); return u; } });
+  return policy.createScriptURL(WORKER_URL.href);
+}
+function newWorker() { return new Worker(workerUrl(), { type: 'module' }); }
 
 let nextId = 1;
 /** Sends one request to a worker and waits for its answer. `ms` ends it with an error; the worker is then terminated. */
