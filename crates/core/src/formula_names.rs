@@ -2,6 +2,7 @@
 // Regenerate when ironcalc_base is upgraded: the test `every_name_is_supported_and_none_is_missing` checks the count.
 use ironcalc_base::language::Functions;
 
+#[cfg(test)]
 pub(crate) const FIELD_COUNT: usize = 497;
 
 pub(crate) fn all(f: &Functions) -> Vec<&str> {
