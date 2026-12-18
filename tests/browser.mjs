@@ -110,6 +110,8 @@ async function newDevice(name) {
       if (str && (await dev.eval('document.activeElement.id')) === 'grid') { await dev.key(str[0]); str = str.slice(1); }
       if (str) await s('Input.insertText', { text: str });
     },
+    async wheel(x, y, dy, mods = 0) { await s('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: dy, modifiers: mods }); },
+    async reload() { await s('Page.reload'); await dev.waitFor('document.readyState === "complete"', 'page reload'); },
     async shot(file) { const r = await s('Page.captureScreenshot', { format: 'png' }); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, Buffer.from(r.data, 'base64')); },
     async view(w, h) { await s('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false }); await s('Emulation.setFocusEmulationEnabled', { enabled: true }); },
   };
@@ -280,7 +282,8 @@ try {
   await A.click('#btn-new'); await pick(A, 'mi-newsheet'); await askName(A, 'Sample Budget');
   await A.waitFor('document.getElementById("vp")', 'grid');
   assert.equal(await A.text('#sheet-title'), 'Sample Budget');
-  assert.equal(await A.text('.brand'), 'Evolve Grid');
+  assert.ok(await A.eval('!!document.getElementById("menu-file") && !document.querySelector(".brand")'), 'menu bar present, no app brand in the sheet');
+  assert.equal(await A.text('h1'), 'Evolve Drive'); // still in the page for the drive list, hidden on the sheet
   assert.deepEqual(await tabNames(A), ['Sheet1']);
 
   // typing, Tab, Enter, formulas
@@ -520,7 +523,7 @@ try {
   await rclickCell(A, 3, 1); await menuOpen(A);
   assert.ok(await A.eval('!!document.getElementById("mi-merge") && !!document.getElementById("mi-fmt-clear") && !!document.getElementById("mi-row-above")'));
   await A.key('Escape'); await menuGone(A);
-  await A.click('#btn-format'); await menuOpen(A);
+  await A.click('#menu-format'); await menuOpen(A);
   assert.ok(await A.eval('["mi-f-number","mi-f-text","mi-f-halign","mi-f-valign","mi-f-wrap","mi-f-merge","mi-fmt-clear"].every(i => document.getElementById(i))'));
   await A.key('Escape'); await menuGone(A);
 
@@ -542,18 +545,18 @@ try {
   await A.waitFor('document.querySelector(\'.rh[data-row="12"]\') && !document.querySelector(\'.unh\')', 'row 13 shown again');
   await A.rclickSel('.ch[data-col="2"]'); await pick(A, 'mi-col-hide');
   await A.waitFor('!document.querySelector(\'.ch[data-col="2"]\')', 'column C hidden');
-  await menuPick(A, '#btn-view', 'mi-unhide-cols');
+  await menuPick(A, '#menu-view', 'mi-unhide-cols');
   await A.waitFor('document.querySelector(\'.ch[data-col="2"]\')', 'column C shown again');
   // "Unhide all" recovers hidden lines without finding their markers
   await A.rclickSel('.rh[data-row="12"]'); await pick(A, 'mi-row-hide');
   await A.waitFor('!document.querySelector(\'.rh[data-row="12"]\')', 'row 13 hidden again');
-  await menuPick(A, '#btn-view', 'mi-unhide-all-rows');
+  await menuPick(A, '#menu-view', 'mi-unhide-all-rows');
   await A.waitFor('document.querySelector(\'.rh[data-row="12"]\') && !document.querySelector(\'.unh\')', 'all rows shown');
 
   // freeze two rows and one column: they stay while the rest scrolls
   await clickCell(A, 1, 0);
-  await menuPick(A, '#btn-view', 'mi-freeze', 'mi-freeze-r2');
-  await menuPick(A, '#btn-view', 'mi-freeze', 'mi-freeze-c1');
+  await menuPick(A, '#menu-view', 'mi-freeze', 'mi-freeze-r2');
+  await menuPick(A, '#menu-view', 'mi-freeze', 'mi-freeze-c1');
   await A.waitFor(`document.querySelector('.fzline.h').style.display === 'block' && document.querySelector('.fzline.v').style.display === 'block'`, 'freeze lines');
   await A.eval(`document.getElementById('grid').scrollTop = 24 * 5; document.getElementById('grid').scrollLeft = 400`);
   await A.waitFor(`document.querySelector('.rh[data-row="0"]') && document.querySelector('.rh[data-row="1"]') && document.querySelector('.ch[data-col="0"]') && !document.querySelector('.rh[data-row="2"]') && !document.querySelector('.ch[data-col="1"]') && document.querySelector('.rh[data-row="9"]')`, 'frozen headers stay, the others scroll');
@@ -565,9 +568,9 @@ try {
   if (shots) await A.shot(join(shots, 'sheet-formatting.png'));
   // gridlines per sheet
   assert.ok(await A.eval(`document.querySelectorAll('#grid .gl').length > 10`));
-  await menuPick(A, '#btn-view', 'mi-gridlines');
+  await menuPick(A, '#menu-view', 'mi-gridlines');
   await A.waitFor(`document.querySelectorAll('#grid .gl').length === 0`, 'gridlines off');
-  await menuPick(A, '#btn-view', 'mi-gridlines');
+  await menuPick(A, '#menu-view', 'mi-gridlines');
   await A.waitFor(`document.querySelectorAll('#grid .gl').length > 10`, 'gridlines on');
 
   // paint format: copy the title's look onto another cell; clear formatting (Ctrl+\) and undo it
@@ -587,7 +590,7 @@ try {
   await put(A, 20, 0, '@evil');
 
   // CSV export, then import into a new tab: values round-trip
-  await A.click('#btn-file'); await pick(A, 'btn-csv-export');
+  await A.click('#menu-file'); await pick(A, 'btn-csv-export');
   const csvA = join(downloads, 'A', 'Sample Budget - Budget.csv');
   for (let i = 0; i < 100 && !existsSync(csvA); i++) await new Promise((r) => setTimeout(r, 200));
   await new Promise((r) => setTimeout(r, 300));
@@ -598,7 +601,7 @@ try {
   await A.setFiles('#csv-input', [csvA]);
   await A.waitFor('document.querySelectorAll("#tabs .tab:not(.tabadd)").length === 4', 'imported tab');
   await waitCell(A, 4, 3, '28');
-  await A.click('#btn-file'); await pick(A, 'btn-csv-export');
+  await A.click('#menu-file'); await pick(A, 'btn-csv-export');
   const csvB = join(downloads, 'A', 'Sample Budget - Sample Budget - Budget.csv');
   for (let i = 0; i < 100 && !existsSync(csvB); i++) await new Promise((r) => setTimeout(r, 200));
   await new Promise((r) => setTimeout(r, 300));
@@ -606,7 +609,7 @@ try {
   assert.equal(readFileSync(csvB, 'utf8'), csvText, 'export, import and export again gives the same CSV');
 
   // xlsx (only in builds with the `xlsx` feature): export everything, import it again as new tabs
-  await A.click('#btn-file'); await menuOpen(A);
+  await A.click('#menu-file'); await menuOpen(A);
   const hasXlsx = await A.eval('!!document.getElementById("btn-xlsx-export")');
   if (hasXlsx) {
     await A.click('#btn-xlsx-export');
@@ -726,7 +729,249 @@ try {
   await put(A, 6, 6, 'from A');
   await waitCell(B, 6, 6, 'from A', 20000);
   if (shots) await B.shot(join(shots, 'grid-second-device.png'));
-  assert.equal(await B.eval('document.querySelector(".brand").textContent'), 'Evolve Grid');
+
+  // ================= Evolve Grid: header, menu bar, Find and replace, Sort, Filter, Zoom, Share, routes =================
+  const bar = async (d, menu, ...ids) => { await d.click('#menu-' + menu); for (const i of ids) await pick(d, i); await d.waitFor('!document.querySelector(".menu")', 'menu closed'); };
+  const hashOf = (d) => d.eval('location.hash');
+  const sheetId = (await hashOf(A)).match(/^#\/f\/(\d+@\d+)/)[1];
+  // the address holds ids only: the sheet, the tab and the selection, never a name
+  { await clickCell(A, 2, 1);
+    await A.waitFor(`/^#\\/f\\/${sheetId.replace('@', '@')}\\?tab=[A-Za-z0-9]+&range=B3$/.test(location.hash)`, 'route with tab and selection', 5000);
+    assert.ok(!(await hashOf(A)).includes('Sample'), 'no file name in the address'); }
+
+  // --- header: the file name is the largest text; no "Evolve Drive" brand; sync state next to it
+  { const fonts = await A.eval(`(() => { const out = []; for (const e of document.querySelectorAll('#sheet-root *')) { if (e.closest('#grid') || e.closest('.findbox')) continue; if ([...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim())) out.push([e.id || e.className || e.tagName, parseFloat(getComputedStyle(e).fontSize)]); } return out; })()`);
+    const title = fonts.find((f) => f[0] === 'sheet-title')[1];
+    assert.ok(fonts.every((f) => f[0] === 'sheet-title' || f[1] < title), 'file name is the largest text: ' + JSON.stringify(fonts));
+    assert.equal(await A.eval('getComputedStyle(document.querySelector("h1")).display'), 'none', 'the app header is not shown on a sheet');
+    assert.equal(await A.text('#sync-state'), 'Synced automatically'); }
+  // --- rename through the title: Enter saves, Esc cancels, bad names are refused
+  await A.click('#sheet-title'); await A.waitFor('document.getElementById("sheet-title-input")', 'title input');
+  await A.fill('#sheet-title-input', 'Share Test'); await A.key('Enter');
+  await A.waitFor('document.getElementById("sheet-title")?.textContent === "Share Test"', 'renamed');
+  assert.equal(await A.eval('document.title'), 'Share Test - Evolve Grid');
+  await A.click('#sheet-title'); await A.fill('#sheet-title-input', 'Never saved'); await A.key('Escape');
+  await A.waitFor('document.getElementById("sheet-title")', 'title back');
+  assert.equal(await A.text('#sheet-title'), 'Share Test');
+  await A.click('#sheet-title'); await A.fill('#sheet-title-input', 'bad/name'); await A.key('Enter');
+  await A.waitFor('document.getElementById("status").className === "error"', 'bad name refused');
+  assert.equal(await A.text('#sheet-title'), 'Share Test');
+  assert.equal(await hashOf(A).then((x) => x.startsWith('#/f/' + sheetId)), true, 'id unchanged by rename');
+  await B.waitFor('document.getElementById("sheet-title")?.textContent === "Share Test"', 'rename arrives on B', 20000);
+
+  // --- every menu opens, with the menu bar roles and keyboard handling; Tools and Scripts stay out until they have items
+  assert.ok(await A.eval('document.querySelector(".menubar").getAttribute("role") === "menubar" && !document.getElementById("menu-tools") && !document.getElementById("menu-scripts")'));
+  assert.deepEqual(await A.eval('[...document.querySelectorAll(".menubar .mb")].map((b) => b.textContent)'), ['File', 'Edit', 'View', 'Insert', 'Format', 'Data', 'Help']);
+  for (const m of ['file', 'edit', 'view', 'insert', 'format', 'data', 'help']) {
+    await A.click('#menu-' + m); await menuOpen(A);
+    assert.ok(await A.eval(`document.querySelector('.menu').getAttribute('role') === 'menu' && document.querySelectorAll('.menu [role=menuitem]').length >= 2 && document.getElementById('menu-${m}').getAttribute('aria-expanded') === 'true'`), m);
+    if (m === 'edit') { assert.ok(await A.eval('[...document.querySelectorAll(".menu .mhint")].some((e) => /F$/.test(e.textContent)) && !!document.getElementById("mi-replace")')); if (shots) await A.shot(join(shots, 'sheet-header-menus.png')); }
+    await A.key('Escape'); await menuGone(A);
+    assert.equal(await A.eval('document.activeElement.id'), 'menu-' + m, 'focus returns to the menu button');
+  }
+  await A.eval('document.getElementById("menu-file").focus()');
+  await A.key('ArrowRight'); assert.equal(await A.eval('document.activeElement.id'), 'menu-edit');
+  await A.key('ArrowDown'); await menuOpen(A);
+  await A.key('ArrowRight'); await A.waitFor('document.getElementById("menu-view").getAttribute("aria-expanded") === "true"', 'ArrowRight opens the next menu');
+  await A.key('ArrowLeft'); await A.waitFor('document.getElementById("menu-edit").getAttribute("aria-expanded") === "true"', 'ArrowLeft goes back');
+  await A.key('Escape'); await menuGone(A);
+  assert.equal(await A.eval('document.activeElement.id'), 'menu-edit');
+  // hovering over the next menu while one is open switches
+  await A.click('#menu-file'); await menuOpen(A);
+  await A.eval('document.getElementById("menu-insert").dispatchEvent(new PointerEvent("pointerenter"))');
+  await A.waitFor('document.getElementById("menu-insert").getAttribute("aria-expanded") === "true" && document.getElementById("mi-row-above")', 'hover switches the menu');
+  await A.key('Escape'); await menuGone(A);
+  // a registered menu appears between Tools and Help
+  // (the Scripts menu will come this way: see registerMenu in web/sheet.js)
+
+  // --- a fresh tab for the data tools
+  await bar(A, 'insert', 'mi-tab-add');
+  const dataTab = await A.eval('document.querySelector(".tab.active").dataset.tab');
+  for (const [r, row] of [['Name', 'Qty', 'x2'], ['pear', '3', '=B2*2'], ['Apple', '10', '=B3*2'], ['fig', '', '=B4*2'], ['banana', '7', '=B5*2']].entries()) for (const [c, t] of row.entries()) await put(A, r, c, t);
+  await waitCell(A, 4, 2, '14');
+  const colText = async (d, c, n) => { const o = []; for (let r = 0; r < n; r++) o.push(await cellText(d, r, c)); return o; };
+
+  // --- find and replace
+  await clickCell(A, 0, 0);
+  await A.key('h', CTRL); await A.waitFor('document.getElementById("find-q") && document.activeElement.id === "find-r"', 'Ctrl+H opens find and replace on the replace field');
+  await A.fill('#find-q', 'apple');
+  await A.waitFor('document.getElementById("find-count").textContent === "1 of 1"', 'case-insensitive match');
+  assert.equal(await A.text('#cellname'), 'A3');
+  await A.fill('#find-r', 'Plum'); await A.click('#find-replace');
+  await waitCell(A, 2, 0, 'Plum');
+  await A.key('Escape'); await A.waitFor('!document.getElementById("findbox")', 'Esc closes the box');
+  assert.equal(await A.eval('document.activeElement.id'), 'grid');
+  await A.key('z', CTRL); await waitCell(A, 2, 0, 'Apple'); // one undo step
+  // options: formulas are searched only on request; match case; whole cell
+  await clickCell(A, 0, 0);
+  await A.key('f', CTRL); await A.waitFor('document.getElementById("find-q")', 'Ctrl+F');
+  await A.fill('#find-q', '*2');
+  await A.waitFor('document.getElementById("find-count").textContent === "No matches"', 'values do not contain *2');
+  await A.click('#find-formulas'); await A.waitFor('document.getElementById("find-count").textContent === "1 of 4"', 'formulas contain *2');
+  await A.click('#find-next'); await A.waitFor('document.getElementById("find-count").textContent === "2 of 4"', 'next');
+  await A.click('#find-prev'); await A.waitFor('document.getElementById("find-count").textContent === "1 of 4"', 'previous');
+  await A.click('#find-formulas');
+  await A.fill('#find-q', 'APPLE'); await A.click('#find-case'); await A.waitFor('document.getElementById("find-count").textContent === "No matches"', 'match case');
+  await A.click('#find-case'); await A.click('#find-whole'); await A.fill('#find-q', 'pple'); await A.waitFor('document.getElementById("find-count").textContent === "No matches"', 'whole cell');
+  await A.click('#find-whole');
+  // replace all (one undo step), and the other device gets it
+  await A.fill('#find-q', 'p'); await A.fill('#find-r', 'P');
+  await A.click('#find-replace-all');
+  await waitCell(A, 1, 0, 'Pear'); await waitCell(A, 2, 0, 'APPle');
+  assert.match(await A.text('#find-count'), /^Replaced 2$/);
+  await A.key('Escape');
+  await A.key('z', CTRL); await waitCell(A, 1, 0, 'pear'); await waitCell(A, 2, 0, 'Apple');
+
+  // --- sort a range with a header row (cells move with their formulas), undo, and sync
+  await clickCell(A, 0, 0); await clickCell(A, 4, 2, { modifiers: SHIFT });
+  await bar(A, 'data', 'mi-sort-range');
+  await A.waitFor('document.getElementById("sort-dialog")', 'sort dialog');
+  await A.click('#sort-header'); await A.eval('document.getElementById("sort-col").value = "1"');
+  await A.click('#sort-go');
+  await waitCell(A, 1, 0, 'pear');
+  assert.deepEqual(await colText(A, 0, 5), ['Name', 'pear', 'banana', 'Apple', 'fig'], 'sorted by Qty, blank last, header kept');
+  assert.deepEqual(await colText(A, 2, 5), ['x2', '6', '14', '20', '0'], 'row formulas follow their rows');
+  await A.key('z', CTRL); await waitCell(A, 2, 0, 'Apple');
+  assert.deepEqual(await colText(A, 0, 5), ['Name', 'pear', 'Apple', 'fig', 'banana']);
+  await bar(A, 'data', 'mi-sort-range'); await A.waitFor('document.getElementById("sort-dialog")', 'sort dialog 2');
+  await A.click('#sort-header'); await A.eval('document.getElementById("sort-col").value = "0"'); await A.click('#sort-za'); await A.click('#sort-go');
+  await waitCell(A, 1, 0, 'pear'); await waitCell(A, 2, 0, 'fig'); // Z to A, case-insensitive
+  assert.deepEqual(await colText(A, 0, 5), ['Name', 'pear', 'fig', 'banana', 'Apple']);
+  // device B sees the sorted sheet
+  await B.eval(`document.querySelector('.tab[data-tab="${dataTab}"]').click()`);
+  await waitCell(B, 4, 0, 'Apple', 20000);
+  assert.deepEqual(await colText(B, 0, 5), ['Name', 'pear', 'fig', 'banana', 'Apple']);
+
+  // --- filter: hides rows in the view only; the condition syncs to device B and back
+  await clickCell(A, 2, 0);
+  await bar(A, 'data', 'mi-filter-create');
+  await A.waitFor('document.querySelector(".fbtn")', 'filter buttons in the header row');
+  await A.click('.fbtn[data-col="0"]'); await A.waitFor('document.getElementById("flt-vals")', 'filter panel');
+  await A.click('#flt-none');
+  await A.eval(`[...document.querySelectorAll('.flt-val')].filter((b) => ['pear', 'banana'].includes(b.dataset.v)).forEach((b) => b.click())`);
+  await A.click('#flt-ok');
+  await A.waitFor('!document.querySelector(\'.rh[data-row="2"]\') && !!document.querySelector(\'.rh[data-row="3"]\')', 'rows hidden by the filter');
+  assert.ok(await A.eval('!document.querySelector(\'.rh[data-row="4"]\') && !!document.querySelector(\'.fbtn.on\')'), 'rows without a match are hidden; the header button is lit');
+  assert.deepEqual([await cellText(A, 1, 0), await cellText(A, 3, 0)], ['pear', 'banana']);
+  await B.waitFor('!document.querySelector(\'.rh[data-row="2"]\') && !!document.querySelector(\'.rh[data-row="3"]\')', 'the filter reaches device B', 20000);
+  // a text condition replaces the value list; the data is untouched; B clears it
+  await A.click('.fbtn[data-col="0"]'); await A.waitFor('document.getElementById("flt-kind")', 'panel again');
+  await A.eval('document.getElementById("flt-kind").value = "bw"'); await A.fill('#flt-text', 'a'); await A.click('#flt-ok');
+  await A.waitFor('!!document.querySelector(\'.rh[data-row="4"]\') && !document.querySelector(\'.rh[data-row="1"]\')', 'starts-with condition');
+  assert.equal(await cellText(A, 4, 0), 'Apple');
+  await bar(B, 'data', 'mi-filter-remove');
+  await A.waitFor('!document.querySelector(".fbtn") && !!document.querySelector(\'.rh[data-row="1"]\') && !!document.querySelector(\'.rh[data-row="2"]\')', 'filter removed on A', 20000);
+  assert.deepEqual(await colText(A, 0, 5), ['Name', 'pear', 'fig', 'banana', 'Apple'], 'filtering never changes the data');
+
+  // --- zoom: View menu and Ctrl+wheel, 50 to 200 percent, this device only
+  await bar(A, 'view', 'mi-zoom', 'mi-zoom-50');
+  await A.waitFor('document.getElementById("zoom-ind").textContent === "50%" && document.querySelector(\'.rh[data-row="0"]\').style.height === "12px"', 'zoom 50%');
+  { const p = await xy(A, 3, 1); await A.wheel(p.x, p.y, -100, CTRL); }
+  await A.waitFor('document.getElementById("zoom-ind").textContent === "60%"', 'Ctrl+wheel zooms in');
+  for (let i = 0; i < 20; i++) { const p = await xy(A, 3, 1); await A.wheel(p.x, p.y, -100, CTRL); }
+  await A.waitFor('document.getElementById("zoom-ind").textContent === "200%"', 'zoom stops at 200%');
+  assert.equal(await A.eval('localStorage.getItem("evd.zoom")'), '200');
+  assert.equal(await B.text('#zoom-ind'), '100%', 'zoom is a view setting of this device only');
+  await bar(A, 'view', 'mi-zoom', 'mi-zoom-100');
+  await A.waitFor('document.getElementById("zoom-ind").textContent === "100%"', 'zoom reset');
+
+  // --- Share panel: download a copy, your devices, copy link
+  await A.click('#btn-share'); await A.waitFor('document.querySelector(".sharebox")', 'share panel');
+  assert.ok(!(await A.eval('document.querySelector(".sharebox").textContent')).match(/anyone|public|invite/i), 'no link sharing with other people');
+  if (shots) await A.shot(join(shots, 'sheet-share.png'));
+  await A.click('#share-csv');
+  const shareCsv = join(downloads, 'A', `Share Test - ${await A.eval('document.querySelector(".tab.active").textContent')}.csv`);
+  for (let i = 0; i < 100 && !existsSync(shareCsv); i++) await new Promise((r) => setTimeout(r, 200));
+  assert.ok(existsSync(shareCsv), 'CSV downloaded from Share: ' + shareCsv);
+  if (hasXlsx) {
+    await A.click('#btn-share'); await A.waitFor('document.getElementById("share-xlsx")', 'xlsx in share');
+    await A.click('#share-xlsx');
+    const xs = join(downloads, 'A', 'Share Test.xlsx');
+    for (let i = 0; i < 100 && !existsSync(xs); i++) await new Promise((r) => setTimeout(r, 200));
+    assert.ok(existsSync(xs) && readFileSync(xs).subarray(0, 2).toString() === 'PK', 'xlsx downloaded from Share');
+  }
+  await A.click('#btn-share'); await A.waitFor('document.getElementById("share-copylink")', 'copy link');
+  assert.match(await A.text('#share-copylink'), /Copy link - opens on your own devices/);
+  await A.click('#share-copylink');
+  await A.waitFor('/Link copied|Copy the selected link/.test(document.getElementById("status").textContent)', 'copy link answers');
+  { const link = await A.eval(`document.getElementById('share-link')?.value ?? navigator.clipboard.readText().catch(() => '')`);
+    if (link) { assert.ok(link.startsWith(base + '/#/f/' + sheetId), link); assert.ok(!link.includes('Share'), 'no name in the link'); } }
+  await A.key('Escape');
+  const copied = await hashOf(A);
+
+  // --- layout: the page never scrolls, the grid is edge to edge, no bubble around it
+  for (const [w, hh] of [[1280, 800], [800, 600], [420, 700]]) {
+    await A.view(w, hh);
+    await A.click('#btn-share'); await A.waitFor('document.querySelector(".sharebox")', 'share at ' + w);
+    const m = await A.eval(`(() => { const g = document.getElementById('grid').getBoundingClientRect(), c = document.querySelector('.rh').getBoundingClientRect(), se = document.scrollingElement, sb = document.querySelector('.sharebox').getBoundingClientRect(); const gs = getComputedStyle(document.getElementById('grid')); return { sh: se.scrollHeight, ih: innerHeight, sw: se.scrollWidth, iw: innerWidth, gl: g.left, gr: g.right, rl: c.left, rad: gs.borderRadius, shadow: gs.boxShadow, tabs: document.getElementById('tabs').getBoundingClientRect().bottom, sbr: sb.right, sbb: sb.bottom }; })()`);
+    assert.ok(m.sh <= m.ih && m.sw <= m.iw, `no page scroll at ${w}x${hh}: ${JSON.stringify(m)}`);
+    assert.ok(m.gl === 0 && m.rl === 0 && Math.abs(m.gr - m.iw) < 0.5, `grid flush with both edges at ${w}: ${JSON.stringify(m)}`);
+    assert.ok(m.rad === '0px' && m.shadow === 'none', 'no bubble around the grid');
+    assert.ok(Math.abs(m.tabs - m.ih) < 1.5, 'the sheet tabs are the last thing on the page');
+    assert.ok(m.sbr <= m.iw && m.sbb <= m.ih, 'the Share panel fits');
+    await A.key('Escape');
+    await A.key('f', CTRL); await A.waitFor('document.getElementById("findbox")', 'find at ' + w);
+    const fb = await A.eval(`(() => { const b = document.getElementById('findbox').getBoundingClientRect(); return { r: b.right, b: b.bottom, sh: document.scrollingElement.scrollHeight, ih: innerHeight, sw: document.scrollingElement.scrollWidth, iw: innerWidth }; })()`);
+    assert.ok(fb.r <= fb.iw && fb.b <= fb.ih && fb.sh <= fb.ih && fb.sw <= fb.iw, 'find box fits at ' + w + ': ' + JSON.stringify(fb));
+    if (shots && w === 800) await A.shot(join(shots, 'sheet-narrow.png'));
+    await A.key('Escape');
+  }
+  await A.view(1280, 800);
+  if (shots) { await A.shot(join(shots, 'sheet-header.png')); }
+
+  // --- routes: ids in the address, Back and Forward, reload, bad ids
+  await A.click('#btn-back');
+  await A.waitFor('document.querySelector("#list .sheet-link")', 'list');
+  assert.equal(await hashOf(A), '#/');
+  await A.eval('history.back()');
+  await A.waitFor('document.getElementById("vp")', 'Back reopens the sheet');
+  await A.waitFor(`location.hash === ${JSON.stringify(copied)}`, 'with the same tab and selection');
+  await A.eval('history.forward()');
+  await A.waitFor('document.querySelector("#list .sheet-link")', 'Forward shows the drive');
+  // a folder has an address too
+  await A.click('#btn-new'); await pick(A, 'mi-newfolder'); await askName(A, 'Route test');
+  await A.waitFor('[...document.querySelectorAll("#list a.name")].some((e) => e.textContent === "Route test")', 'folder created');
+  await A.eval(`[...document.querySelectorAll('#list a.name')].find((e) => e.textContent === 'Route test').click()`);
+  await A.waitFor('/^#\\/d\\/\\d+@\\d+$/.test(location.hash)', 'folder route');
+  const folderHash = await hashOf(A);
+  assert.ok(!folderHash.includes('Route'));
+  await A.eval('history.back()'); await A.waitFor('location.hash === "#/"', 'Back to the root');
+  await A.eval('history.forward()'); await A.waitFor(`location.hash === ${JSON.stringify(folderHash)} && document.getElementById('crumbs').textContent.includes('Route test')`, 'Forward to the folder');
+  // reload on a sheet URL: unlock, and the same sheet, tab and selection come back
+  await A.eval(`location.hash = ${JSON.stringify(copied)}`);
+  await A.waitFor('document.getElementById("vp")', 'sheet by address');
+  const wantTab = await A.eval('document.querySelector(".tab.active").dataset.tab');
+  await A.reload();
+  await A.waitFor('document.getElementById("btn-unlock")', 'lock screen after reload');
+  assert.equal(await hashOf(A), copied, 'the route survives the lock screen');
+  await A.fill('#pass', 'sample passphrase one'); await A.click('#btn-unlock');
+  await A.waitFor('document.getElementById("vp")', 'sheet after unlock');
+  assert.equal(await A.eval('document.querySelector(".tab.active").dataset.tab'), wantTab);
+  assert.equal(await A.text('#cellname'), copied.match(/range=([A-Z]+\d+)/)[1], 'the selection comes back too');
+  // device B opens the same link: the id is the same on every device
+  await B.eval(`location.hash = ${JSON.stringify(copied)}`);
+  await B.waitFor('document.getElementById("vp") && document.getElementById("sheet-title").textContent === "Share Test"', 'same id on device B');
+  // unknown, deleted and hostile ids: a clear message and a way back, never an exception
+  for (const bad of ['#/f/999@999999', '#/d/999@999999', '#/f/' + 'x'.repeat(5000), '#/f/%00', '#/f/1@2?tab=<script>', '#/f/../../etc', '#/d/', '#/f/' + '9'.repeat(40) + '@1']) {
+    await A.eval(`location.hash = ${JSON.stringify(bad)}`);
+    await A.eval('new Promise((r) => setTimeout(r, 80))');
+    await A.waitFor('document.getElementById("missing")', 'missing screen for ' + bad.slice(0, 20));
+    assert.match(await A.text('#missing h2'), /isn't in your drive \(or was deleted\)/);
+  }
+  assert.equal(await A.text('#missing h2'), "This file isn't in your drive (or was deleted)");
+  await A.click('#btn-missing-back');
+  await A.waitFor('document.querySelector("#list .sheet-link") && location.hash === "#/"', 'way back to the drive');
+  // a sheet's Share > devices opens the Devices screen, and Back in the browser returns to the sheet
+  await A.eval(`location.hash = ${JSON.stringify(copied)}`);
+  await A.waitFor('document.getElementById("vp")', 'sheet again');
+  await A.click('#btn-share'); await A.waitFor('document.getElementById("share-devices")', 'devices button');
+  await A.click('#share-devices'); await A.waitFor('document.getElementById("devices")', 'devices screen');
+  await A.eval('history.back()'); await A.waitFor('document.getElementById("vp")', 'Back returns to the sheet');
+  // name it back for the rest of the run
+  await A.click('#sheet-title'); await A.fill('#sheet-title-input', 'Sample Budget'); await A.key('Enter');
+  await A.waitFor('document.getElementById("sheet-title")?.textContent === "Sample Budget"', 'renamed back');
+  console.log('browser test: grid header, menus, find and replace, sort, filter, zoom, share, routes ok');
+
   await B.click('#btn-back');
   await B.waitFor('document.querySelector("#list .sheet-link")', 'back to the drive list');
 
@@ -758,7 +1003,7 @@ try {
     await clickCell(N, 0, 0); await clickCell(N, 0, 2, { modifiers: SHIFT });
     await menuPick(N, '#btn-merge', 'mi-merge-all');
     await palette(N, '#btn-fillcolor', '#ff0000');
-    await menuPick(N, '#btn-view', 'mi-freeze', 'mi-freeze-r1');
+    await menuPick(N, '#menu-view', 'mi-freeze', 'mi-freeze-r1');
     await N.waitFor(`document.querySelector('${cellSel(0, 0)}')?.style.width === '300px' && document.querySelector('${cellSel(0, 0)}').style.background.includes('rgb(255, 0, 0)')`, 'merge and fill before reload');
     await N.click('#btn-back');
     await N.waitFor('document.getElementById("file-input")', 'drive list');

@@ -24,6 +24,12 @@ const ICONS = {
   down: 'm6 9 6 6 6-6', gridlines: 'M4 4h16v16H4zM4 9h16M4 15h16M9 4v16M15 4v16',
   hide: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16', show: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4',
   freeze: 'M4 4h16v16H4zM4 9h16M9 4v16',
+  home: 'M3 11 12 4l9 7M5 10v9h5v-5h4v5h5v-9', share: 'M12 15V3M8 7l4-4 4 4M5 13v7h14v-7',
+  search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5', sort: 'M7 4v16m-3-3 3 3 3-3M17 20V4m-3 3 3-3 3 3',
+  filter: 'M4 5h16l-6 8v6l-4-2v-4z', link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+  devices: 'M4 5h12v9H4zM2 18h16M19 9h3v10h-3z', zoom: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5M8 11h6M11 8v6',
+  help: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01',
+  close: 'M6 6l12 12M18 6 6 18', up: 'm6 15 6-6 6 6',
 };
 export function icon(name, cls = 'ico') {
   // Built with createElementNS and setAttribute only: no HTML parsing, so it works under Trusted Types.
@@ -55,9 +61,10 @@ export function borderIcon(place) {
 
 let current = null; // { el, close }
 export function closeMenu() { if (current) current.close(); }
+export const isMenuOpen = () => !!current;
 
 /** Opens a menu at viewport point (x, y). Returns focus to `returnTo` on close. */
-export function openMenu(x, y, items, { returnTo = document.activeElement } = {}) {
+export function openMenu(x, y, items, { returnTo = document.activeElement, onEdge = null, runFocus = null } = {}) {
   closeMenu();
   let stack = [{ items, title: '' }];
   const el = document.createElement('div');
@@ -88,7 +95,7 @@ export function openMenu(x, y, items, { returnTo = document.activeElement } = {}
   const act = (it) => {
     if (it.disabled) return;
     if (it.sub) { stack.push({ items: it.sub, title: it.label }); draw(0); return; }
-    const keepFocus = returnTo;
+    const keepFocus = (runFocus && runFocus()) || returnTo;
     close();
     if (it.run) { if (keepFocus && keepFocus.isConnected && keepFocus.focus) keepFocus.focus(); it.run(); }
   };
@@ -125,6 +132,10 @@ export function openMenu(x, y, items, { returnTo = document.activeElement } = {}
     if (k === 'Escape' || k === 'Tab') { ev.preventDefault(); ev.stopPropagation(); close(); return; }
     const move = { ArrowDown: () => mark(idx + 1), ArrowUp: () => mark(idx < 0 ? -1 : idx - 1), Home: () => mark(0), End: () => mark(-1) }[k];
     if (move) { ev.preventDefault(); ev.stopPropagation(); move(); return; }
+    // in a menu bar: Left and Right at the top level go to the neighbouring menu
+    if (onEdge && stack.length === 1 && (k === 'ArrowLeft' || (k === 'ArrowRight' && !(rows()[idx] && rows()[idx].querySelector('.mhint svg'))))) {
+      ev.preventDefault(); ev.stopPropagation(); onEdge(k === 'ArrowLeft' ? -1 : 1); return;
+    }
     if (k === 'ArrowLeft' && stack.length > 1) { ev.preventDefault(); ev.stopPropagation(); stack.pop(); draw(0); return; }
     if (k === 'Enter' || k === ' ' || k === 'ArrowRight') {
       ev.preventDefault(); ev.stopPropagation();
@@ -163,9 +174,77 @@ export function onContext(el, build) {
 export const isMenuKey = (ev) => ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10');
 
 /** Opens a menu below an element (for "..." buttons and keyboard use). */
-export function openMenuAt(elm, items, where = 'below') {
+export function openMenuAt(elm, items, where = 'below', extra = {}) {
   const r = elm.getBoundingClientRect();
-  return openMenu(where === 'below' ? r.left : r.right, r.bottom + 2, items, { returnTo: elm });
+  return openMenu(where === 'below' ? r.left : r.right, r.bottom + 2, items, { returnTo: elm, ...extra });
+}
+
+/**
+ * A menu bar (File, Edit, ...). defs: [{ id, label, items: () => [menu items] }]; a def whose items() is empty is
+ * left out. Arrow keys move between the menus, Down / Enter / Space opens one, Esc closes it and the focus goes back.
+ * Returns the element (role=menubar); call .refresh(defs) to rebuild after the set of menus changes.
+ */
+export function menubar(defs, label = 'Menu', { focusAfter = null } = {}) {
+  const bar = document.createElement('div');
+  bar.className = 'menubar'; bar.setAttribute('role', 'menubar'); bar.setAttribute('aria-label', label);
+  let list = [], active = 0, openFor = null, was = null;
+  const buttons = () => [...bar.querySelectorAll('.mb')];
+  const focusAt = (i) => { const b = buttons(); if (!b.length) return; active = (i + b.length) % b.length; b.forEach((x, j) => { x.tabIndex = j === active ? 0 : -1; }); b[active].focus(); };
+  const show = (i) => {
+    const b = buttons()[i]; if (!b) return;
+    active = i; buttons().forEach((x, j) => { x.tabIndex = j === i ? 0 : -1; });
+    const items = list[i].items();
+    for (const x of buttons()) x.setAttribute('aria-expanded', String(x === b));
+    openFor = b;
+    const el = openMenuAt(b, items, 'below', { runFocus: focusAfter, onEdge: (d) => { const n = (i + d + list.length) % list.length; show(n); } });
+    // the menu says when it is gone (focus returns to the button)
+    const t = setInterval(() => { if (!el.isConnected) { clearInterval(t); if (openFor === b) { openFor = null; b.setAttribute('aria-expanded', 'false'); } } }, 60);
+  };
+  const build = () => {
+    list = defs.filter((d) => d.items().length);
+    bar.replaceChildren(...list.map((d, i) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'mb'; b.id = 'menu-' + d.id; b.textContent = d.label; b.tabIndex = i === active ? 0 : -1;
+      b.setAttribute('role', 'menuitem'); b.setAttribute('aria-haspopup', 'menu'); b.setAttribute('aria-expanded', 'false');
+      b.onpointerdown = () => { was = isMenuOpen() && openFor === b; };
+      b.onclick = () => { if (was) { was = null; closeMenu(); return; } show(i); };
+      b.onpointerenter = () => { if (isMenuOpen() && openFor && openFor !== b) show(i); };
+      b.onkeydown = (ev) => {
+        if (ev.key === 'ArrowRight') { ev.preventDefault(); focusAt(i + 1); }
+        else if (ev.key === 'ArrowLeft') { ev.preventDefault(); focusAt(i - 1); }
+        else if (ev.key === 'Home') { ev.preventDefault(); focusAt(0); }
+        else if (ev.key === 'End') { ev.preventDefault(); focusAt(list.length - 1); }
+        else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp' || ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); show(i); }
+      };
+      return b;
+    }));
+  };
+  bar.refresh = (next) => { if (next) defs = next; build(); };
+  build();
+  return bar;
+}
+
+/** A modal box with a title, content and buttons [{ id, label, primary, run }]. run returns false to keep it open. Esc and a click outside cancel. Returns close(). */
+export function modal(title, content, buttons = [], { id = 'modal' } = {}) {
+  const prev = document.activeElement;
+  const close = () => { shade.remove(); if (prev && prev.isConnected && prev.focus) prev.focus(); };
+  const bar = document.createElement('div'); bar.className = 'dlg-actions';
+  for (const b of buttons) {
+    const e = document.createElement('button');
+    e.type = 'button'; e.textContent = b.label; if (b.id) e.id = b.id; if (b.primary) e.className = 'primary';
+    e.onclick = () => { if (!b.run || b.run() !== false) close(); };
+    bar.append(e);
+  }
+  const box = document.createElement('div'); box.className = 'dialog wide'; box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true'); box.setAttribute('aria-label', title); box.id = id;
+  const hd = document.createElement('h2'); hd.textContent = title;
+  box.append(hd, content, bar);
+  const shade = document.createElement('div'); shade.className = 'shade'; shade.setAttribute('data-editing', ''); shade.append(box);
+  shade.onpointerdown = (ev) => { if (ev.target === shade) close(); };
+  box.onkeydown = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); close(); } };
+  document.body.append(shade);
+  const first = box.querySelector('input, select, button.primary, button');
+  if (first) first.focus();
+  return close;
 }
 
 /** Small modal asking for one line of text. Resolves to the string or null. */

@@ -371,6 +371,71 @@ function allFolders(parent = '', prefix = '', out = []) {
   return out;
 }
 
+// ---- routes: the address bar holds ids, never names ----
+// The page is one static file, so routes live in the fragment (it never reaches a server or its logs):
+//   #/            the drive            #/d/<folder id>   a folder
+//   #/f/<file id> a file; for a spreadsheet the grid, with ?tab=<tab id>&range=A1 or A1:C9 for the view.
+// The fragment is hostile input: a length cap and strict patterns come before anything reaches the core.
+const ID_RE = /^\d{1,10}@\d{1,20}$/; // a tree id: counter@peer
+const TAB_RE = /^[A-Za-z0-9]{1,32}$/;
+const RANGE_RE = /^[A-Z]{1,3}[1-9]\d{0,6}(:[A-Z]{1,3}[1-9]\d{0,6})?$/;
+export function parseRoute(hash) {
+  const h0 = String(hash || '');
+  if (h0.length > 200) return { kind: 'bad' };
+  const m = /^#\/(d|f)\/([^?]*)(?:\?(.*))?$/.exec(h0);
+  if (!m) return { kind: 'root' };
+  if (!ID_RE.test(m[2])) return { kind: 'bad', what: m[1] === 'd' ? 'folder' : 'file' };
+  const r = { kind: m[1] === 'd' ? 'folder' : 'file', id: m[2] };
+  if (r.kind === 'file' && m[3]) {
+    for (const part of m[3].split('&').slice(0, 4)) {
+      const [k, v = ''] = part.split('=');
+      if (k === 'tab' && TAB_RE.test(v)) r.tab = v;
+      else if (k === 'range' && RANGE_RE.test(v)) r.range = v;
+    }
+  }
+  return r;
+}
+const hashFor = (kind, id, tab, range) => (kind === 'root' ? '#/' : kind === 'folder' ? `#/d/${id}` : `#/f/${id}` + (tab ? `?tab=${tab}${range ? `&range=${range}` : ''}` : ''));
+let missing = null; // { what } while the "not in your drive" screen is up
+function pushRoute(hash) { if (location.hash !== hash) history.pushState(null, '', hash); }
+let routeTimer = 0;
+/** The open sheet reports its tab and selection: replaceState, never a history entry per cell move. */
+function replaceRoute(id, tab, range) {
+  clearTimeout(routeTimer);
+  routeTimer = setTimeout(() => { const h2 = hashFor('file', id, tab, range); if (activeSheet && location.hash !== h2) history.replaceState(null, '', h2); }, 250);
+}
+function goFolder(id, { push = true } = {}) {
+  closeSheet(); missing = null; cwd = id || '';
+  if (push) pushRoute(hashFor(cwd ? 'folder' : 'root', cwd));
+  render();
+}
+function showMissing(what) {
+  closeSheet(); missing = { what };
+  show(h('section', { class: 'missing', id: 'missing' },
+    h('h2', {}, `This ${what} isn't in your drive (or was deleted)`),
+    h('p', { class: 'muted' }, 'The link may be from another drive, or the item was removed or has not synced to this device yet.'),
+    h('button', { id: 'btn-missing-back', class: 'primary', type: 'button', onclick: () => goFolder('') }, 'Back to your drive')));
+}
+function routeResolves() {
+  const r = parseRoute(location.hash);
+  if (r.kind !== 'file' && r.kind !== 'folder') return false;
+  try { engine.get(r.id); return true; } catch { return false; }
+}
+/** Shows what the address says. Called at start, after unlocking and on Back and Forward. */
+function showRoute() {
+  const r = parseRoute(location.hash);
+  if (r.kind === 'bad') return showMissing(r.what || 'file');
+  if (r.kind === 'root') return goFolder('', { push: false });
+  let e;
+  try { e = JSON.parse(engine.get(r.id)); } catch { return showMissing(r.kind === 'folder' ? 'folder' : 'file'); }
+  if (r.kind === 'folder') return e.kind === 'folder' ? goFolder(e.id, { push: false }) : showMissing('folder');
+  if (e.kind === 'sheet') { missing = null; return openSheetEntry(e, { route: r }); }
+  if (e.kind === 'folder') return goFolder(e.id, { push: false });
+  goFolder(e.parent, { push: false }); // another kind of file: show where it is; the list downloads it
+  say(`${e.name} is in this folder: open it from the list to download it.`);
+}
+addEventListener('popstate', () => { if (engine && !document.getElementById('ask-input')) guarded(async () => { showRoute(); startPoll(); }); });
+
 async function driveScreen({ newSheet = false } = {}) {
   clearInterval(pollTimer);
   closeSheet();
@@ -379,31 +444,46 @@ async function driveScreen({ newSheet = false } = {}) {
     // the first-run "New spreadsheet": land in a blank sheet; "Drive" in its bar goes to the list
     await guarded(async () => { const sid = engine.newSheet(undefined, 'Untitled spreadsheet'); await sync(); openSheetEntry(JSON.parse(engine.get(sid))); });
   }
-  if (!activeSheet) render();
+  if (!activeSheet) showRoute();
+  startPoll();
+}
+function startPoll() {
+  clearInterval(pollTimer);
   pollTimer = setInterval(() => guarded(async () => {
     await sync();
     if (activeSheet) activeSheet.refresh();
+    else if (missing) { if (routeResolves()) showRoute(); } // the item may have synced since
     else if (!document.querySelector('[data-editing], .menu')) render();
   }), pollMs());
 }
 
 function closeSheet() {
+  clearTimeout(routeTimer);
   if (activeSheet) activeSheet.destroy();
   activeSheet = null;
   document.body.classList.remove('wide');
 }
 
-function openSheetEntry(e) {
-  closeSheet();
-  activeSheet = openSheet({ engine: () => engine, id: e.id, name: e.name, h, say, sync: () => sync(), mount: (root) => show(root),
-    back: () => { activeSheet = null; document.body.classList.remove('wide'); render(); } });
+function openSheetEntry(e, { route = null } = {}) {
+  closeSheet(); missing = null;
+  if (!route) pushRoute(hashFor('file', e.id));
+  cwd = e.parent || '';
+  const ctx = { engine: () => engine, id: e.id, name: e.name, h, say, sync: () => sync(), mount: (root) => show(root), mode, initial: route || {},
+    back: () => goFolder(cwd),
+    setRoute: (tab, range) => replaceRoute(e.id, tab, range),
+    link: () => location.origin + location.pathname + location.search + hashFor('file', e.id, ctx.tab, ctx.range),
+    rename: async (n) => { engine.rename(e.id, n); await sync(); const cur = JSON.parse(engine.get(e.id)); ctx.name = cur.name; return cur.name; },
+    currentName: () => { try { return JSON.parse(engine.get(e.id)).name; } catch { return ctx.name; } },
+    newSheet: () => guarded(async () => { const sid = engine.newSheet(cwd || undefined, 'Untitled spreadsheet'); await sync(); openSheetEntry(JSON.parse(engine.get(sid))); }),
+    showDevices: () => showDevices() };
+  activeSheet = openSheet(ctx);
 }
 
 function crumbs() {
   const parts = [];
   for (let id = cwd; id;) { const e = JSON.parse(engine.get(id)); parts.unshift(e); id = e.parent; }
-  return h('nav', { id: 'crumbs' }, h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); cwd = ''; render(); } }, 'Drive'),
-    ...parts.flatMap((e) => [' / ', h('a', { href: '#', onclick: (ev) => { ev.preventDefault(); cwd = e.id; render(); } }, e.name)]));
+  return h('nav', { id: 'crumbs' }, h('a', { href: '#/', onclick: (ev) => { ev.preventDefault(); goFolder(''); } }, 'Drive'),
+    ...parts.flatMap((e) => [' / ', h('a', { href: hashFor('folder', e.id), onclick: (ev) => { ev.preventDefault(); goFolder(e.id); } }, e.name)]));
 }
 
 const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -416,7 +496,7 @@ const doRename = (e) => guarded(async () => {
 });
 const doDelete = (e) => guarded(async () => { if (confirm(`Delete ${e.name}?`)) { engine.remove(e.id); await sync(); render(); } });
 const doMove = (e, to) => guarded(async () => { engine.move(e.id, to || undefined); await sync(); render(); });
-const doOpen = (e) => { if (e.kind === 'folder') { cwd = e.id; render(); } else if (e.kind === 'sheet') openSheetEntry(e); else guarded(() => download(e)); };
+const doOpen = (e) => { if (e.kind === 'folder') goFolder(e.id); else if (e.kind === 'sheet') openSheetEntry(e); else guarded(() => download(e)); };
 const doNewFolder = () => guarded(async () => {
   const n = await ask('New folder', '', 'Create'); if (n == null) return;
   engine.mkdir(cwd || undefined, n); await sync(); render();
@@ -446,7 +526,7 @@ function itemMenu(e) {
 function row(e) {
   const open = (ev) => { ev.preventDefault(); doOpen(e); };
   const cls = e.kind === 'folder' ? 'name' : e.kind === 'sheet' ? 'name sheet-link' : 'name';
-  const nameCell = e.kind === 'file' ? h('span', { class: cls }, e.name) : h('a', { href: '#', class: cls, onclick: open }, e.name);
+  const nameCell = e.kind === 'file' ? h('span', { class: cls }, e.name) : h('a', { href: hashFor(e.kind === 'folder' ? 'folder' : 'file', e.id), class: cls, onclick: open }, e.name);
   const more = h('button', { type: 'button', class: 'iconbtn rowmenu', title: `Actions for ${e.name}`, 'aria-label': `Actions for ${e.name}`, 'aria-haspopup': 'menu', onclick: () => openMenuAt(more, itemMenu(e)) }, icon('more'));
   return h('tr', { 'data-id': e.id, 'data-kind': e.kind },
     h('td', { class: 'ic', title: e.kind === 'folder' ? 'Folder' : e.kind === 'sheet' ? 'Spreadsheet' : 'File' }, icon(e.kind === 'folder' ? 'folder' : e.kind === 'sheet' ? 'sheet' : 'file', `ico k-${e.kind}`)),
@@ -526,6 +606,7 @@ const renameThisDevice = () => guarded(async () => {
 function showDevices() {
   clearInterval(pollTimer);
   closeSheet();
+  pushRoute('#/'); // Back in the browser returns to where you were
   return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice }));
 }
 

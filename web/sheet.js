@@ -1,11 +1,15 @@
 // Evolve Grid: the spreadsheet screen. The grid is drawn here (virtualised: only the cells on screen exist
 // in the page); all data, formulas and sync live in the WASM core. Cell text is only ever set with textContent.
 
-import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, openPanel, closePanel, openPalette, isColor } from './menu.js';
+import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
 
 const RH = 24; // standard row height
-const HW = 52; // row header width
-const HH = 24; // column header height
+const HW0 = 52; // row header width at 100%
+const HH0 = 24; // column header height at 100%
+const MIN_ZOOM = 50, MAX_ZOOM = 200; // percent; a view setting kept per device (never synced)
+const ZOOM_KEY = 'evd.zoom';
+const MAX_FILTER_VALUES = 1000;
+const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 const MORE = 1000; // rows added at a time
 const MAX_ZIP_BYTES = 100e6; // xlsx import: total uncompressed size, from the zip directory
 const MAX_ZIP_ENTRIES = 500;
@@ -34,6 +38,28 @@ function idxAt(arr, x) {
   return Math.max(0, lo);
 }
 
+const colIndex = (letters) => letters.split('').reduce((a, ch) => a * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+/** "A1" or "A1:C9" as { r0, c0, r1, c1 } (the route and the share link carry it), or null. */
+export function parseRange(text) {
+  const m = /^([A-Z]{1,3})([1-9]\d{0,6})(?::([A-Z]{1,3})([1-9]\d{0,6}))?$/.exec(String(text || ''));
+  if (!m) return null;
+  const [c0, r0] = [colIndex(m[1]), Number(m[2]) - 1];
+  return { r0, c0, r1: m[4] ? Number(m[4]) - 1 : r0, c1: m[3] ? colIndex(m[3]) : c0 };
+}
+
+// Menus other parts of the app add: registerMenu({ id, label, after, items: (api) => [menu items] }). The "scripts" slot
+// sits between Tools and Help and stays out of the bar until something registers items for it.
+const EXTRA_MENUS = [];
+export function registerMenu(def) { EXTRA_MENUS.push(def); }
+
+// Keyboard shortcuts shown in Help (the menus show theirs next to each item).
+const SHORTCUTS = [
+  ['Move and select', [['Move the cursor', 'Arrow keys'], ['Jump to the edge of the data', mod + 'Arrow'], ['Extend the selection', 'Shift+Arrow'], ['Select all', mod + 'A'], ['Page up / down', 'PageUp / PageDown']]],
+  ['Edit', [['Edit the cell', 'F2 or Enter'], ['Cancel an edit', 'Esc'], ['Undo / redo', mod + 'Z / ' + mod + 'Y'], ['Cut / copy / paste', mod + 'X / C / V'], ['Clear the cells', 'Delete'], ['Fill down / right', mod + 'D / ' + mod + 'R'], ['Find / find and replace', mod + 'F / ' + mod + 'H']]],
+  ['Format', [['Bold / italic / underline', mod + 'B / I / U'], ['Strikethrough', mod + 'Shift+X'], ['Align left / centre / right', mod + 'Shift+L / E / R'], ['Clear formatting', mod + '\\']]],
+  ['View', [['Zoom', mod + 'mouse wheel'], ['Context menu', 'Right-click or Shift+F10'], ['This list', mod + '/']]],
+];
+
 export function colName(i) {
   let s = '';
   for (i += 1; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s;
@@ -47,7 +73,11 @@ export function openSheet(ctx) {
   let tabs = [], tab = '';
   let size = { rows: 0, cols: 0, widths: [], rh: [], hr: [], hc: [], mg: [], fr: 0, fc: 0, gl: true };
   let offs = [0], roff = [0]; // left edge of every column and top edge of every row, in sheet pixels (hidden ones are 0 wide)
-  let hidR = new Set(), hidC = new Set();
+  let hidR = new Set(), hidC = new Set(); // rows hidden by hand or by the filter, hidden columns
+  let uhR = new Set(), fhR = new Set(); // rows hidden by hand, rows hidden by the filter
+  let zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(Number(localStorage.getItem(ZOOM_KEY)) / 5) * 5 || 100)); // percent
+  let Z = zoom / 100, HW = HW0 * Z, HH = HH0 * Z;
+  let titleEditing = false, routeTab = '';
   let FW = 0, FH = 0; // width of the frozen columns and height of the frozen rows
   let anchor = { r: 0, c: 0 }, focus = { r: 0, c: 0 };
   let editing = null; // { r, c, orig }
@@ -87,7 +117,8 @@ export function openSheet(ctx) {
   const $selrect = h('div', { class: 'selrect' });
   const $active = h('div', { class: 'cursor' });
   const $fzv = h('div', { class: 'fzline v' }), $fzh = h('div', { class: 'fzline h' });
-  const $body = h('div', { class: 'gbody' }, $cells, $selrect, $active, $fzv, $fzh, $editor);
+  const $fbtns = h('div', { class: 'fbtns' });
+  const $body = h('div', { class: 'gbody' }, $cells, $selrect, $active, $fzv, $fzh, $fbtns, $editor);
   const $corner = h('div', { class: 'corner' });
   const $vp = h('div', { id: 'vp', class: 'vp' }, $body, $colhead, $rowhead, $corner);
   const $spacer = h('div', { class: 'spacer' });
@@ -102,12 +133,19 @@ export function openSheet(ctx) {
   B.paint = btn('btn-paint', 'paint', 'Paint format (double-click to keep painting)', () => (painting ? endPaint() : startPaint(false)));
   B.paint.ondblclick = guard(() => startPaint(true));
 
+  // ---- header: file name, sync state, Share; menu bar; formatting toolbar; formula bar ----
+  const $title = h('button', { id: 'sheet-title', type: 'button', class: 'sheet-title', title: 'Rename', onclick: guard(() => startTitleEdit()) }, ctx.name);
+  const $sync = h('span', { id: 'sync-state', class: 'syncstate', role: 'status' }, 'Synced automatically');
+  const $share = h('button', { id: 'btn-share', type: 'button', class: 'primary sharebtn', 'aria-haspopup': 'dialog', title: 'Share', onclick: guard((ev) => sharePanel(ev.currentTarget)) }, icon('share'), h('span', { class: 'lbl' }, 'Share'));
+  const $menubar = menubar([], 'Spreadsheet menu', { focusAfter: () => $grid });
   const root = h('section', { id: 'sheet-root', class: 'sheet' },
     h('div', { class: 'gbar' },
-      h('button', { id: 'btn-back', type: 'button', class: 'backbtn', title: 'Back to the drive', onclick: () => { destroy(); ctx.back(); } }, icon('back'), 'Drive'),
-      h('strong', { class: 'brand' }, 'Evolve Grid'),
-      h('span', { id: 'sheet-title', class: 'sheet-title' }, ctx.name),
-      h('span', { class: 'muted hint' }, 'Synced automatically')),
+      h('button', { id: 'btn-back', type: 'button', class: 'homebtn', title: 'Back to your drive', 'aria-label': 'Back to your drive', onclick: () => { destroy(); ctx.back(); } }, icon('home')),
+      h('div', { class: 'titlewrap' }, $title),
+      $sync,
+      h('span', { class: 'grow' }),
+      $share),
+    $menubar,
     h('div', { class: 'toolbar', role: 'toolbar', 'aria-label': 'Formatting' },
       grp(btn('btn-undo', 'undo', 'Undo (Ctrl+Z)', () => undoRedo(true)),
         btn('btn-redo', 'redo', 'Redo (Ctrl+Y)', () => undoRedo(false)),
@@ -129,11 +167,7 @@ export function openSheet(ctx) {
       grp(dd('btn-halign', 'alignleft', 'Horizontal align', (b) => openMenuAt(b, hAlignItems(), 'below')),
         dd('btn-valign', 'valignbottom', 'Vertical align', (b) => openMenuAt(b, vAlignItems(), 'below')),
         dd('btn-wrap', 'wrap', 'Text wrapping', (b) => openMenuAt(b, wrapItems(), 'below'))),
-      h('span', { class: 'grow' }),
-      csvInput, xlsxInput,
-      h('button', { id: 'btn-format', type: 'button', class: 'tb txt', title: 'Format', 'aria-haspopup': 'menu', onclick: (ev) => openMenuAt(ev.currentTarget, formatItems(), 'below') }, 'Format'),
-      h('button', { id: 'btn-view', type: 'button', class: 'tb txt', title: 'View', 'aria-haspopup': 'menu', onclick: (ev) => openMenuAt(ev.currentTarget, viewItems(), 'below') }, 'View'),
-      h('button', { id: 'btn-file', type: 'button', class: 'tb', title: 'File: import, export and more', 'aria-label': 'File menu', 'aria-haspopup': 'menu', onclick: (ev) => openMenuAt(ev.currentTarget, fileItems(), 'below') }, icon('more'))),
+      csvInput, xlsxInput),
     h('div', { class: 'fbar' }, $name, h('span', { class: 'fx', 'aria-hidden': 'true' }, 'fx'), $bar),
     $wait, $grid, $tabs);
 
@@ -145,7 +179,9 @@ export function openSheet(ctx) {
   function loadSize() {
     if (!tab) return;
     size = JSON.parse(E().sheetTabSize(id, tab));
-    hidR = new Set(size.hr); hidC = new Set(size.hc);
+    size.fh = size.fh || []; size.fcols = size.fcols || [];
+    uhR = new Set(size.hr); fhR = new Set(size.fh); hidC = new Set(size.hc);
+    hidR = new Set([...size.hr, ...size.fh]);
     relayout();
   }
   const rowH = (r) => roff[r + 1] - roff[r];
@@ -167,9 +203,12 @@ export function openSheet(ctx) {
   const clampC = (c) => Math.max(0, Math.min(size.cols - 1, c));
   const toggled = (f, t) => new RegExp(`(^| )${t}( |$)`).test(f);
 
+  const SYNC_TEXT = { saving: 'Saving...', ok: ctx.mode === 'local' ? 'Saved in this browser' : 'Synced automatically', off: 'Offline: saved on this device, will sync when connected' };
+  function setSync(state) { $sync.textContent = SYNC_TEXT[state]; $sync.classList.toggle('err', state === 'off'); }
   function scheduleSync() {
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => { if (alive) ctx.sync().catch((e) => say(String(e.message || e), true)); }, 300);
+    setSync('saving');
+    syncTimer = setTimeout(() => { if (alive) ctx.sync().then(() => { if (alive && !syncTimer) setSync('ok'); }, (e) => { if (alive) { setSync('off'); say(String(e.message || e), true); } }); syncTimer = 0; }, 300);
   }
   /** After any change to the document: reload sizes and redraw. */
   function changed({ sync = true } = {}) {
@@ -222,7 +261,9 @@ export function openSheet(ctx) {
         setTimeout(() => { if (del.isConnected) { delete del.dataset.armed; del.textContent = '×'; } }, 3000);
       }) }, '×');
       return h('span', { class: 'tabgroup' }, b, tabs.length > 1 ? del : '');
-    }), h('button', { id: 'btn-addtab', type: 'button', class: 'tabadd', title: 'Add a tab', onclick: guard(addTab) }, icon('plus')));
+    }), h('button', { id: 'btn-addtab', type: 'button', class: 'tabadd', title: 'Add a tab', onclick: guard(addTab) }, icon('plus')),
+      h('span', { class: 'grow' }),
+      h('button', { id: 'zoom-ind', type: 'button', class: 'zoomind', title: 'Zoom', 'aria-label': `Zoom ${zoom}%`, 'aria-haspopup': 'menu', onclick: (ev) => openMenuAt(ev.currentTarget, zoomItems(), 'below') }, `${zoom}%`));
   }
   function renameTab(t, b) {
     const input = h('input', { type: 'text', class: 'tab-rename', value: t.name, 'aria-label': 'Tab name' });
@@ -276,8 +317,8 @@ export function openSheet(ctx) {
     for (const [list, zoneY, fi] of [[fRows, 0, 0], [sRows, fh, 1]]) {
       for (const r of list) {
         const rh = h('div', { class: 'rh' + (r >= s.r0 && r <= s.r1 ? ' sel' : ''), 'data-row': r }, String(r + 1));
-        rh.style.top = by(r) - zoneY + 'px'; rh.style.height = rowH(r) + 'px'; rh.style.lineHeight = Math.min(rowH(r), RH) + 'px';
-        if (r > 0 && hidR.has(r - 1)) rh.append(h('button', { type: 'button', class: 'unh t', title: 'Unhide rows', 'aria-label': 'Unhide rows', 'data-unhide': 'row', 'data-at': r }, icon('show', 'ico sm')));
+        rh.style.top = by(r) - zoneY + 'px'; rh.style.height = rowH(r) + 'px'; rh.style.lineHeight = Math.min(rowH(r), RH * Z) + 'px';
+        if (r > 0 && uhR.has(r - 1)) rh.append(h('button', { type: 'button', class: 'unh t', title: 'Unhide rows', 'aria-label': 'Unhide rows', 'data-unhide': 'row', 'data-at': r }, icon('show', 'ico sm')));
         rhf[fi].append(rh);
       }
     }
@@ -286,6 +327,7 @@ export function openSheet(ctx) {
     place($selrect, s.r0, s.c0, s.r1, s.c1);
     const fm = mergeOf(focus.r, focus.c);
     if (fm) place($active, fm[0], fm[1], fm[2], fm[3]); else place($active, focus.r, focus.c, focus.r, focus.c);
+    drawFilterButtons([...fCols, ...sCols], [...fRows, ...sRows]);
     if (editing) placeEditor();
     $fzv.style.display = fc ? 'block' : 'none'; $fzv.style.left = fw - 1 + 'px'; $fzv.style.height = bh + 'px';
     $fzh.style.display = fr ? 'block' : 'none'; $fzh.style.top = fh - 1 + 'px'; $fzh.style.width = bw + 'px';
@@ -329,8 +371,8 @@ export function openSheet(ctx) {
         if (v.d || v.f || p.bg) {
           let sw = w;
           // text runs on into the empty cells beside it (left aligned, not wrapped or clipped), as in other spreadsheets
-          if (v.k === 's' && v.d && (!p.wr || p.wr === 'o') && (!p.ha || p.ha === 'l') && v.d.length * 7.5 * ((p.fs || DEFAULT_FS) / DEFAULT_FS) + 12 > w) {
-            const need = v.d.length * 7.5 * ((p.fs || DEFAULT_FS) / DEFAULT_FS) + 12;
+          if (v.k === 's' && v.d && (!p.wr || p.wr === 'o') && (!p.ha || p.ha === 'l') && v.d.length * 7.5 * Z * ((p.fs || DEFAULT_FS) / DEFAULT_FS) + 12 > w) {
+            const need = v.d.length * 7.5 * Z * ((p.fs || DEFAULT_FS) / DEFAULT_FS) + 12;
             for (let cc = c + 1; cc <= cmax && sw < need; cc++) {
               if (hidC.has(cc)) continue;
               const nv = at(r, cc);
@@ -381,7 +423,7 @@ export function openSheet(ctx) {
     setBox(e, x, y, w, hh);
     if (isColor(p.fc)) e.style.color = p.fc;
     if (isColor(p.bg)) e.style.background = p.bg;
-    if (okSize(p.fs)) e.style.fontSize = (p.fs * 4) / 3 + 'px';
+    if (okSize(p.fs)) e.style.fontSize = (p.fs * 4) / 3 * Z + 'px';
     e.dataset.r = r; e.dataset.c = c;
     return e;
   }
@@ -430,6 +472,14 @@ export function openSheet(ctx) {
     const [cu, cr] = JSON.parse(E().sheetUndoState(id));
     document.getElementById('btn-undo').disabled = !cu;
     document.getElementById('btn-redo').disabled = !cr;
+    routeSync();
+  }
+  /** The address bar follows the tab and the selection (replaceState, debounced in the app). */
+  function routeSync() {
+    const s = sel(), a1 = (r, c) => colName(c) + (r + 1);
+    const range = s.r0 === s.r1 && s.c0 === s.c1 ? a1(s.r0, s.c0) : `${a1(s.r0, s.c0)}:${a1(s.r1, s.c1)}`;
+    ctx.tab = tab; ctx.range = range;
+    ctx.setRoute(tab, range);
   }
 
   // ---- selection and movement ----
@@ -590,26 +640,26 @@ export function openSheet(ctx) {
   }
   function hideSel(axis, hidden) {
     if (editing) commit();
-    const s = sel(), hid = axis === 'row' ? hidR : hidC;
+    const s = sel(), hid = axis === 'row' ? uhR : hidC, vis = axis === 'row' ? hidR : hidC;
     let a = axis === 'row' ? s.r0 : s.c0, b = axis === 'row' ? s.r1 : s.c1;
     if (!hidden) { while (a > 0 && hid.has(a - 1)) a--; while (hid.has(b + 1)) b++; }
     E().sheetHide(id, tab, axis, a, b - a + 1, hidden);
     if (hidden) {
       const lim = axis === 'row' ? size.rows : size.cols;
-      let n = b + 1; while (n < lim && hid.has(n)) n++;
-      if (n >= lim) { n = a - 1; while (n > 0 && hid.has(n)) n--; }
+      let n = b + 1; while (n < lim && vis.has(n)) n++;
+      if (n >= lim) { n = a - 1; while (n > 0 && vis.has(n)) n--; }
       n = Math.max(0, n);
       anchor = focus = axis === 'row' ? { r: n, c: focus.c } : { r: focus.r, c: n };
     }
     changed();
   }
   function unhideRun(axis, at) {
-    const hid = axis === 'row' ? hidR : hidC;
+    const hid = axis === 'row' ? uhR : hidC;
     let a = at - 1; while (a > 0 && hid.has(a - 1)) a--;
     E().sheetHide(id, tab, axis, a, at - a, false);
     changed();
   }
-  const aroundHidden = (axis) => { const s = sel(), hid = axis === 'row' ? hidR : hidC, [a, b] = axis === 'row' ? [s.r0, s.r1] : [s.c0, s.c1]; for (let i = a - 1; i <= b + 1; i++) if (hid.has(i)) return true; return false; };
+  const aroundHidden = (axis) => { const s = sel(), hid = axis === 'row' ? uhR : hidC, [a, b] = axis === 'row' ? [s.r0, s.r1] : [s.c0, s.c1]; for (let i = a - 1; i <= b + 1; i++) if (hid.has(i)) return true; return false; };
   function freezeTo(rows, cols) { if (editing) commit(); E().sheetFreeze(id, tab, rows, cols); changed(); }
   function undoRedo(undo) {
     if (editing) cancel();
@@ -725,7 +775,6 @@ export function openSheet(ctx) {
   }
 
   // ---- context menus (one component, menu.js) ----
-  const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
   const plural = (n, w) => (n === 1 ? `1 ${w}` : `${n} ${w}s`);
   async function copySel(cut) {
     const s = sel();
@@ -790,14 +839,6 @@ export function openSheet(ctx) {
     { id: 'mi-format', label: 'Number format', icon: 'sheet', sub: numberItems() },
     { id: 'mi-merge', label: 'Merge cells', icon: 'merge', sub: mergeItems() },
     clearFmtItem()];
-  const formatItems = () => [
-    { id: 'mi-f-number', label: 'Number', icon: 'sheet', sub: numberItems() },
-    { id: 'mi-f-text', label: 'Text', icon: 'bold', sub: textItems() },
-    { id: 'mi-f-halign', label: 'Horizontal align', icon: 'alignleft', sub: hAlignItems() },
-    { id: 'mi-f-valign', label: 'Vertical align', icon: 'valignmid', sub: vAlignItems() },
-    { id: 'mi-f-wrap', label: 'Wrapping', icon: 'wrap', sub: wrapItems() },
-    { id: 'mi-f-merge', label: 'Merge cells', icon: 'merge', sub: mergeItems() },
-    '-', clearFmtItem()];
   const viewItems = () => {
     const s = sel(), f = size.fr, c = size.fc;
     return [
@@ -819,8 +860,14 @@ export function openSheet(ctx) {
       { id: 'mi-unhide-rows', label: 'Unhide rows', icon: 'show', disabled: !aroundHidden('row'), run: () => hideSel('row', false) },
       { id: 'mi-unhide-cols', label: 'Unhide columns', icon: 'show', disabled: !aroundHidden('col'), run: () => hideSel('col', false) },
       { id: 'mi-unhide-all-rows', label: 'Unhide all rows', icon: 'show', run: () => { if (editing) commit(); E().sheetHide(id, tab, 'row', 0, size.rows, false); changed(); } },
-      { id: 'mi-unhide-all-cols', label: 'Unhide all columns', icon: 'show', run: () => { if (editing) commit(); E().sheetHide(id, tab, 'col', 0, size.cols, false); changed(); } }];
+      { id: 'mi-unhide-all-cols', label: 'Unhide all columns', icon: 'show', run: () => { if (editing) commit(); E().sheetHide(id, tab, 'col', 0, size.cols, false); changed(); } },
+      '-',
+      { id: 'mi-zoom', label: `Zoom (${zoom}%)`, icon: 'zoom', sub: zoomItems() }];
   };
+  const zoomItems = () => [
+    { id: 'mi-zoom-in', label: 'Zoom in', hint: mod + 'wheel up', run: () => setZoom(zoom + 10) },
+    { id: 'mi-zoom-out', label: 'Zoom out', hint: mod + 'wheel down', run: () => setZoom(zoom - 10) },
+    '-', ...[50, 75, 90, 100, 125, 150, 200].map((n) => ({ id: 'mi-zoom-' + n, label: tick(zoom === n, n + '%'), run: () => setZoom(n) }))];
   const lineItems = (axis, which = 'both') => {
     const s = sel(), n = axis === 'row' ? s.r1 - s.r0 + 1 : s.c1 - s.c0 + 1, w = plural(n, axis === 'row' ? 'row' : 'column');
     const [before, after] = axis === 'row' ? ['above', 'below'] : ['left', 'right'];
@@ -850,13 +897,337 @@ export function openSheet(ctx) {
     ...(t ? [{ id: 'mi-tab-rename', label: 'Rename', icon: 'edit', hint: 'Double-click', run: () => { const b = $tabs.querySelector(`.tab[data-tab="${CSS.escape(t.id)}"]`); if (b) renameTab(t, b); } }] : []),
     { id: 'mi-tab-add', label: 'Add tab', icon: 'plus', run: addTab },
     ...(t ? [{ id: 'mi-tab-del', label: 'Delete tab', icon: 'trash', danger: true, disabled: tabs.length < 2, run: () => { if (confirm(`Delete tab ${t.name}?`)) { E().sheetDeleteTab(id, t.id); changed(); } } }] : [])];
-  const fileItems = () => [
+
+  // ---- the menu bar: File, Edit, View, Insert, Format, Data, Tools, Scripts, Help (data, so more can be added) ----
+  const lineOnly = (axis, from, to) => lineItems(axis).slice(from, to);
+  const fileMenu = () => [
+    { id: 'mi-new', label: 'New spreadsheet', icon: 'sheet', run: () => ctx.newSheet() },
+    { id: 'mi-rename', label: 'Rename', icon: 'edit', run: () => startTitleEdit() },
+    '-',
     { id: 'mi-csv-import', label: 'Import CSV as a new tab', icon: 'upload', run: () => csvInput.click() },
-    { id: 'btn-csv-export', label: 'Export this tab as CSV', icon: 'download', run: exportCsv },
-    ...(E().hasXlsx() ? ['-',
-      { id: 'mi-xlsx-import', label: 'Import xlsx', icon: 'upload', run: () => xlsxInput.click() },
-      { id: 'btn-xlsx-export', label: 'Export all tabs as xlsx', icon: 'download', run: exportXlsx }] : []),
-    '-', { id: 'btn-rows-more', label: `Add ${MORE} rows`, icon: 'plus', run: () => { E().sheetEnsureSize(id, tab, size.rows + MORE, size.cols); changed(); } }];
+    ...(E().hasXlsx() ? [{ id: 'mi-xlsx-import', label: 'Import xlsx', icon: 'upload', run: () => xlsxInput.click() }] : []),
+    '-',
+    ...(E().hasXlsx() ? [{ id: 'btn-xlsx-export', label: 'Download all tabs as xlsx', icon: 'download', run: exportXlsx }] : []),
+    { id: 'btn-csv-export', label: 'Download this tab as CSV', icon: 'download', run: exportCsv }];
+  const editMenu = () => {
+    const [cu, cr] = JSON.parse(E().sheetUndoState(id)), s = sel();
+    return [
+      { id: 'mi-undo', label: 'Undo', icon: 'undo', hint: mod + 'Z', disabled: !cu, run: () => undoRedo(true) },
+      { id: 'mi-redo', label: 'Redo', icon: 'redo', hint: mod + 'Y', disabled: !cr, run: () => undoRedo(false) },
+      '-', ...editItems(),
+      { id: 'mi-selectall', label: 'Select all', hint: mod + 'A', run: selectAll },
+      '-', clearItem(), ...fillItems(), ...lineOnly('row', 2, 3), ...lineOnly('col', 2, 3),
+      '-', { id: 'mi-find', label: 'Find', icon: 'search', hint: mod + 'F', run: () => openFind(false) },
+      { id: 'mi-replace', label: 'Find and replace', icon: 'search', hint: mod + 'H', run: () => openFind(true) }].filter(Boolean);
+  };
+  const insertMenu = () => [
+    ...lineOnly('row', 0, 2), ...lineOnly('col', 0, 2), '-',
+    { id: 'mi-tab-add', label: 'New sheet tab', icon: 'plus', run: addTab },
+    { id: 'btn-rows-more', label: `Add ${MORE} more rows`, icon: 'plus', run: () => { E().sheetEnsureSize(id, tab, size.rows + MORE, size.cols); changed(); } }];
+  const fontSizeItems = () => { const cur = (cell(focus.r, focus.c).p || {}).fs || DEFAULT_FS; return FONT_SIZES.map((n) => ({ id: 'mi-fs-' + n, label: tick(cur === n, String(n)), run: () => applyFormat('set:fs:' + n) })); };
+  const formatMenu = () => [
+    { id: 'mi-f-number', label: 'Number', icon: 'sheet', sub: numberItems() },
+    { id: 'mi-f-text', label: 'Text', icon: 'bold', sub: textItems() },
+    { id: 'mi-f-fontsize', label: 'Font size', icon: 'textcolor', sub: fontSizeItems() },
+    '-',
+    { id: 'mi-f-halign', label: 'Horizontal align', icon: 'alignleft', sub: hAlignItems() },
+    { id: 'mi-f-valign', label: 'Vertical align', icon: 'valignmid', sub: vAlignItems() },
+    { id: 'mi-f-wrap', label: 'Wrapping', icon: 'wrap', sub: wrapItems() },
+    '-',
+    { id: 'mi-f-merge', label: 'Merge cells', icon: 'merge', sub: mergeItems() },
+    { id: 'mi-f-borders', label: 'Borders...', icon: 'borders', run: () => bordersPanel(document.getElementById('menu-format') || document.getElementById('btn-borders')) },
+    '-', clearFmtItem()];
+  const dataMenu = () => {
+    const x = colName(focus.c);
+    return [
+      { id: 'mi-sort-az', label: `Sort sheet by column ${x}, A to Z`, icon: 'sort', run: () => sortSheet(true) },
+      { id: 'mi-sort-za', label: `Sort sheet by column ${x}, Z to A`, icon: 'sort', run: () => sortSheet(false) },
+      { id: 'mi-sort-range', label: 'Sort range...', icon: 'sort', run: sortDialog },
+      '-',
+      size.flt
+        ? { id: 'mi-filter-remove', label: 'Remove filter', icon: 'filter', run: () => { E().sheetFilterClear(id, tab); changed(); } }
+        : { id: 'mi-filter-create', label: 'Create a filter', icon: 'filter', run: createFilter }];
+  };
+  const helpMenu = () => [
+    { id: 'mi-shortcuts', label: 'Keyboard shortcuts', icon: 'help', hint: mod + '/', run: shortcutsDialog },
+    { id: 'mi-about', label: 'About Evolve Grid', icon: 'sheet', run: aboutDialog }];
+  const api = { id, tab: () => tab, sel: () => sel(), say, engine: E, changed: (o) => changed(o) };
+  const BASE_MENUS = [
+    { id: 'file', label: 'File', items: fileMenu }, { id: 'edit', label: 'Edit', items: editMenu }, { id: 'view', label: 'View', items: viewItems },
+    { id: 'insert', label: 'Insert', items: insertMenu }, { id: 'format', label: 'Format', items: formatMenu }, { id: 'data', label: 'Data', items: dataMenu },
+    { id: 'tools', label: 'Tools', items: () => [] }, // nothing real to put here yet: left out of the bar until there is
+    { id: 'scripts', label: 'Scripts', items: () => [] }, { id: 'help', label: 'Help', items: helpMenu }];
+  function menuDefs() {
+    const list = BASE_MENUS.map((m) => EXTRA_MENUS.find((x) => x.id === m.id) || m).map((m) => ({ id: m.id, label: m.label, items: () => m.items(api) }));
+    for (const x of EXTRA_MENUS) {
+      if (BASE_MENUS.some((m) => m.id === x.id)) continue;
+      const at = list.findIndex((m) => m.id === (x.after || 'tools'));
+      list.splice(at < 0 ? list.length : at + 1, 0, { id: x.id, label: x.label, items: () => x.items(api) });
+    }
+    return list;
+  }
+
+  // ---- file name: click to rename in place ----
+  function startTitleEdit() {
+    if (titleEditing) return;
+    titleEditing = true;
+    const input = h('input', { type: 'text', id: 'sheet-title-input', class: 'sheet-title', value: ctx.name, 'aria-label': 'Spreadsheet name', autocomplete: 'off', maxlength: '255' });
+    let done = false;
+    const finish = guard(async (ok) => {
+      if (done) return; done = true;
+      const v = input.value.trim();
+      input.replaceWith($title); titleEditing = false;
+      if (ok && v && v !== ctx.name) {
+        try { ctx.name = await ctx.rename(v); say('Renamed.'); document.title = `${ctx.name} - Evolve Grid`; }
+        catch (e) { say(/invalid name/.test(String(e.message || e)) ? 'That name is not allowed: use 1 to 255 characters and no slash.' : String(e.message || e), true); }
+      }
+      $title.textContent = ctx.name;
+      if (alive) $grid.focus();
+    });
+    input.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); finish(true); } else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } };
+    input.onblur = () => finish(true);
+    $title.replaceWith(input);
+    input.focus(); input.select();
+  }
+
+  // ---- zoom: 50% to 200%, a view setting kept on this device only ----
+  function setZoom(pct) {
+    const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(pct / 5) * 5));
+    if (next === zoom) return;
+    if (editing) commit();
+    const k = next / zoom;
+    zoom = next; Z = zoom / 100; HW = HW0 * Z; HH = HH0 * Z;
+    localStorage.setItem(ZOOM_KEY, String(zoom));
+    $grid.style.setProperty('--z', String(Z));
+    relayout();
+    $grid.scrollLeft *= k; $grid.scrollTop *= k;
+    renderAll();
+  }
+  $grid.style.setProperty('--z', String(Z));
+  $grid.addEventListener('wheel', (ev) => {
+    if (!(ev.ctrlKey || ev.metaKey)) return;
+    ev.preventDefault();
+    setZoom(zoom + (ev.deltaY < 0 ? 10 : -10));
+  }, { passive: false });
+
+  // ---- sort ----
+  const usedArea = () => JSON.parse(E().sheetUsed(id, tab));
+  function doSort(r0, c0, r1, c1, key, asc, header) {
+    if (editing) commit();
+    const moved = E().sheetSort(id, tab, r0, c0, r1, c1, key, asc, header);
+    changed();
+    say(moved ? `Sorted ${plural(moved, 'row')} moved.` : 'Already in that order.');
+  }
+  /** Sort sheet by the column of the cursor; frozen rows are the header and stay put (as in other spreadsheets). */
+  function sortSheet(asc) {
+    const [nr, nc] = usedArea();
+    if (!nr) { say('There is nothing to sort.', true); return; }
+    if (size.fr >= nr) { say('Unfreeze the rows first: every row with data is frozen.', true); return; }
+    if (focus.c >= nc) { say(`Column ${colName(focus.c)} has no data: click a column with data.`, true); return; }
+    doSort(size.fr, 0, nr - 1, nc - 1, focus.c, asc, false);
+  }
+  function sortDialog() {
+    const s = sel(), [nr, nc] = usedArea();
+    const single = s.r0 === s.r1 && s.c0 === s.c1;
+    const [r0, c0, r1, c1] = single ? [0, 0, Math.max(0, nr - 1), Math.max(0, nc - 1)] : [s.r0, s.c0, s.r1, s.c1];
+    const key = h('select', { id: 'sort-col', 'aria-label': 'Sort by column' });
+    const hdr = h('input', { type: 'checkbox', id: 'sort-header' });
+    hdr.checked = size.fr > 0 && r0 === 0;
+    const fill = () => {
+      const head = hdr.checked ? JSON.parse(E().sheetView(id, tab, r0, r0 + 1, c0, c1 + 1))[0] || [] : [];
+      key.replaceChildren(...Array.from({ length: c1 - c0 + 1 }, (_, i) => h('option', { value: String(c0 + i) }, `Column ${colName(c0 + i)}` + (head[i] && head[i].d ? ` - ${head[i].d.slice(0, 40)}` : ''))));
+      key.value = String(focus.c >= c0 && focus.c <= c1 ? focus.c : c0);
+    };
+    hdr.onchange = fill; fill();
+    const dir = (v, label, on) => h('label', {}, h('input', { type: 'radio', name: 'sort-dir', id: 'sort-' + v, value: v, checked: on }), label);
+    const body = h('div', {},
+      h('p', { class: 'muted' }, `Range ${colName(c0)}${r0 + 1}:${colName(c1)}${r1 + 1}. Cells move with their formats; blank cells go last.`),
+      h('div', { class: 'row' }, h('label', {}, hdr, 'Data has a header row')),
+      h('div', { class: 'row' }, h('label', { for: 'sort-col' }, 'Sort by'), key),
+      h('div', { class: 'row' }, dir('az', 'A to Z', true), dir('za', 'Z to A', false)));
+    modal('Sort range', body, [{ label: 'Cancel' }, { id: 'sort-go', label: 'Sort', primary: true, run: () => { guard(() => doSort(r0, c0, r1, c1, Number(key.value), body.querySelector('#sort-az').checked, hdr.checked))(); } }], { id: 'sort-dialog' });
+  }
+
+  // ---- filter: per-column conditions on a header row. It hides rows in the view only, and it syncs with the sheet. ----
+  function createFilter() {
+    const s = sel();
+    let hdr = s.r0, a = s.c0, b = s.c1;
+    if (s.r0 === s.r1 && s.c0 === s.c1) { const g = JSON.parse(E().sheetRegion(id, tab, focus.r, focus.c)); hdr = g[0]; a = g[1]; b = g[3]; }
+    E().sheetFilterSet(id, tab, hdr, a, b);
+    changed();
+  }
+  const COND_KINDS = [['', 'None'], ['em', 'Is empty'], ['nm', 'Is not empty'], ['ct', 'Text contains'], ['nc', 'Text does not contain'], ['bw', 'Text starts with'], ['ew', 'Text ends with'], ['eq', 'Text is exactly']];
+  function filterPanel(col, anchorEl) {
+    const info = JSON.parse(E().sheetFilterInfo(id, tab));
+    if (!info) return;
+    const cur = (info.conds.find((x) => x[0] === col) || [0, ''])[1];
+    const [vals, more] = JSON.parse(E().sheetFilterValues(id, tab, col));
+    let picked = null;
+    if (cur.startsWith('in:')) { try { picked = new Set(JSON.parse(cur.slice(3))); } catch { picked = null; } }
+    const kind = h('select', { id: 'flt-kind', 'aria-label': 'Filter by condition' }, COND_KINDS.map(([v, l]) => h('option', { value: v }, l)));
+    const text = h('input', { type: 'text', id: 'flt-text', 'aria-label': 'Condition text', autocomplete: 'off' });
+    const k0 = cur.split(':')[0];
+    if (cur && k0 !== 'in') { kind.value = k0; text.value = cur.slice(k0.length + 1); }
+    const boxes = vals.map(([v, n]) => {
+      const cb = h('input', { type: 'checkbox', class: 'flt-val', 'data-v': v });
+      cb.checked = picked ? picked.has(v) : true;
+      return h('label', {}, cb, h('span', { class: 'v' }, v === '' ? '(Blanks)' : v), h('span', { class: 'n' }, String(n)));
+    });
+    const setAll = (on) => { for (const b of list.querySelectorAll('.flt-val')) b.checked = on; };
+    const list = h('div', { class: 'vals', id: 'flt-vals', role: 'group', 'aria-label': 'Values' }, boxes);
+    const apply = guard(() => {
+      let c = '';
+      if (kind.value) c = ['em', 'nm'].includes(kind.value) ? kind.value + ':' : (text.value ? `${kind.value}:${text.value}` : '');
+      else {
+        const all = [...list.querySelectorAll('.flt-val')];
+        const on = all.filter((b) => b.checked).map((b) => b.dataset.v);
+        if (on.length !== all.length || more) c = 'in:' + JSON.stringify(on);
+        if (more && on.length === all.length) c = '';
+      }
+      closePanel();
+      E().sheetFilterCondition(id, tab, col, c);
+      changed();
+    });
+    const sortBy = (asc) => guard(() => { closePanel(); const g = JSON.parse(E().sheetRegion(id, tab, info.range[0], col)); doSort(g[0], info.range[1], g[2], info.range[2], col, asc, true); });
+    const box = h('div', { class: 'filterbox', 'aria-label': `Filter column ${colName(col)}` },
+      h('div', { class: 'row' }, h('button', { type: 'button', id: 'flt-az', onclick: sortBy(true) }, icon('sort'), 'Sort A to Z'), h('button', { type: 'button', id: 'flt-za', onclick: sortBy(false) }, 'Z to A')),
+      h('div', { class: 'row' }, kind, text),
+      h('div', { class: 'row' }, h('strong', {}, 'Values'), h('button', { type: 'button', id: 'flt-all', onclick: () => setAll(true) }, 'Select all'), h('button', { type: 'button', id: 'flt-none', onclick: () => setAll(false) }, 'Clear')),
+      list,
+      more ? h('p', { class: 'muted' }, `Showing the first ${MAX_FILTER_VALUES} values; use a condition for the rest.`) : '',
+      h('div', { class: 'row' }, h('button', { type: 'button', id: 'flt-ok', class: 'primary', onclick: apply }, 'OK'), h('button', { type: 'button', id: 'flt-reset', onclick: guard(() => { closePanel(); E().sheetFilterCondition(id, tab, col, ''); changed(); }) }, 'Show all')));
+    text.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); apply(); } };
+    openPanel(anchorEl, box);
+  }
+  /** The filter buttons in the header row of the filter. */
+  function drawFilterButtons(cols, rows) {
+    $fbtns.replaceChildren();
+    if (!size.flt) return;
+    const [hr, a, b] = size.flt;
+    if (hidR.has(hr) || !rows.includes(hr)) return;
+    const frag = document.createDocumentFragment();
+    for (const c of cols) {
+      if (c < a || c > b) continue;
+      const g = rectOf(hr, c, hr, c);
+      if (g.W < 30 || g.H < 12) continue;
+      const on = size.fcols.includes(c);
+      const bt = h('button', { type: 'button', class: 'fbtn' + (on ? ' on' : ''), 'data-col': c, title: `Filter column ${colName(c)}`, 'aria-label': `Filter column ${colName(c)}`, 'aria-haspopup': 'dialog', onclick: guard((ev) => filterPanel(c, ev.currentTarget)) }, icon('filter', 'ico sm'));
+      bt.style.left = g.L + g.W - 22 + 'px'; bt.style.top = g.T + Math.max(1, (g.H - 18) / 2) + 'px';
+      frag.append(bt);
+    }
+    $fbtns.append(frag);
+  }
+
+  // ---- find and replace ----
+  let findBox = null;
+  function openFind(withReplace) {
+    if (findBox) { (withReplace ? findBox.r : findBox.q).focus(); (withReplace ? findBox.r : findBox.q).select(); return; }
+    closePanel(); closeMenu();
+    const q = h('input', { type: 'text', id: 'find-q', 'aria-label': 'Find', autocomplete: 'off', spellcheck: 'false' });
+    const r = h('input', { type: 'text', id: 'find-r', 'aria-label': 'Replace with', autocomplete: 'off', spellcheck: 'false' });
+    const chk = (idv, label) => h('label', {}, h('input', { type: 'checkbox', id: idv }), label);
+    const scope = h('select', { id: 'find-scope', 'aria-label': 'Search in' }, h('option', { value: 'tab' }, 'This tab'), h('option', { value: 'all' }, 'All tabs'));
+    const count = h('span', { id: 'find-count', class: 'count', role: 'status' });
+    const $ = (sel) => el.querySelector(sel);
+    const opts = () => JSON.stringify({ case: $('#find-case').checked, whole: $('#find-whole').checked, formulas: $('#find-formulas').checked });
+    const scopeTab = () => (scope.value === 'all' ? '' : tab);
+    const note = (t, bad = false) => { count.textContent = t; count.classList.toggle('err', bad); };
+    const search = () => {
+      try { return JSON.parse(E().sheetFind(id, scopeTab(), q.value, opts())); } catch (e) { note(String(e.message || e), true); return null; }
+    };
+    const order = (t, rr, cc) => [tabs.findIndex((x) => x.id === t), rr, cc];
+    const before = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+    function go(hit) {
+      if (editing) commit();
+      if (hit.tab !== tab) { tab = hit.tab; $grid.scrollTop = 0; $grid.scrollLeft = 0; loadSize(); renderAll(); }
+      select(hit.r, hit.c);
+    }
+    /** Moves to the next (or previous) match after the cursor; `inclusive`: a match under the cursor counts. */
+    function step(dir, inclusive = false) {
+      if (!q.value) { note(''); return; }
+      const res = search(); if (!res) return;
+      const n = res.hits.length, more = res.more ? '+' : '';
+      if (!n) { note('No matches'); return; }
+      const here = order(tab, focus.r, focus.c), keyed = res.hits.map((x) => order(x.tab, x.r, x.c));
+      let at;
+      if (dir > 0) { at = keyed.findIndex((k) => (inclusive ? before(k, here) >= 0 : before(k, here) > 0)); if (at < 0) at = 0; }
+      else { at = -1; keyed.forEach((k, i) => { if (before(k, here) < 0) at = i; }); if (at < 0) at = n - 1; }
+      go(res.hits[at]);
+      note(`${at + 1} of ${n}${more}`);
+    }
+    const replace = guard((all) => {
+      if (!q.value) return;
+      if (all) {
+        const out = JSON.parse(E().sheetReplace(id, scopeTab(), q.value, r.value, opts(), '', 0, 0));
+        changed();
+        note(out.replaced ? `Replaced ${out.replaced}` + (out.skipped ? `; ${out.skipped} formula result${out.skipped === 1 ? '' : 's'} left alone` : '') : (out.skipped ? 'Only formula results match: tick "Search within formulas"' : 'No matches'), !out.replaced && out.skipped > 0);
+        return;
+      }
+      const res = search(); if (!res) return;
+      const hit = res.hits.find((x) => x.tab === tab && x.r === focus.r && x.c === focus.c);
+      if (!hit) { step(1, true); return; }
+      const out = JSON.parse(E().sheetReplace(id, scopeTab(), q.value, r.value, opts(), tab, hit.r, hit.c));
+      changed();
+      if (!out.replaced) note(out.skipped ? 'That match is a formula result' : 'Nothing to replace', true);
+      step(1);
+    });
+    let timer = 0;
+    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => guard(step)(1, true), 200); };
+    const close = () => { clearTimeout(timer); el.remove(); findBox = null; document.removeEventListener('keydown', onEsc, true); if (alive) $grid.focus(); };
+    const onEsc = (ev) => { if (ev.key === 'Escape' && el.contains(document.activeElement)) { ev.preventDefault(); ev.stopPropagation(); close(); } };
+    for (const i of [q, r]) i.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (i === q) guard(step)(ev.shiftKey ? -1 : 1); else replace(false); } };
+    const b = (idv, label, fn) => h('button', { type: 'button', id: idv, onclick: guard(fn) }, label);
+    const el = h('div', { id: 'findbox', class: 'findbox', role: 'dialog', 'aria-label': 'Find and replace' },
+      h('div', { class: 'ttl' }, h('span', {}, 'Find and replace'), h('button', { type: 'button', id: 'find-close', class: 'iconbtn', title: 'Close (Esc)', 'aria-label': 'Close', onclick: close }, icon('close'))),
+      h('div', { class: 'row' }, q), h('div', { class: 'row' }, r),
+      h('div', { class: 'row' }, scope),
+      h('div', { class: 'row' }, chk('find-case', 'Match case'), chk('find-whole', 'Match entire cell'), chk('find-formulas', 'Search within formulas')),
+      h('div', { class: 'row' }, b('find-prev', 'Previous', () => step(-1)), b('find-next', 'Next', () => step(1)), count),
+      h('div', { class: 'row' }, b('find-replace', 'Replace', () => replace(false)), b('find-replace-all', 'Replace all', () => replace(true))));
+    for (const x of el.querySelectorAll('input[type=checkbox], select')) x.onchange = () => guard(step)(1, true);
+    document.addEventListener('keydown', onEsc, true);
+    findBox = { el, q, r, close };
+    root.append(el);
+    q.focus();
+    if (withReplace) r.focus();
+  }
+
+  // ---- Share, shortcuts, about ----
+  function copyLink() {
+    const url = ctx.link();
+    const fallback = () => {
+      const t = h('input', { type: 'text', id: 'share-link', value: url, readonly: true, 'aria-label': 'Link to this spreadsheet' });
+      document.querySelector('.sharebox').append(t); t.focus(); t.select();
+      let ok = false; try { ok = document.execCommand('copy'); } catch { ok = false; }
+      say(ok ? 'Link copied.' : 'Copy the selected link.');
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(() => say('Link copied.'), fallback);
+    else fallback();
+  }
+  function sharePanel(anchorEl) {
+    const hasX = E().hasXlsx();
+    const where = ctx.mode === 'local' ? 'opens in this browser' : 'opens on your own devices';
+    const box = h('div', { class: 'sharebox', 'aria-label': 'Share' },
+      h('h3', {}, 'Download a copy'),
+      h('div', { class: 'pair' },
+        hasX ? h('button', { type: 'button', id: 'share-xlsx', onclick: guard(() => { closePanel(); exportXlsx(); }) }, icon('download'), 'Excel (.xlsx)') : '',
+        h('button', { type: 'button', id: 'share-csv', onclick: guard(() => { closePanel(); exportCsv(); }) }, icon('download'), 'CSV (this tab)')),
+      h('h3', {}, 'Your devices'),
+      ctx.mode === 'local'
+        ? h('p', { id: 'share-local-note', class: 'muted' }, 'This spreadsheet is only in this browser. To open it on other devices you need a node: use "Move to a node" in your drive first.')
+        : h('button', { type: 'button', id: 'share-devices', onclick: guard(() => { closePanel(); destroy(); ctx.showDevices(); }) }, icon('devices'), 'Manage your devices'),
+      h('h3', {}, 'Link'),
+      h('button', { type: 'button', id: 'share-copylink', onclick: guard(copyLink) }, icon('link'), `Copy link - ${where}`));
+    openPanel(anchorEl, box);
+  }
+  function shortcutsDialog() {
+    const body = h('div', { class: 'keys-wrap' }, SHORTCUTS.map(([g, rows]) => [h('div', { class: 'shortcut-group' }, g), h('table', { class: 'keys' }, h('tbody', {}, rows.map(([a, k]) => h('tr', {}, h('td', {}, a), h('td', {}, h('kbd', {}, k))))))]));
+    modal('Keyboard shortcuts', body, [{ id: 'keys-close', label: 'Close', primary: true }], { id: 'shortcuts-dialog' });
+  }
+  function aboutDialog() {
+    modal('About Evolve Grid', h('div', {}, h('p', {}, 'Evolve Grid is the spreadsheet in Evolve Drive.'), h('p', { class: 'muted' }, 'Your spreadsheets are encrypted on your own devices before they sync; a node only stores what it cannot read. Open source under the Apache-2.0 licence.')),
+      [{ id: 'about-close', label: 'Close', primary: true }], { id: 'about-dialog' });
+  }
 
   // right-click or long-press: make the thing under the pointer the selection first (as spreadsheets do)
   const menuFor = guard((ev) => {
@@ -945,14 +1316,14 @@ export function openSheet(ctx) {
   function relayout() {
     offs = [0]; roff = [0];
     const custom = new Map(size.rh);
-    for (let i = 0; i < size.cols; i++) offs.push(offs[i] + (hidC.has(i) ? 0 : size.widths[i]));
-    for (let i = 0; i < size.rows; i++) roff.push(roff[i] + (hidR.has(i) ? 0 : (custom.get(i) ?? RH)));
+    for (let i = 0; i < size.cols; i++) offs.push(offs[i] + (hidC.has(i) ? 0 : size.widths[i] * Z));
+    for (let i = 0; i < size.rows; i++) roff.push(roff[i] + (hidR.has(i) ? 0 : (custom.get(i) ?? RH) * Z));
     FW = offs[size.fc]; FH = roff[size.fr];
   }
   function startResize(c, startX) {
     const w0 = size.widths[c];
     let moved = false;
-    const move = (ev) => { moved = true; size.widths[c] = Math.max(24, Math.min(800, w0 + ev.clientX - startX)); relayout(); render(); };
+    const move = (ev) => { moved = true; size.widths[c] = Math.max(24, Math.min(800, w0 + (ev.clientX - startX) / Z)); relayout(); render(); };
     const up = guard(() => {
       document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up);
       if (!moved) return;
@@ -962,10 +1333,10 @@ export function openSheet(ctx) {
     document.addEventListener('mousemove', move); document.addEventListener('mouseup', up);
   }
   function startRowResize(r, startY) {
-    const h0 = rowH(r);
+    const h0 = rowH(r) / Z;
     let moved = false, hNow = h0;
     const move = (ev) => {
-      moved = true; hNow = Math.max(8, Math.min(400, h0 + ev.clientY - startY));
+      moved = true; hNow = Math.max(8, Math.min(400, h0 + (ev.clientY - startY) / Z));
       size.rh = [...size.rh.filter((x) => x[0] !== r), [r, hNow]];
       relayout(); render();
     };
@@ -987,7 +1358,7 @@ export function openSheet(ctx) {
     if (isMenuKey(e)) { e.preventDefault(); const r = $active.getBoundingClientRect(); openMenu(Math.max(r.left, 8) + 8, Math.max(r.bottom, 40), cellMenu(), { returnTo: $grid }); return; }
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
-    const page = Math.max(1, Math.floor(($grid.clientHeight - HH) / RH) - 1);
+    const page = Math.max(1, Math.floor(($grid.clientHeight - HH) / (RH * Z)) - 1);
     const arrows = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
     if (arrows[e.key]) {
       e.preventDefault();
@@ -1002,6 +1373,7 @@ export function openSheet(ctx) {
     else if (e.key === 'PageUp') { e.preventDefault(); select(focus.r - page, focus.c, e.shiftKey); }
     else if (e.key === 'Home') { e.preventDefault(); select(mod ? 0 : focus.r, 0, e.shiftKey); }
     else if (e.key === 'End') { e.preventDefault(); select(mod ? size.rows - 1 : focus.r, size.cols - 1, e.shiftKey); }
+    else if (mod && key === '/') { e.preventDefault(); shortcutsDialog(); }
     else if (mod && e.shiftKey && key === 'x') { e.preventDefault(); applyFormat('toggle:s'); }
     else if (mod && e.shiftKey && key === 'l') { e.preventDefault(); applyFormat('set:ha:l'); }
     else if (mod && e.shiftKey && key === 'e') { e.preventDefault(); applyFormat('set:ha:c'); }
@@ -1050,10 +1422,21 @@ export function openSheet(ctx) {
   document.addEventListener('cut', onCut);
   document.addEventListener('paste', onPaste);
 
+  // Find and replace work wherever the focus is on this screen (and replace the browser's own find)
+  const onDocKey = (e) => {
+    if (!alive || !(e.ctrlKey || e.metaKey) || e.altKey || document.querySelector('.shade')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'f' || k === 'h') { e.preventDefault(); guard(openFind)(k === 'h'); }
+  };
+  document.addEventListener('keydown', onDocKey);
+
   function destroy() {
     alive = false;
-    frame = 0;
+    document.removeEventListener('keydown', onDocKey);
+    if (findBox) findBox.close();
+    document.title = 'Evolve Drive';
     clearTimeout(syncTimer);
+    frame = 0;
     closePanel();
     document.removeEventListener('mousemove', onMove);
     document.removeEventListener('mouseup', onUp);
@@ -1066,11 +1449,28 @@ export function openSheet(ctx) {
 
   // ---- start ----
   document.body.classList.add('wide');
+  document.title = `${ctx.name} - Evolve Grid`;
   ctx.mount(root);
-  guard(() => { loadTabs(); loadSize(); renderAll(); $grid.focus(); })();
+  guard(() => {
+    loadTabs();
+    // a link can name the tab and the selection (ids and cell names only, checked before use)
+    const want = ctx.initial && ctx.initial.tab;
+    if (want && tabs.some((t) => t.id === want)) tab = want;
+    loadSize();
+    const rg = parseRange(ctx.initial && ctx.initial.range);
+    if (rg) { anchor = { r: clampR(rg.r0), c: clampC(rg.c0) }; focus = { r: clampR(rg.r1), c: clampC(rg.c1) }; }
+    renderAll();
+    if (rg) { reveal(focus.r, focus.c); render(); }
+    $menubar.refresh(menuDefs());
+    $grid.focus();
+  })();
   return {
     destroy,
     /** called after every sync: redraw if another device changed this sheet */
-    refresh: guard(() => { if (E().sheetChanged(id)) { loadTabs(); loadSize(); renderAll(); } }),
+    refresh: guard(() => {
+      const n = ctx.currentName ? ctx.currentName() : ctx.name;
+      if (n !== ctx.name && !titleEditing) { ctx.name = n; $title.textContent = n; document.title = `${n} - Evolve Grid`; }
+      if (E().sheetChanged(id)) { loadTabs(); loadSize(); renderAll(); }
+    }),
   };
 }
