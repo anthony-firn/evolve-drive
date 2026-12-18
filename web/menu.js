@@ -20,7 +20,7 @@ const ICONS = {
   alignleft: 'M4 6h16M4 10h10M4 14h16M4 18h10', aligncenter: 'M4 6h16M7 10h10M4 14h16M7 18h10', alignright: 'M4 6h16M10 10h10M4 14h16M10 18h10',
   valigntop: 'M4 4h16M12 20V8m-4 4 4-4 4 4', valignmid: 'M4 12h16M12 4v4m-3-2 3 2 3-2M12 20v-4m-3 2 3-2 3 2', valignbottom: 'M4 20h16M12 4v12m-4-4 4 4 4-4',
   wrap: 'M4 6h16M4 12h13a3 3 0 0 1 0 6h-4m2-2-2 2 2 2M4 18h5', paint: 'M6 4h10v5H6zM16 6.5h2.5v5H11v3M9.5 14.5h3V21h-3z',
-  clearfmt: 'M6 5h12M12 5l-2 14M9 19h6M4 4l16 16', decless: 'M3 17h.01M7 8l-3 3 3 3M4 11h5M13 7h3a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2h-3zM18 17h.01', decmore: 'M3 17h.01M6 8h3a1.8 1.8 0 0 1 2 2v2a2 2 0 0 1-2 2H6zM14 11h5m-2-3 3 3-3 3M10 17h.01M14 17h.01',
+  clearfmt: 'M6 5h12M12 5l-2 14M9 19h6M4 4l16 16', decless: 'M8 11h.01M15 2a3 4.5 0 0 1 0 9a3 4.5 0 0 1 0-9zM20 18H5m3-3-3 3 3 3', decmore: 'M3 11h.01M9 2a2.6 4.5 0 0 1 0 9a2.6 4.5 0 0 1 0-9zM17 2a2.6 4.5 0 0 1 0 9a2.6 4.5 0 0 1 0-9zM4 18h15m-3-3 3 3-3 3',
   down: 'm6 9 6 6 6-6', gridlines: 'M4 4h16v16H4zM4 9h16M4 15h16M9 4v16M15 4v16',
   hide: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM4 4l16 16', show: 'M3 12s3.5-6 9-6 9 6 9 6-3.5 6-9 6-9-6-9-6zM12 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4',
   freeze: 'M4 4h16v16H4zM4 9h16M9 4v16',
