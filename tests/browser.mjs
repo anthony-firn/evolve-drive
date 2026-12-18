@@ -1214,6 +1214,7 @@ try {
     await waitCell(A, 0, 2, '3'); await waitCell(A, 1, 2, '7'); await waitCell(A, 2, 2, '11');
     await A.waitFor('document.getElementById("script-log").textContent.includes("summed 3 rows") && document.getElementById("script-log").textContent.includes("Execution completed")', 'log');
     assert.match(await A.text('#script-state'), /3 cells written/);
+    await A.waitFor('document.getElementById("status").textContent === ""', 'earlier toast gone', 15000);
     if (shots) await A.shot(join(shots, 'sheet-scripts.png'));
     assert.ok(net.some((u) => u.includes('script-worker.js')) && net.some((u) => u.includes('evolve_drive_script_bg.wasm')), `the engine loaded once Scripts ran: ${net.filter((u) => /script/.test(u)).join(' ')}`);
     await A.click('#script-close'); await A.waitFor('!document.getElementById("scripts-dialog")', 'editor closed');
