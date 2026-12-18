@@ -380,6 +380,12 @@ impl Engine {
         Ok(json(&js(js(self.d.sheet(id))?.replace(opt(Some(tab.to_string())).as_deref(), query, with, &o, only))?))
     }
 
+    /// `[rows, columns]` of the used area: one past the last cell with content.
+    #[wasm_bindgen(js_name = sheetUsed)]
+    pub fn sheet_used(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
+        let (r, c) = js(js(self.d.sheet(id))?.used(tab))?;
+        Ok(json(&[r, c]))
+    }
     #[wasm_bindgen(js_name = sheetExportCsv)]
     pub fn sheet_export_csv(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
         js(js(self.d.sheet(id))?.export_csv(tab))
