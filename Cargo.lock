@@ -1016,6 +1016,7 @@ name = "evolve-drive-script"
 version = "0.1.0"
 dependencies = [
  "boa_engine",
+ "getrandom 0.4.4",
  "serde_json",
  "wasm-bindgen",
 ]

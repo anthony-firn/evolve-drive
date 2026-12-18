@@ -12,11 +12,11 @@ limit=""
 if command -v systemd-run >/dev/null 2>&1; then limit="systemd-run --user --scope -q -p MemoryMax=3G nice -n 15"; fi
 stamp="$(date +%Y%m%d-%H%M%S)-$$"
 
-# build_pkg <cargo package> <wasm file stem> <web directory> [cargo features]: build, bind, optimize, swap in.
+# build_pkg <cargo package> <wasm file stem> <web directory> [cargo features] [rustflags]: build, bind, optimize, swap in.
 build_pkg() {
-  pkg="$1"; stem="$2"; out="$3"; feats="${4-}"
+  pkg="$1"; stem="$2"; out="$3"; feats="${4-}"; flags="${5-}"
   if [ -n "$feats" ]; then set -- --features "$feats"; else set --; fi
-  $limit cargo build -p "$pkg" --profile wasm --target wasm32-unknown-unknown "$@"
+  RUSTFLAGS="$flags" $limit cargo build -p "$pkg" --profile wasm --target wasm32-unknown-unknown "$@"
   new="target/$out-new-$stamp"
   wasm-bindgen --target web --out-dir "$new" --out-name "$stem" "target/wasm32-unknown-unknown/wasm/$stem.wasm"
   ls -l "target/wasm32-unknown-unknown/wasm/$stem.wasm" "$new/${stem}_bg.wasm"
@@ -30,4 +30,4 @@ build_pkg() {
   mv "$new" "web/$out"
 }
 build_pkg evolve-drive-wasm evolve_drive_wasm pkg "${FEATURES-xlsx}"
-build_pkg evolve-drive-script evolve_drive_script script-pkg
+build_pkg evolve-drive-script evolve_drive_script script-pkg "" '--cfg getrandom_backend="wasm_js"'
