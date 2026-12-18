@@ -762,7 +762,7 @@ try {
 
   // --- every menu opens, with the menu bar roles and keyboard handling; Tools and Scripts stay out until they have items
   assert.ok(await A.eval('document.querySelector(".menubar").getAttribute("role") === "menubar" && !document.getElementById("menu-tools") && !!document.getElementById("menu-scripts")'));
-  assert.deepEqual(await A.eval('[...document.querySelectorAll(".menubar .mb")].map((b) => b.textContent)'), ['File', 'Edit', 'View', 'Insert', 'Format', 'Data', 'Help']);
+  assert.deepEqual(await A.eval('[...document.querySelectorAll(".menubar .mb")].map((b) => b.textContent)'), ['File', 'Edit', 'View', 'Insert', 'Format', 'Data', 'Scripts', 'Help']);
   for (const m of ['file', 'edit', 'view', 'insert', 'format', 'data', 'help']) {
     await A.click('#menu-' + m); await menuOpen(A);
     assert.ok(await A.eval(`document.querySelector('.menu').getAttribute('role') === 'menu' && document.querySelectorAll('.menu [role=menuitem]').length >= 2 && document.getElementById('menu-${m}').getAttribute('aria-expanded') === 'true'`), m);
