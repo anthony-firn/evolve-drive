@@ -235,6 +235,32 @@ each sheet of the file as a new tab and keeps formulas, including references bet
 or write (charts, pivot tables, macros, styles beyond its own set) is dropped. Tested in Rust (`xlsx_round_trip`) and
 in the browser test.
 
+### Scripts (Google Apps Script compatible)
+
+Scripts are bound to a spreadsheet like a container-bound Apps Script project. They live in the sheet's own Loro
+document (root map `scripts`, file name to source: at most 20 files of 256 KB, validated on every read) and so sync
+encrypted with it. Script edits carry the commit origin `script:` and are excluded from the sheet's undo stack.
+xlsx and CSV import and export ignore scripts.
+
+- Engine: Boa (`crates/script`, MIT OR Unlicense), a pure Rust JavaScript engine, without its Temporal and Intl
+  features (no ICU data). It is its own wasm (`web/script-pkg`), fetched only when Scripts is opened or run, and runs in
+  a dedicated module Web Worker (`web/script-worker.js`). Linear memory is capped at 512 MB (`build.rs`); loops stop
+  after 20 million iterations each and calls after 400 levels; the page ends a run after 30 s or on Stop with
+  `worker.terminate()`. The engine has no native functions at all: no network, DOM, storage or keys; Date and
+  Math.random come from the host (the page passes the time and a seed).
+- Reads: the worker gets only a JSON snapshot of every tab's used cells (values and formulas, at most 300,000 cells, the
+  same cap as a format command) and the script text.
+- Writes: recorded by the API (`crates/script/src/prelude.js`) with an overlay, so reads after writes see them, and
+  returned as a list of operations (new tabs, blocks of cell inputs). `SheetDoc::apply_script_ops` validates the list
+  again (known tabs, sheet limits, at most 300,000 cells, 50,000 blocks, 20 new tabs) and applies it all or nothing as
+  ONE undo step (a Loro undo group). A run that errors or is stopped applies nothing. A script never runs by itself.
+- Content-Security-Policy: `new Worker(url)` is a Trusted Types sink, so `trusted-types 'none'` had to become
+  `trusted-types evolve-script-worker`: one policy, created in `web/scripts.js`, that only accepts the URL of
+  `script-worker.js`. Nothing else in the policy changed; the worker needs only the existing `worker-src 'self'` and
+  `'wasm-unsafe-eval'`. A static host (the public site) must send the same two words in its header.
+- Not yet: triggers (`onOpen`, `onEdit`), custom functions (`=MYFUNC()`), custom menus (`SpreadsheetApp.getUi()`),
+  formatting calls, `Utilities`, and every Google service (they throw "not available in Evolve Grid").
+
 ### Size
 
 Measured on the shipped page's wasm (core, tree CRDT, IronCalc, xlsx), all after `wasm-bindgen` and `wasm-opt -Oz`:
