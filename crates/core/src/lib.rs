@@ -7,6 +7,8 @@ pub mod drive;
 pub mod error;
 pub mod files;
 pub mod format;
+pub mod formula;
+mod formula_names;
 pub mod keys;
 pub mod pair;
 pub mod sheet;

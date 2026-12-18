@@ -15,6 +15,18 @@ fn opt(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
+/// Tokens of a formula for syntax highlighting (JSON, see core::formula). Never throws.
+#[wasm_bindgen(js_name = formulaTokens)]
+pub fn formula_tokens(text: &str) -> String {
+    core::formula::tokens_json(text)
+}
+
+/// Every function name the formula engine supports (JSON array, upper case, sorted).
+#[wasm_bindgen(js_name = formulaFunctions)]
+pub fn formula_functions() -> String {
+    core::formula::function_names_json()
+}
+
 #[wasm_bindgen]
 pub struct Engine {
     d: core::Drive,
