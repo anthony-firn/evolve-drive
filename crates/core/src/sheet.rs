@@ -29,6 +29,9 @@ use loro::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
+mod scripts;
+pub use scripts::*;
+
 pub const DEFAULT_ROWS: usize = 1000;
 pub const DEFAULT_COLS: usize = 26;
 pub const MAX_ROWS: usize = 100_000;
@@ -1006,6 +1009,7 @@ impl SheetDoc {
         let mut undo = UndoManager::new(&doc);
         undo.set_merge_interval(0);
         undo.set_max_undo_steps(200);
+        undo.add_exclude_origin_prefix("script:");
         SheetDoc { doc, undo, acked: 0, inflight: 0, layout: None, calc: None, changed: false, fmts: HashMap::new(), gen: 1, warnings: Vec::new() }
     }
 

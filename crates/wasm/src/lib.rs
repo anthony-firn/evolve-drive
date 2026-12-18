@@ -398,6 +398,35 @@ impl Engine {
         let (r, c) = js(js(self.d.sheet(id))?.used(tab))?;
         Ok(json(&[r, c]))
     }
+
+    // ---- scripts bound to a sheet (see core/src/sheet/scripts.rs; the engine itself is the separate script wasm) ----
+    /// JSON `[{name, source}]`: the valid script files, by name.
+    #[wasm_bindgen(js_name = sheetScripts)]
+    pub fn sheet_scripts(&mut self, id: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.sheet(id))?.scripts()))
+    }
+    #[wasm_bindgen(js_name = sheetScriptSet)]
+    pub fn sheet_script_set(&mut self, id: &str, name: &str, source: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.script_set(name, source))
+    }
+    #[wasm_bindgen(js_name = sheetScriptDelete)]
+    pub fn sheet_script_delete(&mut self, id: &str, name: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.script_delete(name))
+    }
+    #[wasm_bindgen(js_name = sheetScriptRename)]
+    pub fn sheet_script_rename(&mut self, id: &str, old: &str, new: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.script_rename(old, new))
+    }
+    /// What a script may read: JSON of every tab's used cells (capped). `active_tab` is the tab id on screen.
+    #[wasm_bindgen(js_name = sheetScriptSnapshot)]
+    pub fn sheet_script_snapshot(&mut self, id: &str, active_tab: &str) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.script_snapshot(active_tab))
+    }
+    /// Applies a finished script run's operations as one undo step. Returns `{cells, tabs}`.
+    #[wasm_bindgen(js_name = sheetApplyScript)]
+    pub fn sheet_apply_script(&mut self, id: &str, ops_json: &str) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.apply_script_ops(ops_json))
+    }
     #[wasm_bindgen(js_name = sheetExportCsv)]
     pub fn sheet_export_csv(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
         js(js(self.d.sheet(id))?.export_csv(tab))
