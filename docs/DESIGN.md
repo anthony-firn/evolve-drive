@@ -102,6 +102,81 @@ it would leave the node holding the copy under the old passphrase.
 - The Rust client (`crates/node/src/client.rs`) has the same calls (`fetch_keyring_versioned`, `replace_keyring`); no
   command uses them yet.
 
+## Root slots (Evolve account records)
+
+Off by default. Only a node started with `--roots` serves them; without it every `/v1/roots/...` path answers exactly as
+any unknown path does (the app folder, or a plain 404). They hold the sealed root records of the Evolve account
+(a separate project, spec section 4.4): one record per slot, named by its record id `rid` (32 lowercase hex
+characters). The node never receives anything that opens a record.
+
+Routes. Each checks in the order given, so a request without a valid token (for a claim: without the setup code or a
+device signature) learns nothing about the body checks. Errors are `{"error":"<text>"}` with the texts quoted here.
+
+- `POST /v1/roots/<rid>/claim`, body exactly `{"token_sha256":"<64 lowercase hex>"}`, byte for byte (no spaces, no
+  other key). Rate; then who claims: when any `x-evd-` request header is present, a device of an account on this node
+  (the signed-request check every signed route uses: 400, 401 or 403 as there, and a signature already used is 409
+  `replayed request`; a body the route did not read whole cannot be checked and is 401 `bad signature`); otherwise the
+  setup code in `x-evd-setup`, compared as registration compares it (spaces and dashes removed, letters uppercased,
+  BLAKE3 of both), 403 `wrong setup code` (also when the node has no setup code). Then the rid and the body, 400
+  `bad claim`; a slot for the rid, 409 `slot exists`; the owner's count, 409 `slot limit`; then 200 `{"ok":true}`, an
+  empty slot holding the hash.
+- `PUT /v1/roots/<rid>` with `x-evr-token`, body the envelope. Rate; rid and token, 404 `not found`; size, 413
+  `too large` over 65,536 bytes (the route reads no more than that); the envelope's form, 400 `bad envelope`; its `rid`
+  equal to the path, 400 `rid mismatch`; its `version` greater than the stored one (any version in an empty slot), 409
+  `version must increase` for an equal or lower one; then 200 `{"ok":true}`. The version check and the write happen
+  under a lock, so of two PUTs with one version exactly one is stored.
+- `GET /v1/roots/<rid>` with `x-evr-token`: the envelope bytes exactly as PUT, `Content-Type: application/json`,
+  `Cache-Control: no-store`. A slot with no envelope yet is 404, like an unknown rid.
+- `DELETE /v1/roots/<rid>` with `x-evr-token`: erases the envelope and the slot, 200 `{"ok":true}`.
+
+The token: exactly one `x-evr-token` header of exactly 64 lowercase hex characters. The node decodes it and compares
+SHA-256 of those 32 bytes (not of the hex text, unlike Drive's recovery hash) with the slot's hash in constant time. A
+missing, repeated, malformed or wrong token, a malformed or unknown rid and a freed slot all get the same 404
+`{"error":"not found"}`. Their response times can differ (an unknown rid answers without reading a slot file).
+
+The envelope as the node checks it: a JSON object with exactly the keys `format`, `v`, `rid`, `version`, `kdf`,
+`norm`, `aead`, `nonce`, `ct`, and in `kdf` exactly `alg`, `m`, `t`, `p`, `salt` (no key twice, no array in place of
+an object); `format` `evolve-root`, `v` 1, `norm` `EVN1`, `aead` `A256GCM`, `alg` `argon2id`; `version` a whole number
+from 1 to 2^53 - 1; `m`, `t` and `p` inside the range record openers accept (19,456 to 131,072 KiB, 2 to 6 passes,
+1 lane, `m` times `t` at most 393,216); `salt` 16 bytes, `nonce` 12 bytes and `ct` at least 16 bytes, each as unpadded
+base64url. The node cannot check that an envelope opens.
+
+Limits:
+
+- At most 4 slots per account (claimed by its devices) and 4 claimed with the setup code, counted apart. A slot that
+  has received no PUT is freed once 3,600 seconds or more have passed since its claim: from then on it answers as an
+  unknown rid, counts for nothing and its rid can be claimed again (its file is erased at the next claim). A slot with
+  an envelope never expires; only its token (DELETE) or the operator removes it.
+- Per client, with the node's per-minute counters: 60 GETs, and 20 writes (claims, PUTs and DELETEs together),
+  checked before anything else, 429 over them. Behind a proxy that is not on the same machine or private network,
+  every client counts as one (as for every limited route).
+- One file per slot, `roots/<rid>` in the data folder (0600, folder 0700): the token's hash, the owner (an account id,
+  or `setup`), the claim time, the version and the envelope. Every write replaces it whole (temporary file, fsync,
+  rename, folder sync) under a lock, so a crash leaves the old slot or the new one, and a count and the claim it allows
+  are one step. A file that cannot be read as a slot is kept: its rid answers 404 and cannot be claimed until the
+  operator removes it.
+- No redirect: with `--roots`, nothing under `/v1/roots` reaches the app folder. Paths below the routes answer the JSON
+  404 above; other methods on the routes, 405. Pages of sites listed with `--origin` may call the routes (CORS).
+- Nothing else: no history of a slot, no quota beyond 65,536 bytes per slot and the slot counts, and no way to repair
+  or recover a slot over HTTP. A version can be raised to 2^53 - 1 in one PUT, after which the slot takes no newer one.
+
+Who can do what:
+
+- The node operator, or anyone with a copy of the data folder, sees per slot the rid, the hash of its token, who claimed
+  it (an account id, or `setup`) and when, the version, the envelope (ciphertext and its key derivation settings) and
+  its size, and when requests come. Not the token, and nothing that opens an envelope without the Root Secret Key and
+  the passphrase. The operator can delete or replace slot files, serve an older envelope, or store nothing (rollback,
+  denial of service).
+- Whoever has the setup code can claim up to 4 slots at a time and a device of an account on the node up to 4 for its
+  account; each empty one is freed an hour after its claim. Claiming a rid first, with another hash, keeps its owner out
+  of that rid on this node for that hour. Neither can read, replace or erase a slot without its token.
+- Whoever has a slot's token can read it, replace its envelope with a higher version and erase it; no other slot.
+
+Operator commands, local only: `evolve-drive-node roots list [--dir DIR]` prints each slot (rid, owner, claim time, and
+the version and size, or the time an empty slot has left), never a token or hash; `evolve-drive-node roots remove RID
+[--dir DIR]` erases one slot whatever it holds (for a slot whose token is lost). Both work while the node runs: they
+take the slot folder's lock file.
+
 ## Files and folders
 
 - A file is cut into **256 KiB chunks**. Each chunk is padded (last chunk only, to a power of two of at least 4 KiB),
