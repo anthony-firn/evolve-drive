@@ -31,6 +31,11 @@ function workerUrl() {
   return policy.createScriptURL(WORKER_URL.href);
 }
 function newWorker() { return new Worker(workerUrl(), { type: 'module' }); }
+/** What to say when the page cannot start the engine (for example a host whose policy lacks the worker's policy name). */
+function startError(e) {
+  const m = String((e && e.message) || e);
+  return 'Scripts cannot start on this page: ' + m + (/trusted/i.test(m) ? ' (the site must allow the Trusted Types policy evolve-script-worker).' : '');
+}
 
 let nextId = 1;
 /** Sends one request to a worker and waits for its answer. `ms` ends it with an error; the worker is then terminated. */
@@ -52,9 +57,10 @@ function ask(worker, msg, ms) {
   });
 }
 
-/** Top level function names of a script (private ones end in `_`). Rejects only if the engine itself fails. */
+/** Top level function names of a script (private ones end in `_`), found by parsing it: nothing of it runs.
+ *  Rejects only if the engine itself fails or cannot start. */
 async function listFns(source) {
-  if (!lister) lister = newWorker();
+  if (!lister) { try { lister = newWorker(); } catch (e) { throw new Error(startError(e)); } }
   try { return await ask(lister, { type: 'list', source }, 5000); } catch (e) { lister.terminate(); lister = null; throw e; }
 }
 
@@ -68,7 +74,8 @@ export async function runScript(ctx, name, fn) {
   if (!file) return { ok: false, error: 'No such script.', line: null, logs: [], applied: 0 };
   let snapshot;
   try { snapshot = ctx.engine().sheetScriptSnapshot(ctx.id, ctx.tab()); } catch (e) { return { ok: false, error: String(e.message || e), line: null, logs: [], applied: 0 }; }
-  const worker = newWorker();
+  let worker;
+  try { worker = newWorker(); } catch (e) { return { ok: false, error: startError(e), line: null, logs: [], applied: 0 }; }
   const seed = crypto.getRandomValues(new Uint32Array(1))[0];
   let res;
   const wait = ask(worker, { type: 'run', snapshot, source: file.source, fn, options: { now: Date.now(), seed, name: ctx.name() } }, limits.timeoutMs);
@@ -206,15 +213,19 @@ export function openScripts(ctx, opts = {}) {
     $log.replaceChildren();
     state(`Running ${fn}...`);
     $run.disabled = true;
-    const r = await runScript({ ...ctx, onRunState: (on) => { $stop.disabled = !on; $run.disabled = on; ctx.onRunState && ctx.onRunState(on); } }, file, fn);
-    for (const l of r.logs) logLine(l);
-    if (r.ok) { state(r.applied ? `Done. ${r.applied} cell${r.applied === 1 ? '' : 's'} written (Ctrl+Z undoes it).` : 'Done. Nothing was written.'); logLine('Execution completed', 'sc-ok'); }
-    else {
-      state(r.line ? `Line ${r.line}: ${r.error}` : r.error, true);
-      const e = logLine((r.line ? `Line ${r.line}: ` : '') + r.error + ' (nothing was changed)', 'sc-err');
-      if (r.line) { e.classList.add('jump'); e.onclick = () => gotoLine(r.line); }
-    }
-    $run.disabled = false; $stop.disabled = true;
+    try {
+      const r = await runScript({ ...ctx, onRunState: (on) => { $stop.disabled = !on; $run.disabled = on; ctx.onRunState && ctx.onRunState(on); } }, file, fn);
+      for (const l of r.logs) logLine(l);
+      if (r.ok) { state(r.applied ? `Done. ${r.applied} cell${r.applied === 1 ? '' : 's'} written (Ctrl+Z undoes it).` : 'Done. Nothing was written.'); logLine('Execution completed', 'sc-ok'); }
+      else {
+        state(r.line ? `Line ${r.line}: ${r.error}` : r.error, true);
+        const e = logLine((r.line ? `Line ${r.line}: ` : '') + r.error + ' (nothing was changed)', 'sc-err');
+        if (r.line) { e.classList.add('jump'); e.onclick = () => gotoLine(r.line); }
+      }
+    } catch (e) { // never leave Run disabled without a word
+      const m = String((e && e.message) || e);
+      state(m, true); logLine(m + ' (nothing was changed)', 'sc-err');
+    } finally { $run.disabled = false; $stop.disabled = true; }
   }
   function gotoLine(n) {
     const lines = $code.value.split('\n'); let at = 0;

@@ -1256,6 +1256,14 @@ try {
     await A.waitFor('document.getElementById("script-state").textContent.includes("not available in Evolve Grid")', 'unsupported service message');
     assert.match(await A.text('#script-state'), /^Line 17: Exception: UrlFetchApp\.fetch is not available in Evolve Grid/);
     assert.match(await A.text('#script-log'), /nothing was changed/);
+    // the engine cannot start (as on a host whose policy lacks trusted-types evolve-script-worker): a clear message, Run comes back
+    await A.eval(`window.__W = window.Worker; window.Worker = function () { throw new TypeError("Failed to construct 'Worker': This document requires 'TrustedScriptURL' assignment."); }`);
+    await A.eval(`document.getElementById('script-fn').value = 'sums'`);
+    await A.click('#script-run');
+    await A.waitFor('document.getElementById("script-state").textContent.includes("Scripts cannot start on this page")', 'a message when the engine cannot start');
+    assert.match(await A.text('#script-state'), /Trusted Types policy evolve-script-worker/);
+    assert.equal(await A.eval('document.getElementById("script-run").disabled'), false, 'Run is enabled again');
+    await A.eval(`window.Worker = window.__W; delete window.__W`);
     // narrow screen: the editor stacks, nothing overlaps
     await A.view(800, 700);
     const geo = await A.eval(`(() => { const r = (id) => document.getElementById(id).getBoundingClientRect(); const d = r('scripts-dialog'); const ids = ['script-fn', 'script-run', 'script-stop', 'script-code', 'script-log']; return { dlg: [d.left, d.right, d.top, d.bottom], parts: ids.map((i) => { const b = r(i); return [i, b.left, b.right, b.top, b.bottom]; }), wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
@@ -1271,7 +1279,7 @@ try {
     await A.click('#mi-run-sums');
     await A.waitFor('document.getElementById("script-log")?.textContent.includes("summed 3 rows")', 'ran from the menu');
     await A.click('#script-close');
-    console.log('browser test: scripts ok (lazy engine, run writes one undo step, second device sees script and values, Stop, timeout, unsupported service, narrow layout)');
+    console.log('browser test: scripts ok (lazy engine, listing runs nothing, run writes one undo step, second device sees script and values, Stop, timeout, unsupported service, engine start failure, narrow layout)');
   }
 
   // ================= welcome screen: New spreadsheet (this browser only, Emergency Kit first, lands in the sheet) =================
