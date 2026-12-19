@@ -166,7 +166,7 @@ function welcomeScreen() {
   mode = 'node';
   landOnSheet = false; // a New spreadsheet started and abandoned must not follow the node path
   show(h('section', {},
-    h('p', {}, 'Encrypted file sharing and spreadsheets. Everything is encrypted in this page before it is stored; whoever stores it only ever sees ciphertext.'),
+    h('p', {}, 'Encrypted files and spreadsheets, synced between your own devices. Everything is encrypted in this page before it is stored; whoever stores it only ever sees ciphertext.'),
     h('div', { class: 'choice' },
       h('div', { class: 'choicebtns' },
         h('button', { id: 'btn-start-local', class: 'primary', onclick: () => localScreen() }, 'Start in this browser (no setup)'),
