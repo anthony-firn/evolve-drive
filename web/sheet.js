@@ -2,7 +2,7 @@
 // in the page); all data, formulas and sync live in the WASM core. Cell text is only ever set with textContent.
 
 import { createFormulaBar, attachCompletion } from './formula-editor.js';
-import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
+import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, isComposing, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
 import { scriptsMenu } from './scripts.js';
 
 const RH = 24; // standard row height
@@ -288,7 +288,7 @@ export function openSheet(ctx) {
       if (ok && input.value.trim() !== t.name) E().sheetRenameTab(id, t.id, input.value);
       changed();
     });
-    input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') finish(false); };
+    input.onkeydown = (e) => { if (isComposing(e)) return; if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') finish(false); };
     input.onblur = () => finish(true);
     b.replaceChildren(input); input.focus(); input.select();
   }
@@ -592,7 +592,7 @@ export function openSheet(ctx) {
     endEdit(); updateBar(); $grid.focus();
   }
   function editKey(e) {
-    if (e.isComposing || e.keyCode === 229) return; // an input method is composing: its Enter picks a candidate
+    if (isComposing(e)) return;
     if (e.key === 'Enter') { e.preventDefault(); const dr = e.shiftKey ? -1 : 1; guard(() => { commit(); move(dr, 0); })(); }
     else if (e.key === 'Tab') { e.preventDefault(); const dc = e.shiftKey ? -1 : 1; guard(() => { commit(); move(0, dc); })(); }
     else if (e.key === 'Escape') { e.preventDefault(); guard(cancel)(); }
@@ -1019,7 +1019,7 @@ export function openSheet(ctx) {
       $title.textContent = ctx.name;
       if (alive) $grid.focus();
     });
-    input.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); finish(true); } else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } };
+    input.onkeydown = (ev) => { if (isComposing(ev)) return; if (ev.key === 'Enter') { ev.preventDefault(); finish(true); } else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } };
     input.onblur = () => finish(true);
     $title.replaceWith(input);
     input.focus(); input.select();
@@ -1131,7 +1131,7 @@ export function openSheet(ctx) {
       list,
       more ? h('p', { class: 'muted' }, `Showing the first ${MAX_FILTER_VALUES} values; use a condition for the rest.`) : '',
       h('div', { class: 'row' }, h('button', { type: 'button', id: 'flt-ok', class: 'primary', onclick: apply }, 'OK'), h('button', { type: 'button', id: 'flt-reset', onclick: guard(() => { closePanel(); E().sheetFilterCondition(id, tab, col, ''); changed(); }) }, 'Show all')));
-    text.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); apply(); } };
+    text.onkeydown = (ev) => { if (!isComposing(ev) && ev.key === 'Enter') { ev.preventDefault(); apply(); } };
     openPanel(anchorEl, box);
   }
   /** The filter buttons in the header row of the filter. */
@@ -1218,7 +1218,7 @@ export function openSheet(ctx) {
     q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => guard(step)(1, true, true), 200); };
     const close = () => { clearTimeout(timer); el.remove(); findBox = null; document.removeEventListener('keydown', onEsc, true); if (alive) $grid.focus(); };
     const onEsc = (ev) => { if (ev.key === 'Escape' && el.contains(document.activeElement)) { ev.preventDefault(); ev.stopPropagation(); close(); } };
-    for (const i of [q, r]) i.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (i === q) guard(step)(ev.shiftKey ? -1 : 1); else replace(false); } };
+    for (const i of [q, r]) i.onkeydown = (ev) => { if (!isComposing(ev) && ev.key === 'Enter') { ev.preventDefault(); if (i === q) guard(step)(ev.shiftKey ? -1 : 1); else replace(false); } };
     const b = (idv, label, fn) => h('button', { type: 'button', id: idv, onclick: guard(fn) }, label);
     const el = h('div', { id: 'findbox', class: 'findbox', role: 'dialog', 'aria-label': 'Find and replace' },
       h('div', { class: 'ttl' }, h('span', {}, 'Find and replace'), h('button', { type: 'button', id: 'find-close', class: 'iconbtn', title: 'Close (Esc)', 'aria-label': 'Close', onclick: close }, icon('close'))),

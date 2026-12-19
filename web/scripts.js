@@ -2,6 +2,7 @@
 // The scripts live in the sheet's own document (they sync encrypted with it). They run only on an explicit Run, in a
 // Web Worker that holds the engine (web/script-worker.js); the page applies the finished run's writes as ONE undo step.
 // All text is set with textContent; nothing here parses HTML.
+import { isComposing } from './menu.js';
 
 export const limits = { timeoutMs: 30000 };
 
@@ -185,7 +186,7 @@ export function openScripts(ctx, opts = {}) {
       if (ok && v && v !== current) { try { E().sheetScriptRename(ctx.id, current, v); ctx.touched && ctx.touched(); renderList(v); } catch (e) { state(String(e.message || e), true); } }
       $code.focus();
     };
-    $name.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); end(true); } else if (ev.key === 'Escape') { ev.stopPropagation(); end(false); } };
+    $name.onkeydown = (ev) => { if (isComposing(ev)) return; if (ev.key === 'Enter') { ev.preventDefault(); end(true); } else if (ev.key === 'Escape') { ev.stopPropagation(); end(false); } };
     $name.onblur = () => end(true);
   }
   function deleteFile() {

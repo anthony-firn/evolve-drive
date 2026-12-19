@@ -265,7 +265,7 @@ export function attachCompletion(ta, opts = {}) {
 
   // Registered before the owner's own key handler (same element, same event): handled keys stop there.
   ta.addEventListener('keydown', (e) => {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return; // an input method is composing: its Enter picks a candidate
     // a new line inside the formula: Alt+Enter or Ctrl+Enter (plain Enter commits, as in any cell)
     if (e.key === 'Enter' && (e.altKey || e.ctrlKey)) {
       e.preventDefault(); e.stopImmediatePropagation();

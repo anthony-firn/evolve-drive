@@ -130,6 +130,9 @@ try {
   const pick = async (d, id) => { await menuOpen(d, 'to pick ' + id); await d.click('#' + id); };
   const pickText = (d, text) => d.eval(`[...document.querySelectorAll('.menu .mi')].find(b => b.textContent === ${JSON.stringify(text)}).click()`);
   const askName = async (d, v) => { await d.waitFor('document.getElementById("ask-input")', 'name dialog'); await d.fill('#ask-input', v); await d.click('#ask-ok'); };
+  // an input method's Enter (composing, or the legacy keyCode 229) picks a candidate: sends both to the element and
+  // answers whether it is still open (in the page and not hidden), that is, nothing was committed
+  const imeEnterOn = (d, sel) => d.eval(`(() => { const q = () => document.querySelector(${JSON.stringify(sel)}); const open = () => { const el = q(); return !!el && el.isConnected && !el.hidden; }; for (const composing of [true, false]) { if (!open()) return false; const ev = new KeyboardEvent('keydown', { key: 'Enter', isComposing: composing, bubbles: true, cancelable: true }); if (!composing) Object.defineProperty(ev, 'keyCode', { get: () => 229 }); q().dispatchEvent(ev); } return open(); })()`);
 
   // fictional sample file: 600 KiB so it spans three chunks
   const sample = Buffer.alloc(600 * 1024 + 123);
@@ -392,6 +395,7 @@ try {
   await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Sheet1")', 'Sheet1 active');
   await A.rclickSel('#tabs .tab.active'); await pick(A, 'mi-tab-rename');
   await A.waitFor('document.querySelector(".tab-rename")', 'rename box');
+  assert.ok(await imeEnterOn(A, '.tab-rename'), 'an input method Enter does not commit the tab name');
   await A.eval(`(() => { const i = document.querySelector('.tab-rename'); i.value = 'Budget'; })()`);
   await A.key('Enter');
   await A.waitFor('document.querySelector(".tab.active")?.textContent.startsWith("Budget")', 'renamed tab');
@@ -757,6 +761,7 @@ try {
     assert.equal(await A.text('#sync-state'), 'Synced automatically'); }
   // --- rename through the title: Enter saves, Esc cancels, bad names are refused
   await A.click('#sheet-title'); await A.waitFor('document.getElementById("sheet-title-input")', 'title input');
+  assert.ok(await imeEnterOn(A, '#sheet-title-input'), 'an input method Enter does not commit the file name');
   await A.fill('#sheet-title-input', 'Share Test'); await A.key('Enter');
   await A.waitFor('document.getElementById("sheet-title")?.textContent === "Share Test"', 'renamed');
   assert.equal(await A.eval('document.title'), 'Share Test - Evolve Grid');
@@ -807,7 +812,12 @@ try {
   await A.fill('#find-q', 'apple');
   await A.waitFor('document.getElementById("find-count").textContent === "1 of 1"', 'case-insensitive match');
   assert.equal(await A.text('#cellname'), 'A3');
-  await A.fill('#find-r', 'Plum'); await A.click('#find-replace');
+  await A.fill('#find-r', 'Plum');
+  assert.ok(await imeEnterOn(A, '#find-q') && await imeEnterOn(A, '#find-r'));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(await cellText(A, 2, 0), 'Apple', 'an input method Enter in Replace with replaces nothing');
+  assert.equal(await A.text('#cellname'), 'A3');
+  await A.click('#find-replace');
   await waitCell(A, 2, 0, 'Plum');
   await A.key('Escape'); await A.waitFor('!document.getElementById("findbox")', 'Esc closes the box');
   assert.equal(await A.eval('document.activeElement.id'), 'grid');
@@ -866,7 +876,9 @@ try {
   await B.waitFor('!document.querySelector(\'.rh[data-row="2"]\') && !!document.querySelector(\'.rh[data-row="3"]\')', 'the filter reaches device B', 20000);
   // a text condition replaces the value list; the data is untouched; B clears it
   await A.click('.fbtn[data-col="0"]'); await A.waitFor('document.getElementById("flt-kind")', 'panel again');
-  await A.eval('document.getElementById("flt-kind").value = "bw"'); await A.fill('#flt-text', 'a'); await A.click('#flt-ok');
+  await A.eval('document.getElementById("flt-kind").value = "bw"'); await A.fill('#flt-text', 'a');
+  assert.ok(await imeEnterOn(A, '#flt-text'), 'an input method Enter does not apply the filter');
+  await A.click('#flt-ok');
   await A.waitFor('!!document.querySelector(\'.rh[data-row="4"]\') && !document.querySelector(\'.rh[data-row="1"]\')', 'starts-with condition');
   assert.equal(await cellText(A, 4, 0), 'Apple');
   await bar(B, 'data', 'mi-filter-remove');
@@ -1196,6 +1208,11 @@ try {
     await A.waitFor('document.getElementById("script-code") && document.getElementById("script-code").value.includes("sumRows")', 'the starter script');
     await A.waitFor('document.querySelectorAll("#script-fn option").length === 1 || document.getElementById("script-state").className.includes("error")', 'function picker lists sumRows');
     assert.equal(await A.eval('document.querySelectorAll("#script-fn option").length'), 1, `picker: ${await A.text('#script-state')} / ${A.logs.join(' | ')}`);
+    // renaming the file: an input method Enter keeps the box open; Esc cancels
+    await A.click('#script-rename'); await A.waitFor('!document.querySelector(".sc-name").hidden', 'file name box');
+    assert.ok(await imeEnterOn(A, '.sc-name'), 'an input method Enter does not commit the script file name');
+    await A.key('Escape');
+    await A.waitFor('document.querySelector(".sc-name").hidden && !!document.getElementById("scripts-dialog")', 'Esc cancels the rename only');
     // the function list comes from parsing only: top level code (a throw, an endless loop) does not run while editing
     await A.fill('#script-code', "throw new Error('top level ran');\nwhile (true) {}\nfunction listedOnly() {}\n");
     await A.waitFor('[...document.querySelectorAll("#script-fn option")].map((o) => o.value).join() === "listedOnly"', 'listed without running the top level');
@@ -1507,6 +1524,7 @@ try {
     // rename this device
     await B.click('.dev-rename');
     await B.waitFor('document.getElementById("ask-input")', 'name dialog');
+    assert.ok(await imeEnterOn(B, '#ask-input'), 'an input method Enter does not close the name dialog');
     await B.fill('#ask-input', 'Second browser'); await B.click('#ask-ok');
     await B.waitFor('[...document.querySelectorAll("#devices .dev-label")].some(e => e.textContent === "Second browser")', 'renamed');
     await A.waitFor('(() => { document.getElementById("btn-devices-back")?.click(); return true; })()', 'back');

@@ -173,6 +173,8 @@ export function onContext(el, build) {
 
 /** True for the keys that mean "open the context menu here". */
 export const isMenuKey = (ev) => ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10');
+// An input method is composing (or the legacy keyCode 229): its Enter picks a candidate, it must not commit anything.
+export const isComposing = (ev) => ev.isComposing || ev.keyCode === 229;
 
 /** Opens a menu below an element (for "..." buttons and keyboard use). */
 export function openMenuAt(elm, items, where = 'below', extra = {}) {
@@ -262,7 +264,7 @@ export function ask(title, value = '', okLabel = 'OK') {
     box.append(hd, input, row);
     const shade = document.createElement('div'); shade.className = 'shade'; shade.setAttribute('data-editing', ''); shade.append(box);
     shade.onpointerdown = (ev) => { if (ev.target === shade) fin(null); };
-    input.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); fin(input.value); } else if (ev.key === 'Escape') { ev.preventDefault(); fin(null); } };
+    input.onkeydown = (ev) => { if (isComposing(ev)) return; if (ev.key === 'Enter') { ev.preventDefault(); fin(input.value); } else if (ev.key === 'Escape') { ev.preventDefault(); fin(null); } };
     document.body.append(shade);
     input.focus(); input.select();
   });
