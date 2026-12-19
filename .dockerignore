@@ -2,6 +2,7 @@
 target
 node-data
 web/pkg
+web/script-pkg
 spikes
 docs/shots
 *.tmp*
