@@ -328,6 +328,10 @@ flat `row,col` map with the id based model above.
 - Importing an xlsx reads the zip directory first and refuses more than 100 MB uncompressed or 500 parts; CSV import
   is capped at 2 million cells. CSV export (not the clipboard) prefixes `'` to text that starts with `=`, `+`, `-`,
   `@`, tab or carriage return and is not a plain number, so other spreadsheet programs do not run it as a formula.
+- The web build (`scripts/build-web.sh`, with `--locked`) rewrites local paths in the wasm with `--remap-path-prefix`
+  (home folder, cargo registry, toolchain, workspace become `/build/...`): panic locations would otherwise publish the
+  builder's home folder. `scripts/check-build-paths.sh` fails the build, and `scripts/publish-site.sh`, if a built
+  file still contains `/home/` or `/Users/`.
 - The pages run under a strict policy (no inline script or style, Trusted Types required with one policy that only
   names the Scripts worker, `connect-src` limited to `'self'`, https and localhost); the node sends the same header
   for the pages it serves.

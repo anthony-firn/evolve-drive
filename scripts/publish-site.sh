@@ -19,6 +19,7 @@ $(find pkg script-pkg -type f \( -name '*.wasm' -o -name '*.js' \) ! -name '*.te
 files="$(printf '%s\n' "$files" | sed '/^$/d')"
 [ -f script-pkg/evolve_drive_script_bg.wasm ] || { echo "web/script-pkg is not built (run scripts/build-web.sh)" >&2; exit 1; }
 [ -f pkg/evolve_drive_wasm_bg.wasm ] || { echo "web/pkg is not built (run scripts/build-web.sh)" >&2; exit 1; }
+"$repo/scripts/check-build-paths.sh" || { echo "the built files contain local paths: rebuild with scripts/build-web.sh" >&2; exit 1; }
 
 # Move aside anything published earlier that is no longer part of the app.
 stale="$site/../.stale-evolve-drive/$(date +%Y%m%d-%H%M%S)"
