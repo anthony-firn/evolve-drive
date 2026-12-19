@@ -585,6 +585,7 @@ export function openSheet(ctx) {
     endEdit(); updateBar(); $grid.focus();
   }
   function editKey(e) {
+    if (e.isComposing || e.keyCode === 229) return; // an input method is composing: its Enter picks a candidate
     if (e.key === 'Enter') { e.preventDefault(); const dr = e.shiftKey ? -1 : 1; guard(() => { commit(); move(dr, 0); })(); }
     else if (e.key === 'Tab') { e.preventDefault(); const dc = e.shiftKey ? -1 : 1; guard(() => { commit(); move(0, dc); })(); }
     else if (e.key === 'Escape') { e.preventDefault(); guard(cancel)(); }

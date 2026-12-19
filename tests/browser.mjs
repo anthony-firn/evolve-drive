@@ -302,6 +302,15 @@ try {
   await A.key('F2'); await A.type('9'); await A.key('Escape');
   assert.equal(await formulaBar(A), '=SUM(D2:D4)');
   assert.equal(await cellText(A, 4, 3), '28');
+  // an input method's Enter (composing, or the legacy keyCode 229) picks a candidate: it does not commit the cell
+  await clickCell(A, 1, 0); await A.key('F2'); await A.type('x');
+  const imeEnter = (composing) => A.eval(`(() => { const ev = new KeyboardEvent('keydown', { key: 'Enter', isComposing: ${composing}, bubbles: true, cancelable: true }); if (!${composing}) Object.defineProperty(ev, 'keyCode', { get: () => 229 }); document.getElementById('editor').dispatchEvent(ev); })()`);
+  await imeEnter(true); await imeEnter(false);
+  assert.equal(await A.eval(`document.getElementById('editor').style.display === 'block' && document.getElementById('editor').value`), 'Teax', 'still editing after an input method Enter');
+  assert.equal(await A.text('#cellname'), 'A2');
+  await A.key('Escape');
+  assert.equal(await cellText(A, 1, 0), 'Tea');
+  await clickCell(A, 4, 3);
   // arrows move, Delete clears, undo and redo
   await clickCell(A, 1, 1);
   await A.key('ArrowDown'); await A.key('ArrowUp');
