@@ -6,7 +6,7 @@ use base64::Engine as _;
 use evolve_drive_core::keys::KdfParams;
 use evolve_drive_core::Drive;
 use evolve_drive_node::client::Client;
-use evolve_drive_node::store::{Roots, MAX_ROOT_VERSION};
+use evolve_drive_node::store::{Claimed, RootPut, Roots, MAX_ROOT_VERSION};
 use evolve_drive_node::{spawn, Config, NodeHandle};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -679,11 +679,14 @@ fn rates_are_60_reads_and_20_writes_a_minute_per_client_and_come_first() {
     let bad_claim = |ip: &str| n.req("POST", &claim_path, &[("x-evd-setup", "nope".into()), from(ip)], b"{}").status;
     let del_other = |ip: &str| n.req("DELETE", &path, &[("x-evr-token", token(2)), from(ip)], b"").status;
     let get = |ip: &str| n.req("GET", &path, &[tok.clone(), from(ip)], b"").status;
-    let writes: [&dyn Fn(&str) -> u16; 3] = [&put_same, &bad_claim, &del_other];
+    // and requests the routes refuse before any lookup: no token, a malformed rid
+    let del_no_token = |ip: &str| n.req("DELETE", &path, &[from(ip)], b"").status;
+    let put_bad_rid = |ip: &str| n.req("PUT", "/v1/roots/XYZ", &[tok.clone(), from(ip)], &env_bytes(&r, 1)).status;
+    let writes: [&dyn Fn(&str) -> u16; 5] = [&put_same, &bad_claim, &del_other, &del_no_token, &put_bad_rid];
     // writes (claim, PUT, DELETE) share 20 a minute per client. Each of these would be refused anyway (409, 403, 404):
     // a 429 shows the rate is checked first.
-    let s = in_one_minute(|ip| (0..24).map(|i| writes[i % 3](ip)).collect());
-    let want: Vec<u16> = (0..24).map(|i| if i >= 20 { 429 } else { [409, 403, 404][i % 3] }).collect();
+    let s = in_one_minute(|ip| (0..25).map(|i| writes[i % 5](ip)).collect());
+    let want: Vec<u16> = (0..25).map(|i| if i >= 20 { 429 } else { [409, 403, 404, 404, 404][i % 5] }).collect();
     assert_eq!(s, want);
     // each kind on its own reaches the same 20
     for f in writes {
@@ -718,11 +721,35 @@ fn rates_are_60_reads_and_20_writes_a_minute_per_client_and_come_first() {
         s
     });
     assert_eq!((s[..60].iter().all(|x| *x == 200), &s[60..]), (true, &[429, 409][..]), "{s:?}");
-    let s = in_one_minute(|ip| (0..61).map(|_| n.req("GET", &format!("/v1/roots/{}", rid(9)), &[from(ip)], b"").status).collect());
-    assert_eq!((s[..60].iter().all(|x| *x == 404), s[60]), (true, 429), "{s:?}");
+    for p in [format!("/v1/roots/{}", rid(9)), "/v1/roots/XYZ".into()] {
+        let s = in_one_minute(|ip| (0..61).map(|_| n.req("GET", &p, &[tok.clone(), from(ip)], b"").status).collect());
+        assert_eq!((s[..60].iter().all(|x| *x == 404), s[60]), (true, 429), "{p}: {s:?}");
+    }
     // other clients are not limited
     assert_eq!(n.get(&r, &t).status, 200);
     assert_eq!(n.put(&r, &t, &env_bytes(&r, 2)).sb(), (200, OK));
+}
+
+#[test]
+fn the_store_checks_the_token_and_expiry_again_when_it_writes() {
+    // A PUT route checks the token before it reads the body; by the time it writes, the slot may have been freed,
+    // erased, or claimed again with another token. The store's own check under its lock decides.
+    let dir = tempfile::tempdir().unwrap();
+    let roots = Roots::new(dir.path());
+    let h = |t: &str| -> [u8; 32] { Sha256::digest(hex::decode(t).unwrap()).into() };
+    let (r, t1, t2) = (rid(1), token(1), token(2));
+    let e = String::from_utf8(env_bytes(&r, 1)).unwrap();
+    assert_eq!(roots.claim(&r, "setup", &hash(&t1), T0, 4).unwrap(), Claimed::Ok);
+    assert_eq!(roots.put(&r, &h(&t2), 1, &e, T0).unwrap(), RootPut::NotFound, "another token");
+    assert_eq!(roots.put(&r, &h(&t1), 1, &e, T0 + 3600).unwrap(), RootPut::NotFound, "freed");
+    assert!(!roots.delete(&r, &h(&t1), T0 + 3600).unwrap(), "freed");
+    assert_eq!(roots.claim(&r, "setup", &hash(&t2), T0 + 3600, 4).unwrap(), Claimed::Ok);
+    assert_eq!(roots.put(&r, &h(&t1), 1, &e, T0 + 3600).unwrap(), RootPut::NotFound, "the old token after a new claim");
+    assert!(!roots.delete(&r, &h(&t1), T0 + 3600).unwrap());
+    assert_eq!(roots.put(&r, &h(&t2), 1, &e, T0 + 3600).unwrap(), RootPut::Ok);
+    assert_eq!(roots.envelope(&r, &h(&t2), T0 + 3600), Some(e));
+    assert!(roots.delete(&r, &h(&t2), T0 + 3600).unwrap());
+    assert_eq!(roots.put(&r, &h(&t2), 2, &String::from_utf8(env_bytes(&r, 2)).unwrap(), T0 + 3600).unwrap(), RootPut::NotFound, "erased");
 }
 
 #[test]
