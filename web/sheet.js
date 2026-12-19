@@ -62,10 +62,10 @@ const SHORTCUTS = [
   ['View', [['Zoom', mod + 'mouse wheel'], ['Context menu', 'Right-click or Shift+F10'], ['This list', mod + '/']]],
 ];
 
-/** A synced name made safe as the name of a downloaded file: no control or text direction characters (they can
- *  disguise an extension) and no path or reserved characters. */
+/** A synced name made safe as the name of a downloaded file: no control, text direction, zero-width or line and
+ *  paragraph separator characters (they can disguise an extension) and no path or reserved characters. */
 export function fileName(name, ext = '') {
-  const base = String(name).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim();
+  const base = String(name).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim();
   return (base || 'download') + ext;
 }
 
