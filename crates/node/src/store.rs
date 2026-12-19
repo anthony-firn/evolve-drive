@@ -6,8 +6,10 @@
 //!                            /seen/<pub>       empty; its mtime is when the device last made a request (updated at most every 10 min)
 //!                            /blobs/<id>       ciphertext
 //!                            /updates/<seq>    ciphertext, seq zero-padded to 12 digits
+//! <dir>/roots/<rid>                            one root slot (`RootSlot`, JSON), only with `--roots`
+//!            /.lock                            taken around every root slot write, also by `roots remove`
 //! ```
-//! All ids are validated as 64 hex characters before touching the file system.
+//! All ids are validated as 64 hex characters (a root record id: 32) before touching the file system.
 //! On unix every folder is created 0700 and every file 0600 (only the node's own user), and data left open to other
 //! users (by an older version) is made private when the store opens.
 
@@ -34,6 +36,214 @@ pub const MAX_KEYRING_VERSION: u64 = (1 << 53) - 1;
 
 pub fn valid_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A root record id (`rid`, Evolve account spec 2): 32 lowercase hex characters.
+pub fn valid_rid(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Root slots each owner (one account, or the setup code) may hold at once.
+pub const ROOT_SLOTS_PER_OWNER: usize = 4;
+/// A slot that has received no PUT is freed this many seconds after its claim.
+pub const ROOT_SLOT_TTL: u64 = 3600;
+/// The highest envelope version the node stores: 2^53 - 1, the largest whole number a JavaScript client holds exactly.
+pub const MAX_ROOT_VERSION: u64 = (1 << 53) - 1;
+/// `RootSlot::owner` of a slot claimed with the setup code (an account id is 64 hex characters, so never this).
+pub const SETUP_OWNER: &str = "setup";
+
+/// One root slot (Evolve account spec 4.4), the whole of `<dir>/roots/<rid>`: written in one piece (temporary file,
+/// fsync, rename), so a crash leaves either the old slot or the new one.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RootSlot {
+    /// Lowercase hex of SHA-256 over the 32 token bytes, as claimed. The token itself is never stored.
+    pub token_sha256: String,
+    /// `setup` when claimed with the setup code, otherwise the id of the account whose device signed the claim.
+    pub owner: String,
+    /// When it was claimed, in seconds since 1970.
+    pub claimed: u64,
+    /// The stored envelope's `version`; 0 while none is stored.
+    pub version: u64,
+    /// The envelope exactly as PUT (the HTTP body); none until the first PUT.
+    pub envelope: Option<String>,
+}
+
+impl RootSlot {
+    /// No PUT yet and `ROOT_SLOT_TTL` seconds or more since the claim: the slot is gone for every route and limit.
+    pub fn freed(&self, now: u64) -> bool {
+        self.envelope.is_none() && now.saturating_sub(self.claimed) >= ROOT_SLOT_TTL
+    }
+
+    /// Whether `hash` (SHA-256 of a token's 32 bytes) is this slot's, compared in constant time.
+    fn token_is(&self, hash: &[u8; 32]) -> bool {
+        let Some(stored) = hex::decode(&self.token_sha256).ok().and_then(|v| <[u8; 32]>::try_from(v).ok()) else { return false };
+        stored.iter().zip(hash).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}
+
+/// What a claim did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Claimed {
+    Ok,
+    /// A slot for this rid exists (not freed, or a file that cannot be read as a slot, which is kept for the operator).
+    Exists,
+    /// The owner already holds `ROOT_SLOTS_PER_OWNER` slots.
+    Limit,
+}
+
+/// What a PUT did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RootPut {
+    Ok,
+    /// No slot for this rid (or freed, or unreadable), or the token is not its token.
+    NotFound,
+    /// The version is not greater than the stored one.
+    NotHigher,
+}
+
+/// The root slots of one data folder. Every write happens under a lock (one per process, then the folder's lock file,
+/// which the operator's `roots remove` takes too), so a count and the claim it allows, or a version check and its
+/// write, are one step. Reads take no lock: a slot file is only ever replaced whole.
+pub struct Roots {
+    dir: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl Roots {
+    /// The slots of the node data folder `data_dir` (nothing is created until the first claim).
+    pub fn new(data_dir: &Path) -> Roots {
+        Roots { dir: data_dir.join("roots"), lock: Mutex::new(()) }
+    }
+
+    fn file(&self, rid: &str) -> Option<PathBuf> {
+        valid_rid(rid).then(|| self.dir.join(rid))
+    }
+
+    fn locked(&self) -> Res<(std::sync::MutexGuard<'_, ()>, fs::File)> {
+        let g = self.lock.lock().unwrap();
+        private_dir(&self.dir)?;
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let f = o.open(self.dir.join(".lock"))?;
+        f.lock()?;
+        Ok((g, f))
+    }
+
+    fn sync_dir(&self) {
+        if let Ok(f) = fs::File::open(&self.dir) {
+            let _ = f.sync_all();
+        }
+    }
+
+    /// The slot for `rid`, unless there is none, it cannot be read, or it was freed.
+    pub fn live(&self, rid: &str, now: u64) -> Option<RootSlot> {
+        let s: RootSlot = serde_json::from_slice(&fs::read(self.file(rid)?).ok()?).ok()?;
+        (!s.freed(now)).then_some(s)
+    }
+
+    /// Every slot file in rid order, with its slot or `None` when it cannot be read as one.
+    pub fn list(&self) -> Vec<(String, Option<RootSlot>)> {
+        let mut v: Vec<(String, Option<RootSlot>)> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| valid_rid(n))
+            .map(|n| {
+                let s = fs::read(self.dir.join(&n)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+                (n, s)
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Creates an empty slot for `rid` holding `token_sha256`, unless a slot for `rid` exists or `owner` already holds
+    /// `per_owner` slots. Freed slots are removed first and count for nothing.
+    pub fn claim(&self, rid: &str, owner: &str, token_sha256: &str, now: u64, per_owner: usize) -> Res<Claimed> {
+        let Some(path) = self.file(rid) else { return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)) };
+        let _l = self.locked()?;
+        let (mut taken, mut held) = (false, 0usize);
+        for (r, slot) in self.list() {
+            match slot {
+                Some(s) if s.freed(now) => {
+                    let _ = fs::remove_file(self.dir.join(&r));
+                }
+                Some(s) => {
+                    taken |= r == rid;
+                    held += usize::from(s.owner == owner);
+                }
+                None => taken |= r == rid,
+            }
+        }
+        if taken {
+            return Ok(Claimed::Exists);
+        }
+        if held >= per_owner {
+            return Ok(Claimed::Limit);
+        }
+        let slot = RootSlot { token_sha256: token_sha256.to_string(), owner: owner.to_string(), claimed: now, version: 0, envelope: None };
+        Store::write_atomic(&path, &serde_json::to_vec(&slot)?)?;
+        self.sync_dir();
+        Ok(Claimed::Ok)
+    }
+
+    /// Stores `envelope` (its `version` given) in the slot for `rid` when `token` (SHA-256 of the token bytes) is the
+    /// slot's and `version` is greater than the stored one.
+    pub fn put(&self, rid: &str, token: &[u8; 32], version: u64, envelope: &str, now: u64) -> Res<RootPut> {
+        let Some(path) = self.file(rid) else { return Ok(RootPut::NotFound) };
+        let _l = self.locked()?;
+        let Some(mut s) = self.live(rid, now).filter(|s| s.token_is(token)) else { return Ok(RootPut::NotFound) };
+        if version <= s.version {
+            return Ok(RootPut::NotHigher);
+        }
+        s.version = version;
+        s.envelope = Some(envelope.to_string());
+        Store::write_atomic(&path, &serde_json::to_vec(&s)?)?;
+        self.sync_dir();
+        Ok(RootPut::Ok)
+    }
+
+    /// Whether a live slot for `rid` holds `token` (SHA-256 of the token bytes).
+    pub fn holds(&self, rid: &str, token: &[u8; 32], now: u64) -> bool {
+        self.live(rid, now).is_some_and(|s| s.token_is(token))
+    }
+
+    /// The stored envelope when `token` is the slot's; `None` for no slot, no envelope yet, or another token.
+    pub fn envelope(&self, rid: &str, token: &[u8; 32], now: u64) -> Option<String> {
+        self.live(rid, now).filter(|s| s.token_is(token))?.envelope
+    }
+
+    /// Erases the slot and its envelope when `token` is the slot's. `Ok(false)`: nothing erased.
+    pub fn delete(&self, rid: &str, token: &[u8; 32], now: u64) -> Res<bool> {
+        let Some(path) = self.file(rid) else { return Ok(false) };
+        let _l = self.locked()?;
+        if !self.holds(rid, token, now) {
+            return Ok(false);
+        }
+        fs::remove_file(path)?;
+        self.sync_dir();
+        Ok(true)
+    }
+
+    /// The operator's `roots remove`: erases the slot file for `rid` whatever it holds. `Ok(false)`: there is none.
+    pub fn remove(&self, rid: &str) -> Res<bool> {
+        let Some(path) = self.file(rid) else { return Ok(false) };
+        if !self.dir.is_dir() {
+            return Ok(false);
+        }
+        let _l = self.locked()?;
+        match fs::remove_file(path) {
+            Ok(()) => {
+                self.sync_dir();
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Every stored object costs at least this much quota (a file system block), so many tiny objects
@@ -89,6 +299,8 @@ pub struct Store {
     create_lock: Mutex<()>,
     usage: Mutex<HashMap<String, Usage>>,
     next_seq: Mutex<HashMap<String, u64>>,
+    /// Root slots (`--roots`).
+    pub roots: Roots,
 }
 
 type Res<T> = std::io::Result<T>;
@@ -215,7 +427,7 @@ impl Store {
     pub fn open(root: &Path) -> Res<Store> {
         private_dir(&root.join("accounts"))?;
         make_private(root);
-        Ok(Store { root: root.to_path_buf(), locks: Default::default(), create_lock: Mutex::new(()), usage: Default::default(), next_seq: Default::default() })
+        Ok(Store { root: root.to_path_buf(), locks: Default::default(), create_lock: Mutex::new(()), usage: Default::default(), next_seq: Default::default(), roots: Roots::new(root) })
     }
 
     fn dir(&self, aid: &str) -> PathBuf {
