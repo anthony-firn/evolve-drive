@@ -1531,6 +1531,11 @@ try {
       // the first PUT waits until the test opens the gate
       if (${JSON.stringify(kind)} === 'gate') { window.__gate = new Promise((r) => { window.__openGate = r; }); let first = true;
         window.fetch = async (u, o) => { if (first && keyring(u) && o && o.method === 'PUT') { first = false; window.__atGate = true; await window.__gate; } return real(u, o); }; }
+      // the PUT is held back and fails here; the test sends it later, after the app has read the keyring again
+      if (${JSON.stringify(kind)} === 'late') window.fetch = (u, o) => {
+        if (keyring(u) && o && o.method === 'PUT') { window.__late = () => real(u, o).then((r) => r.status); return Promise.reject(new TypeError('Failed to fetch')); }
+        return real(u, o);
+      };
       if (${JSON.stringify(kind)} === 'real') window.fetch = real;
       return true;
     })()`);
@@ -1555,8 +1560,15 @@ try {
     await keyringFetch(H, 'real');
     await change(H, P1, P2);
     await changed(H, 'already had the new passphrase', 'second try finished the change');
+    // the answer is lost and the PUT reaches the node only after the app read the keyring again: the app says the
+    // change may still arrive (not that nothing changed), and the same passphrases again finish it
+    await keyringFetch(H, 'late');
     await change(H, P2, P3);
-    await changed(H, 'Passphrase changed.', 'changed from P2 to P3');
+    await statusHas(H, 'may still arrive', 'a PUT that lands after the re-read reported as uncertain');
+    assert.equal(await H.eval('window.__late()'), 200, 'the held PUT is stored after the re-read');
+    await keyringFetch(H, 'real');
+    await change(H, P2, P3);
+    await changed(H, 'already had the new passphrase', 'the same passphrases finished the change');
     // this device: the old passphrase no longer unlocks it, the new one does
     await H.click('#btn-lock'); await H.waitFor('document.getElementById("btn-unlock")', 'lock (hosted)');
     await H.fill('#pass', P1); await H.click('#btn-unlock');
@@ -1614,7 +1626,7 @@ try {
       }
     }
     await H.click('#btn-cp-back'); await H.waitFor('document.getElementById("btn-lock")', 'H back at the drive');
-    console.log('browser test: change passphrase ok (Labs off by default, mismatch, same and wrong passphrase refused, fields emptied, unreachable node, lost answer then finished, old passphrase refused and new one opens on this device and on other profiles, 409 retried once, another device wins, no passphrase in markup, address, storage or console)');
+    console.log('browser test: change passphrase ok (Labs off by default, mismatch, same and wrong passphrase refused, fields emptied, unreachable node, lost answer then finished, late PUT reported as uncertain then finished, old passphrase refused and new one opens on this device and on other profiles, 409 retried once, another device wins, no passphrase in markup, address, storage or console)');
     // a node that does not list this page's origin cannot be used from it
     await H.click('#btn-lock'); await H.waitFor('document.getElementById("btn-forget")', 'lock (hosted)');
     console.log('browser test: hosted page ok (empty address, https/localhost rule, cross-origin node via --origin)'); }

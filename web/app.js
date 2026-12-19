@@ -714,7 +714,8 @@ async function replaceKeyring(oldPass, newPass) {
       // no answer, or an error from something in front of the node: see what the node holds now
       const now = await readKeyring().catch(() => null);
       if (!now) throw new Error(LOST);
-      if (now.version === cur.version) throw new Error(`Your node did not store the change. ${NOTHING}`);
+      // the PUT may still reach the node after this read: not "nothing changed"
+      if (now.version === cur.version) throw new Error('Your node does not show the change yet, but it may still arrive. This device still unlocks with its current passphrase. Open Change passphrase again and type the same passphrases: it finishes the change if the node has it, or makes it.');
       if (now.version === cur.version + 1 && sameSeal(now.sealed, body)) return false;
       throw new Error(RACED);
     }
