@@ -472,9 +472,15 @@ impl SheetDoc {
     /// Distinct shown values in the data rows of a filter column with their counts, most `MAX_DISTINCT`.
     pub fn filter_values(&mut self, tab: &str, col: usize) -> Result<(Vec<(String, usize)>, bool)> {
         let Some(info) = self.filter_info(tab)? else { return err("there is no filter on this tab") };
+        if !(info.range[1]..=info.range[2]).contains(&col) {
+            return err("that column is not in the filter");
+        }
         let ix = self.tab_ix(tab)?;
         self.ensure_model()?;
         let t = self.layout.as_ref().unwrap().1.tabs[ix].clone();
+        if col >= t.cols.len() || info.range[0] >= t.rows.len() {
+            return err("the filter is damaged");
+        }
         let last = self.last_data_row(tab, &t, info.range[0], info.range[1], info.range[2])?;
         let h = tab_handles(&self.doc, tab)?;
         let lay = &self.layout.as_ref().unwrap().1;
@@ -483,7 +489,7 @@ impl SheetDoc {
         let mut count: HashMap<String, usize> = HashMap::new();
         let mut more = false;
         for r in info.range[0] + 1..=last.min(t.rows.len().saturating_sub(1)) {
-            let d = self.shown_text(&h, model, fm, lay, &t, ix, r, col.min(t.cols.len() - 1));
+            let d = self.shown_text(&h, model, fm, lay, &t, ix, r, col);
             if count.len() >= MAX_DISTINCT && !count.contains_key(&d) {
                 more = true;
                 continue;
@@ -1059,5 +1065,34 @@ mod tests {
         d.set_cells(&t, 0, 0, &block).unwrap();
         assert!(d.find(Some(&t), "x", &quick).unwrap().large);
         assert!(!d.find(Some(&t), "x", &FindOpts::default()).unwrap().large);
+    }
+
+    #[test]
+    fn filter_values_checks_the_column_and_survives_a_damaged_tab() {
+        let (mut a, _b, tab) = pair();
+        table(&mut a, &tab);
+        a.set_filter(&tab, 0, 0, 1).unwrap();
+        assert!(a.filter_values(&tab, 1).is_ok());
+        assert!(a.filter_values(&tab, 2).unwrap_err().0.contains("not in the filter"));
+        assert!(a.filter_values(&tab, usize::MAX).is_err());
+        // a tab another device left without columns, with a filter pointing nowhere
+        let id = new_id();
+        let m = a.doc.get_map("t").insert_container(&id, LoroMap::new()).unwrap();
+        m.insert("name", "Empty").unwrap();
+        m.insert_container("rows", LoroMovableList::new()).unwrap().push(new_id()).unwrap();
+        m.insert_container("cols", LoroMovableList::new()).unwrap();
+        for k in ["cells", "fmt", "colw"] {
+            m.insert_container(k, LoroMap::new()).unwrap();
+        }
+        a.doc.get_movable_list("tabs").push(id.clone()).unwrap();
+        a.doc.commit();
+        let row = a.lay().by_id(&id).unwrap().rows[0].clone();
+        tab_handles(&a.doc, &id).unwrap().lp.insert("fl", format!("{row}.x.y").as_str()).unwrap();
+        a.doc.commit();
+        a.gen += 1;
+        for c in [0, 1, usize::MAX] {
+            assert!(a.filter_values(&id, c).is_err());
+        }
+        assert!(a.filter_info(&id).unwrap().is_none());
     }
 }
