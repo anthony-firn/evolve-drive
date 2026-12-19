@@ -78,14 +78,18 @@ async function newDevice(name) {
   const s = (m, p) => cdp.send(m, p, sessionId);
   await s('Page.enable'); await s('Runtime.enable'); await s('DOM.enable'); await s('Log.enable');
   const logs = [];
+  const said = []; // every console call and log entry, any level (for checks that nothing secret is printed)
   cdp.listeners.push((d) => {
     if (d.sessionId !== sessionId) return;
+    if (d.method === 'Runtime.consoleAPICalled') said.push(`console.${d.params.type}: ` + d.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
+    if (d.method === 'Log.entryAdded') said.push(`${d.params.entry.level}: ${d.params.entry.text} ${d.params.entry.url || ''}`);
     if (d.method === 'Log.entryAdded' && ['error', 'warning'].includes(d.params.entry.level)) logs.push(`${d.params.entry.level}: ${d.params.entry.text} ${d.params.entry.url || ''}`);
     if (d.method === 'Runtime.consoleAPICalled' && d.params.type === 'error') logs.push('console.error: ' + d.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
     if (d.method === 'Runtime.exceptionThrown') logs.push('exception: ' + (d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text));
   });
   const dev = {
     logs,
+    said,
     name,
     session: sessionId,
     async eval(expr) { const r = await s('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception?.description || r.exceptionDetails.text) + `\n  in ${name}: ${expr.slice(0, 160)}`); return r.result.value; },
@@ -1584,7 +1588,7 @@ try {
       const where = await d.eval(`JSON.stringify([document.documentElement.outerHTML, location.href, Object.values(localStorage), Object.values(sessionStorage)])`);
       for (const pw of [P1, P2, P3, P4, K1, K2, HX]) {
         assert.ok(!where.includes(pw), `${d.name}: a passphrase is in the page, address or storage`);
-        assert.ok(!d.logs.some((l) => l.includes(pw)), `${d.name}: a passphrase is in the console`);
+        assert.ok(![...d.logs, ...d.said].some((l) => l.includes(pw)), `${d.name}: a passphrase is in the console`);
       }
     }
     await H.click('#btn-cp-back'); await H.waitFor('document.getElementById("btn-lock")', 'H back at the drive');
