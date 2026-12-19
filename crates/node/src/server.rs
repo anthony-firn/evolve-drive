@@ -1,6 +1,6 @@
-use crate::store::{valid_id, AccountFile, Added, Created, Replaced, Store};
+use crate::store::{valid_id, valid_rid, AccountFile, Added, Claimed, Created, Replaced, RootPut, Store, MAX_ROOT_VERSION, ROOT_SLOTS_PER_OWNER, SETUP_OWNER};
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::handler::Handler;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -13,6 +13,7 @@ use evolve_drive_core::keys::{verify_cert, verify_request, KdfParams, RequestAut
 use evolve_drive_core::{PairGrant, PairRequest, PairResponse, Registration};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -56,6 +57,13 @@ const TOUCH_EVERY: u64 = 600;
 const SEEN_WINDOW: u64 = 2 * CLOCK_SKEW_SECS;
 /// An operator-chosen setup code must have at least this many characters (after removing dashes and spaces).
 pub const MIN_SETUP_CODE: usize = 12;
+/// A root envelope is at most this many bytes (Evolve account spec 4.2). It is also the PUT route's own body limit, so
+/// a larger body is refused without being read whole.
+pub const MAX_ROOT_ENVELOPE: usize = 65_536;
+/// A claim body is exactly `{"token_sha256":"<64 hex>"}` (83 bytes); the route reads no more than this.
+const MAX_CLAIM_BODY: usize = 1024;
+/// Seconds since 1970: the node's clock for root slot claim times and their expiry (tests set their own).
+pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Config {
@@ -73,12 +81,16 @@ pub struct Config {
     pub origins: Vec<String>,
     /// A request body that sends nothing for this long is dropped.
     pub body_idle_timeout: Duration,
+    /// Serve the root slot routes `/v1/roots/...` (Evolve account spec 4.4). Off: those paths answer as any unknown path.
+    pub roots: bool,
+    /// The clock root slots are claimed and freed by.
+    pub roots_clock: Clock,
 }
 
 impl Config {
     /// A personal node: one account, registration closed until a setup code is set.
     pub fn new(dir: PathBuf) -> Config {
-        Config { dir, quota_bytes: 1 << 30, max_accounts: 1, web_dir: None, setup_code: None, max_objects: 100_000, origins: vec![], body_idle_timeout: Duration::from_secs(10) }
+        Config { dir, quota_bytes: 1 << 30, max_accounts: 1, web_dir: None, setup_code: None, max_objects: 100_000, origins: vec![], body_idle_timeout: Duration::from_secs(10), roots: false, roots_clock: Arc::new(now) }
     }
 }
 
@@ -456,6 +468,200 @@ async fn nothing_below() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "not found")
 }
 
+// ---- root slots (Evolve account spec 4.4, only with --roots) ----
+// Statuses, bodies and the order of checks are the spec's wire-format table: a request without a valid token (or, for
+// a claim, without the setup code or a device signature) learns nothing about the body checks.
+
+/// The `rid` path segment when it is a root record id (a segment that cannot be decoded is not one).
+fn rid_of(rid: Result<Path<String>, PathRejection>) -> Option<String> {
+    rid.ok().map(|Path(r)| r).filter(|r| valid_rid(r))
+}
+
+/// SHA-256 of the 32 bytes `x-evr-token` encodes (not of its hex text). `None` unless there is exactly one such header
+/// of exactly 64 lowercase hex characters; the callers treat that exactly like an unknown rid.
+fn root_token(h: &HeaderMap) -> Option<[u8; 32]> {
+    let mut all = h.get_all("x-evr-token").iter();
+    let (Some(v), None) = (all.next(), all.next()) else { return None };
+    let text = v.to_str().ok()?;
+    if !(text.len() == 64 && lower_hex(text)) {
+        return None;
+    }
+    let bytes: [u8; 32] = hex::decode(text).ok()?.try_into().ok()?;
+    Some(Sha256::digest(bytes).into())
+}
+
+/// The token hash of a claim body that is exactly `{"token_sha256":"<64 lowercase hex>"}`, byte for byte.
+fn claim_hash(body: &[u8]) -> Option<String> {
+    let hash = body.strip_prefix(br#"{"token_sha256":""#)?.strip_suffix(br#""}"#)?;
+    let hash = std::str::from_utf8(hash).ok()?;
+    valid_id(hash).then(|| hash.to_string())
+}
+
+fn root_not_found<T>() -> R<T> {
+    bad(404, "not found")
+}
+
+/// `POST /v1/roots/:rid/claim`. Checked in this order: rate; who claims (a device signature when any `x-evd-` request
+/// header is present, otherwise the setup code, compared as `register` does); the rid and the body; a live slot for the
+/// rid; the owner's slot count.
+async fn claim_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid: Result<Path<String>, PathRejection>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
+    app.rate(&client_key(peer, &h), "root-write", 20)?;
+    let signed = ["x-evd-account", "x-evd-device", "x-evd-time", "x-evd-sig"].iter().any(|n| h.contains_key(*n));
+    let owner = if signed {
+        let a = auth_of(&h)?;
+        // the signature covers the whole body: one the route did not read whole cannot be checked
+        let Ok(b) = &body else { return bad(401, "bad signature") };
+        let a = app.authenticate(&a.account, &h, &m, &uri, b)?;
+        app.not_replayed(&a.account, &a.sig)?;
+        a.account
+    } else {
+        let typed = normalize_code(&hdr(&h, "x-evd-setup").unwrap_or_default());
+        if !app.cfg.setup_code.as_ref().is_some_and(|code| ct_eq(&normalize_code(code), &typed)) {
+            return bad(403, "wrong setup code");
+        }
+        SETUP_OWNER.to_string()
+    };
+    let (Some(rid), Some(hash)) = (rid_of(rid), body.ok().and_then(|b| claim_hash(&b))) else { return bad(400, "bad claim") };
+    let now = (app.cfg.roots_clock)();
+    match blk(&app, move |st| st.roots.claim(&rid, &owner, &hash, now, ROOT_SLOTS_PER_OWNER)).await?? {
+        Claimed::Ok => Ok(Json(json!({ "ok": true }))),
+        Claimed::Exists => bad(409, "slot exists"),
+        Claimed::Limit => bad(409, "slot limit"),
+    }
+}
+
+/// A root envelope (spec 4.2) as the node checks it: exactly these keys at both levels (no key twice), the constants,
+/// and each value of its stated kind. The node cannot check that it opens.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    format: String,
+    v: u64,
+    rid: String,
+    version: u64,
+    kdf: EnvelopeKdf,
+    norm: String,
+    aead: String,
+    nonce: String,
+    ct: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeKdf {
+    alg: String,
+    m: u64,
+    t: u64,
+    p: u64,
+    salt: String,
+}
+
+/// Bytes of canonical unpadded base64url text.
+fn b64url_len(s: &str) -> Option<usize> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).ok().map(|b| b.len())
+}
+
+impl Envelope {
+    /// The four constants of the wire-format table plus `alg`; `version` from 1 to 2^53 - 1; the key derivation
+    /// settings inside the openers' clamp (spec 4.1); a 16-byte salt, a 12-byte nonce and a ciphertext at least a tag
+    /// long, as unpadded base64url.
+    fn ok(&self) -> bool {
+        let k = &self.kdf;
+        self.format == "evolve-root"
+            && self.v == 1
+            && self.norm == "EVN1"
+            && self.aead == "A256GCM"
+            && k.alg == "argon2id"
+            && (1..=MAX_ROOT_VERSION).contains(&self.version)
+            && (19_456..=131_072).contains(&k.m)
+            && (2..=6).contains(&k.t)
+            && k.p == 1
+            && k.m.saturating_mul(k.t) <= 393_216
+            && b64url_len(&k.salt) == Some(16)
+            && b64url_len(&self.nonce) == Some(12)
+            && b64url_len(&self.ct).is_some_and(|n| n >= 16)
+    }
+}
+
+/// The envelope text and its version, when the body is a valid envelope.
+fn envelope_of(body: &[u8]) -> Option<(String, Envelope)> {
+    // serde also reads a struct from a JSON array (fields in order): only objects are taken, at both levels
+    let objects = |v: serde_json::Value| v.as_object().and_then(|o| o.get("kdf")).is_some_and(|k| k.is_object());
+    if !serde_json::from_slice(body).is_ok_and(objects) {
+        return None;
+    }
+    let e: Envelope = serde_json::from_slice(body).ok()?;
+    let text = String::from_utf8(body.to_vec()).ok()?;
+    e.ok().then_some((text, e))
+}
+
+/// `PUT /v1/roots/:rid`. Checked in this order: rate; the rid and the token; size (the route reads at most
+/// `MAX_ROOT_ENVELOPE` bytes, before any parsing); the envelope; its `rid`; then, under the slots' lock, the token again
+/// and the version.
+async fn put_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid: Result<Path<String>, PathRejection>, h: HeaderMap, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
+    app.rate(&client_key(peer, &h), "root-write", 20)?;
+    let now = (app.cfg.roots_clock)();
+    let (Some(rid), Some(token)) = (rid_of(rid), root_token(&h)) else { return root_not_found() };
+    let found = {
+        let rid = rid.clone();
+        blk(&app, move |st| st.roots.holds(&rid, &token, now)).await?
+    };
+    if !found {
+        return root_not_found();
+    }
+    let body = match body {
+        Ok(b) => b,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return bad(413, "too large"),
+        Err(_) => return bad(400, "bad envelope"),
+    };
+    let Some((text, e)) = envelope_of(&body) else { return bad(400, "bad envelope") };
+    if e.rid != rid {
+        return bad(400, "rid mismatch");
+    }
+    match blk(&app, move |st| st.roots.put(&rid, &token, e.version, &text, now)).await?? {
+        RootPut::Ok => Ok(Json(json!({ "ok": true }))),
+        RootPut::NotFound => root_not_found(),
+        RootPut::NotHigher => bad(409, "version must increase"),
+    }
+}
+
+/// `GET /v1/roots/:rid`: the envelope bytes exactly as stored, never cached.
+async fn get_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid: Result<Path<String>, PathRejection>, h: HeaderMap) -> R<Response> {
+    app.rate(&client_key(peer, &h), "root-read", 60)?;
+    let now = (app.cfg.roots_clock)();
+    let (Some(rid), Some(token)) = (rid_of(rid), root_token(&h)) else { return root_not_found() };
+    let Some(envelope) = blk(&app, move |st| st.roots.envelope(&rid, &token, now)).await? else { return root_not_found() };
+    Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], envelope).into_response())
+}
+
+/// `DELETE /v1/roots/:rid`: erases the envelope and the slot.
+async fn delete_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid: Result<Path<String>, PathRejection>, h: HeaderMap) -> R<Json<serde_json::Value>> {
+    app.rate(&client_key(peer, &h), "root-write", 20)?;
+    let now = (app.cfg.roots_clock)();
+    let (Some(rid), Some(token)) = (rid_of(rid), root_token(&h)) else { return root_not_found() };
+    if !blk(&app, move |st| st.roots.delete(&rid, &token, now)).await?? {
+        return root_not_found();
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Paths no route matched. With `--roots`, nothing lives under `/v1/roots` but its routes, and no such request is
+/// answered by the app folder (a static file server answers some paths with a redirect, which would carry
+/// `x-evr-token` to another host). Everything else goes where it went before: the app folder, or a plain 404.
+async fn unknown_path(web: Option<ServeDir>, req: axum::extract::Request) -> Response {
+    let p = req.uri().path();
+    if p == "/v1/roots" || p.starts_with("/v1/roots/") {
+        return ApiError(StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    match web {
+        Some(mut w) => match tower::Service::call(&mut w, req).await {
+            Ok(r) => r.into_response(),
+            Err(never) => match never {},
+        },
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn add_device(app: &Arc<App>, aid: &str, dev: String, cert: String) -> R<()> {
     let (aid, quota, objs) = (aid.to_string(), app.cfg.quota_bytes, app.cfg.max_objects);
     match blk(app, move |st| st.add_device(&aid, &dev, &cert, quota, objs)).await?? {
@@ -794,8 +1000,14 @@ fn router(app: Arc<App>) -> Router {
         .route("/v2/pair/:np/response", put(response_put).get(response_get))
         .route("/v2/pair/:np/confirm", put(confirm_put).get(confirm_get))
         .route("/v2/pair/:np/grant", put(grant_put).get(grant_get));
-    if let Some(web) = &app.cfg.web_dir {
-        r = r.fallback_service(ServeDir::new(web));
+    let web = app.cfg.web_dir.as_ref().map(ServeDir::new);
+    if app.cfg.roots {
+        r = r
+            .route("/v1/roots/:rid", get(get_root).put(put_root.layer(DefaultBodyLimit::max(MAX_ROOT_ENVELOPE))).delete(delete_root))
+            .route("/v1/roots/:rid/claim", post(claim_root.layer(DefaultBodyLimit::max(MAX_CLAIM_BODY))))
+            .fallback(move |req: axum::extract::Request| unknown_path(web.clone(), req));
+    } else if let Some(web) = web {
+        r = r.fallback_service(web);
     }
     // The same policy as the hosted site; it applies to the node's own pages and API replies.
     r = r

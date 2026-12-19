@@ -19,6 +19,7 @@ hex = "0.4"
 blake3 = "1"
 ed25519-dalek = "2"
 ureq = { version = "2", default-features = false }
+sha2 = "0.10" # SHA-256 of root slot tokens (Evolve account spec 4.4); already in the build through spake2 and ed25519-dalek
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # open flags only (O_NOFOLLOW, O_NONBLOCK): already in the build through tokio
