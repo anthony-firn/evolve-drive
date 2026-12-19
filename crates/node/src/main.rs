@@ -19,7 +19,8 @@ fn usage() -> ! {
          encryption outside localhost).\n\
          --roots serves the Evolve account root record slots (/v1/roots/...); off by default.\n\
          `roots list` shows the slots in DIR, `roots remove RID` erases one (a slot whose token is lost);\n\
-         both work while the node runs."
+         both work while the node runs. Run them as the node's user: `roots remove` takes the lock file the\n\
+         node makes at its first claim and never makes one."
     );
     std::process::exit(2)
 }

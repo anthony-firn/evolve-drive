@@ -186,7 +186,8 @@ Operator commands, local only: `evolve-drive-node roots list [--dir DIR]` prints
 the version and size, or the time an empty slot has left), never a token or hash; `evolve-drive-node roots remove RID
 [--dir DIR]` erases one slot whatever it holds (for a slot whose token is lost). Both work while the node runs: `remove`
 takes the slot folder's lock file, as the node's writes do; `list` takes no lock (slot files are only ever replaced
-whole).
+whole). `remove` never makes the lock file (run as another user, it would make one the node cannot open): with none, it
+removes nothing and says so. Run both as the node's user.
 
 ## Files and folders
 

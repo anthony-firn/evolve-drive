@@ -262,12 +262,24 @@ impl Roots {
     }
 
     /// The operator's `roots remove`: erases the slot file for `rid` whatever it holds. `Ok(false)`: there is none.
+    /// It takes the lock file the node made but never makes one: run as another user (with sudo, say), it would make a
+    /// file the node cannot open, and every later write would fail. Without one it removes nothing (an error).
     pub fn remove(&self, rid: &str) -> Res<bool> {
         let Some(path) = self.file(rid) else { return Ok(false) };
-        if !self.dir.is_dir() {
-            return Ok(false);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
-        let _l = self.locked()?;
+        let _g = self.lock.lock().unwrap();
+        let lock = match fs::OpenOptions::new().write(true).open(self.dir.join(".lock")) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(std::io::Error::new(e.kind(), "no lock file in the slot folder (the node makes it at the first claim); nothing removed"));
+            }
+            Err(e) => return Err(e),
+        };
+        lock.lock()?;
         match fs::remove_file(path) {
             Ok(()) => {
                 self.sync_dir();

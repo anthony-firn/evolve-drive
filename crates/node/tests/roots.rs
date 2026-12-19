@@ -914,6 +914,19 @@ fn the_operator_lists_and_removes_slots_while_the_node_runs() {
     assert_eq!(n.claim(&rid(5), &hash(&token(5))).status, 200);
     let (_, out, _) = run(&["roots", "list"]);
     assert!(out.lines().any(|l| l.starts_with(&rid(5)) && l.contains("freed (no PUT within an hour)")), "{out}");
+    // a slot folder without the lock file (the node makes it at its first claim): remove makes none and removes nothing
+    let bare = tempfile::tempdir().unwrap();
+    std::fs::create_dir(bare.path().join("roots")).unwrap();
+    std::fs::copy(roots.join(&r1), bare.path().join("roots").join(&r1)).unwrap();
+    let o = std::process::Command::new(bin).args(["roots", "remove", r1.as_str(), "--dir"]).arg(bare.path()).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no lock file"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(bare.path().join("roots").join(&r1).exists());
+    assert!(!bare.path().join("roots").join(".lock").exists());
+    // and an unknown rid there is simply not there
+    let o = std::process::Command::new(bin).args(["roots", "remove", rid(9).as_str(), "--dir"]).arg(bare.path()).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(!bare.path().join("roots").join(".lock").exists());
     // an empty data folder
     let empty = tempfile::tempdir().unwrap();
     let o = std::process::Command::new(bin).args(["roots", "list", "--dir"]).arg(empty.path()).output().unwrap();
