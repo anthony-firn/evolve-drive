@@ -425,7 +425,10 @@ async fn put_keyring(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, 
     app.not_replayed(&a.account, &a.sig)?;
     let bad_update = || ApiError(StatusCode::BAD_REQUEST, "bad keyring update");
     // serde also reads a struct from a JSON array (fields in order): only objects are taken, at every level
-    let objects = |v: serde_json::Value| v.is_object() && v["sealed_keyring"].is_object() && v["sealed_keyring"]["kdf"].is_object();
+    let objects = |v: serde_json::Value| {
+        let sealed = v.as_object().and_then(|o| o.get("sealed_keyring")).and_then(|s| s.as_object());
+        sealed.and_then(|s| s.get("kdf")).is_some_and(|k| k.is_object())
+    };
     if !serde_json::from_slice(&body).is_ok_and(objects) {
         return Err(bad_update());
     }
