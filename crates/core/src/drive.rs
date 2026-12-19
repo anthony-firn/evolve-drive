@@ -12,7 +12,7 @@
 //! Local changes leave as encrypted updates: the ops this device created since the last
 //! acknowledged upload, padded to a size bucket and sealed with a subkey of the drive key.
 
-use crate::crypto::{blake3_hex, open, pad_prefixed, seal, unpad_prefixed};
+use crate::crypto::{blake3_hex, is_zero, open, pad_prefixed, seal, unpad_prefixed};
 use crate::error::{err, Error, Result};
 use crate::files::{encrypt_file, Blob};
 use crate::keys::*;
@@ -20,6 +20,7 @@ use crate::sheet::SheetDoc;
 use loro::{CounterSpan, ExportMode, IdSpan, LoroDoc, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -43,6 +44,14 @@ pub struct Registration {
     pub sealed_keyring: Sealed,
     /// BLAKE3 of the recovery token (see `SecretKey::recovery_token`).
     pub recovery_hash: String,
+}
+
+/// What the keyring replace route takes (`PUT /v1/accounts/:aid/keyring`, Evolve account spec 4.6): the keyring
+/// sealed under a new passphrase, and a version one higher than the one the node holds.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeyringUpdate {
+    pub version: u64,
+    pub sealed_keyring: Sealed,
 }
 
 /// Secrets of one signed-in device, sealed for local storage.
@@ -117,9 +126,28 @@ impl Drive {
         if passphrase.trim().chars().count() < 8 {
             return err("passphrase must have at least 8 characters");
         }
-        let (keyring, device, sk) = (Keyring::generate(), DeviceKeys::generate(), SecretKey::generate());
+        Drive::register_new(passphrase, kdf, Keyring::generate(), SecretKey::generate())
+    }
+
+    /// Creates a derived account (Evolve account spec 3.2, Drive `ensure`): as `create_account`, except that the
+    /// Secret Key and the account signing seed are given, so a retry with the same two reaches the same account id.
+    /// The box secret, the drive key and the device keys are random, as in `create_account`. Not reachable from the
+    /// web app or the node yet. All-zero inputs are refused.
+    pub fn create_derived_account(passphrase: &str, kdf: KdfParams, secret_key: SecretKey, sign_seed: &[u8; 32]) -> Result<(Drive, Registration)> {
+        if passphrase.trim().chars().count() < 8 {
+            return err("passphrase must have at least 8 characters");
+        }
+        if is_zero(&secret_key.0) {
+            return err("the Secret Key is empty");
+        }
+        Drive::register_new(passphrase, kdf, Keyring::from_sign_seed(sign_seed)?, secret_key)
+    }
+
+    fn register_new(passphrase: &str, kdf: KdfParams, keyring: Keyring, sk: SecretKey) -> Result<(Drive, Registration)> {
+        let device = DeviceKeys::generate();
         let account_id = keyring.account_id();
-        let sealed = seal_with_passphrase(passphrase, &sk, kdf, &account_id, &serde_json::to_vec(&keyring)?)?;
+        let plaintext = Zeroizing::new(serde_json::to_vec(&keyring)?);
+        let sealed = seal_with_passphrase(passphrase, &sk, kdf, &account_id, &plaintext)?;
         let reg = Registration {
             account_id,
             account_pub: hex::encode(keyring.sign_pub()),
@@ -142,6 +170,29 @@ impl Drive {
         let device = DeviceKeys::generate();
         let (pubhex, cert) = (hex::encode(device.sign_pub()), make_cert(&keyring, &device.sign_pub()));
         Ok((Drive::from_parts(keyring, device, sk), pubhex, cert))
+    }
+
+    /// Re-seals the account keyring under a new passphrase with the same Secret Key, for the keyring replace route
+    /// (Evolve account spec 4.6 and 5.1). `current` is the sealed keyring the node holds and `current_version` its
+    /// `keyring_version` (0 when it has none); the result carries `current_version + 1`. Fails closed: unless the
+    /// old passphrase opens `current` and what it opens is this device's keyring, nothing is sealed. The opened
+    /// bytes are sealed again unchanged, so the Secret Key, signing seed, box secret, drive key (and the recovery
+    /// hash) stay the same and fields a newer client added are kept. The seal stays `Sealed` v1 (spec 7). This
+    /// device's local state (`seal_state`) is separate: the caller re-seals it if it uses the same passphrase.
+    pub fn change_passphrase(&self, current: &Sealed, current_version: u64, old_passphrase: &str, new_passphrase: &str, kdf: KdfParams) -> Result<KeyringUpdate> {
+        if new_passphrase.trim().chars().count() < 8 {
+            return err("passphrase must have at least 8 characters");
+        }
+        let version = current_version.checked_add(1).ok_or_else(|| Error("keyring version out of range".into()))?;
+        let account_id = self.account_id();
+        let plaintext = Zeroizing::new(open_with_passphrase(old_passphrase, &self.secret_key, &account_id, current)?);
+        // A fixed message: a serde error could quote part of the plaintext.
+        let opened: Keyring = serde_json::from_slice(&plaintext).map_err(|_| Error("unreadable keyring".into()))?;
+        if !opened.same_secrets(&self.keyring) {
+            return err("the stored keyring is not this device's keyring");
+        }
+        let sealed_keyring = seal_with_passphrase(new_passphrase, &self.secret_key, kdf, &account_id, &plaintext)?;
+        Ok(KeyringUpdate { version, sealed_keyring })
     }
 
     pub fn account_id(&self) -> String {

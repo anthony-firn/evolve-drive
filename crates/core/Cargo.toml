@@ -29,3 +29,8 @@ spake2 = "0.4"
 [features]
 # xlsx import and export (adds the zip and XML code; see docs/DESIGN.md for the measured size)
 xlsx = ["dep:ironcalc", "dep:zip"]
+
+[dev-dependencies]
+# HKDF-SHA256 for the Evolve account vectors (tests/account_vectors.rs); both are already in Cargo.lock via spake2.
+hkdf = "0.12"
+sha2 = "0.10"

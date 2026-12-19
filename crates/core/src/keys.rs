@@ -1,6 +1,6 @@
 //! Account keys, device keys, the sealed keyring, device certificates and signed requests.
 
-use crate::crypto::{base32, blake3_hex, derive, group, open, random, seal, unbase32};
+use crate::crypto::{base32, blake3_hex, ct_eq, derive, group, is_zero, open, random, seal, unbase32};
 use crate::error::{err, Error, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -47,11 +47,25 @@ impl Keyring {
     pub fn generate() -> Self {
         Keyring { sign_seed: random(), box_secret: random(), drive_key: random() }
     }
+    /// A keyring for a derived account (Evolve account spec 2 and 3.2): the signing seed is given, so the account
+    /// id follows from it; the box secret and the drive key are random, as in `generate`. An all-zero seed is
+    /// refused (a wiped buffer, never a real seed).
+    pub fn from_sign_seed(sign_seed: &[u8; 32]) -> Result<Self> {
+        if is_zero(sign_seed) {
+            return err("the account signing seed is empty");
+        }
+        Ok(Keyring { sign_seed: *sign_seed, box_secret: random(), drive_key: random() })
+    }
     pub fn sign_pub(&self) -> [u8; 32] {
         SigningKey::from_bytes(&self.sign_seed).verifying_key().to_bytes()
     }
     pub fn account_id(&self) -> String {
         account_id_for(&self.sign_pub())
+    }
+    /// Whether both hold the same three secrets, compared in constant time.
+    pub(crate) fn same_secrets(&self, other: &Keyring) -> bool {
+        // `&`, not `&&`: all three are always compared.
+        ct_eq(&self.sign_seed, &other.sign_seed) & ct_eq(&self.box_secret, &other.box_secret) & ct_eq(&self.drive_key, &other.drive_key)
     }
     /// Subkey for one purpose, e.g. "manifest" or "update".
     pub fn subkey(&self, purpose: &str) -> [u8; 32] {
@@ -140,8 +154,14 @@ pub struct Sealed {
     pub ct: String,
 }
 
+/// Drive's passphrase rule for `Sealed` v1, kept forever for v1 (Evolve account spec 7, vector H8): Rust
+/// `str::trim` (Unicode White_Space), no normalization.
+pub fn legacy_passphrase(passphrase: &str) -> &str {
+    passphrase.trim()
+}
+
 fn passphrase_key(passphrase: &str, sk: &SecretKey, kdf: KdfParams, salt: &[u8]) -> Result<[u8; 32]> {
-    let mut stretched = argon2id(passphrase.trim().as_bytes(), salt, kdf, 32)?;
+    let mut stretched = argon2id(legacy_passphrase(passphrase).as_bytes(), salt, kdf, 32)?;
     let mut material = stretched.clone();
     material.extend_from_slice(&sk.0);
     let key = derive("evolve-drive v1 passphrase key", &material);

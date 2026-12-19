@@ -44,6 +44,16 @@ pub fn blake3_hex(data: &[u8]) -> String {
     hex::encode(blake3::hash(data).as_bytes())
 }
 
+/// Equality for secrets: the time taken depends on the lengths only, not on where the bytes differ.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| std::hint::black_box(d | (x ^ y))) == 0
+}
+
+/// Whether every byte is zero (a wiped buffer, never a real key), in time that depends on the length only.
+pub(crate) fn is_zero(a: &[u8]) -> bool {
+    a.iter().fold(0u8, |d, x| std::hint::black_box(d | x)) == 0
+}
+
 /// Size bucket for padding. Small items snap to powers of two from 256 bytes to 1 MiB;
 /// bigger ones to multiples of 1 MiB. The node learns only the bucket.
 pub fn bucket(n: usize) -> usize {
@@ -147,6 +157,14 @@ mod tests {
             assert_eq!(unpad_prefixed(&p).unwrap(), data);
         }
         assert_eq!(pad_prefixed(b"a").len(), pad_prefixed(b"abcdefghij").len());
+    }
+
+    #[test]
+    fn constant_time_helpers() {
+        assert!(ct_eq(b"", b"") && ct_eq(&[1, 2, 3], &[1, 2, 3]));
+        assert!(!ct_eq(&[1, 2, 3], &[1, 2, 4]) && !ct_eq(&[0, 2, 3], &[1, 2, 3]) && !ct_eq(&[1, 2], &[1, 2, 3]));
+        assert!(is_zero(&[0; 32]) && is_zero(&[]));
+        assert!(!is_zero(&[0, 0, 0, 1]) && !is_zero(&[0x80, 0, 0, 0]));
     }
 
     #[test]
