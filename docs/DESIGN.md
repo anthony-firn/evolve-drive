@@ -36,6 +36,7 @@ beyond sizes and timing; a revoked device that already holds the drive key (see 
   it (method, path, time, body hash). Requests expire after 5 minutes.
 - A device stores its keys sealed under a local passphrase plus the Secret Key. KDF settings read from the node or from
   storage are clamped (at most 256 MiB, 10 passes, 4 lanes) before use, so a hostile node cannot make the page hang.
+  A new seal outside that range is refused before any work, so no keyring is sealed that could not be opened again.
 
 ## Pairing a new device
 

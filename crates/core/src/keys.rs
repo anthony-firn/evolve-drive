@@ -130,10 +130,20 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
-    /// Argon2id, 64 MiB, 3 passes (the same as Evolve Health).
+    /// Argon2id, 64 MiB, 3 passes (the same as Evolve Health). New seals should use this.
     pub const DEFAULT: KdfParams = KdfParams { m_kib: 64 * 1024, t: 3, p: 1 };
     /// For tests only.
     pub const FAST: KdfParams = KdfParams { m_kib: 64, t: 1, p: 1 };
+
+    /// The one range check for both seal and open: 8 KiB to 256 MiB, 1 to 10 passes, 1 to 4 lanes. Settings read
+    /// from the node or from storage must not exhaust memory or time, and a seal must never be made that the open
+    /// side refuses. This bounds cost only and does not judge strength: callers should seal with `DEFAULT`.
+    pub(crate) fn check(self) -> Result<()> {
+        if !(8..=256 * 1024).contains(&self.m_kib) || !(1..=10).contains(&self.t) || !(1..=4).contains(&self.p) {
+            return err("key derivation settings are out of range");
+        }
+        Ok(())
+    }
 }
 
 pub fn argon2id(password: &[u8], salt: &[u8], p: KdfParams, out_len: usize) -> Result<Vec<u8>> {
@@ -170,7 +180,10 @@ fn passphrase_key(passphrase: &str, sk: &SecretKey, kdf: KdfParams, salt: &[u8])
     Ok(key)
 }
 
+/// Refuses `kdf` outside `KdfParams::check` before any work, so nothing is sealed that `open_with_passphrase` would
+/// refuse. Callers should pass `KdfParams::DEFAULT`.
 pub fn seal_with_passphrase(passphrase: &str, sk: &SecretKey, kdf: KdfParams, aad: &str, plaintext: &[u8]) -> Result<Sealed> {
+    kdf.check()?;
     let salt: [u8; 16] = random();
     let key = passphrase_key(passphrase, sk, kdf, &salt)?;
     let ct = seal(&key, aad.as_bytes(), plaintext);
@@ -182,9 +195,7 @@ pub fn open_with_passphrase(passphrase: &str, sk: &SecretKey, aad: &str, sealed:
         return err("unknown sealed format");
     }
     // The parameters come from the node or from storage: a hostile value must not exhaust memory or time.
-    if sealed.kdf.m_kib > 256 * 1024 || sealed.kdf.t > 10 || sealed.kdf.p > 4 || sealed.kdf.m_kib < 8 || sealed.kdf.t < 1 || sealed.kdf.p < 1 {
-        return err("key derivation settings are out of range");
-    }
+    sealed.kdf.check()?;
     let salt = hex::decode(&sealed.salt).map_err(|_| Error("bad salt".into()))?;
     let ct = hex::decode(&sealed.ct).map_err(|_| Error("bad ciphertext".into()))?;
     let key = passphrase_key(passphrase, sk, sealed.kdf, &salt)?;
@@ -282,6 +293,17 @@ mod tests {
         }
         let kit = sk.display();
         assert_eq!(SecretKey::parse(&kit.to_lowercase()).unwrap().0, sk.0);
+    }
+
+    #[test]
+    fn kdf_range_ends_are_exact() {
+        // Seal and open share this check; the top end is tested here, not by running Argon2 at 256 MiB.
+        let ok = |m_kib, t, p| KdfParams { m_kib, t, p }.check().is_ok();
+        assert!(ok(8, 1, 1) && ok(256 * 1024, 10, 4) && ok(256 * 1024, 1, 1) && ok(8, 10, 1) && ok(8, 1, 4));
+        assert!(KdfParams::DEFAULT.check().is_ok() && KdfParams::FAST.check().is_ok());
+        for (m_kib, t, p) in [(7, 1, 1), (256 * 1024 + 1, 1, 1), (8, 0, 1), (8, 11, 1), (8, 1, 0), (8, 1, 5), (0, 0, 0), (u32::MAX, u32::MAX, u32::MAX)] {
+            assert_eq!(KdfParams { m_kib, t, p }.check().unwrap_err().0, "key derivation settings are out of range");
+        }
     }
 
     #[test]

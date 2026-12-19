@@ -320,9 +320,9 @@ fn change_passphrase_fails_closed() {
     let (_, other) = Drive::create_account(PASS, KdfParams::FAST).unwrap();
     errors.push(change(&other.sealed_keyring, PASS, NEW_PASS));
     // A keyring this passphrase and Secret Key open under this account id, but not this device's: all of it, or
-    // only the drive key, or only the box secret, differs.
+    // only the signing seed, or only the drive key, or only the box secret, differs.
     let mut swapped = vec![serde_json::to_vec(&Keyring::generate()).unwrap()];
-    for field in ["drive_key", "box_secret"] {
+    for field in ["sign_seed", "drive_key", "box_secret"] {
         let mut v = plain.clone();
         v[field] = hex::encode([7u8; 32]).into();
         swapped.push(serde_json::to_vec(&v).unwrap());
@@ -340,6 +340,13 @@ fn change_passphrase_fails_closed() {
     errors.push(change(&reg.sealed_keyring, PASS, "short"));
     let hostile = Sealed { kdf: KdfParams { m_kib: 4 * 1024 * 1024, t: 1, p: 1 }, ..reg.sealed_keyring.clone() };
     errors.push(change(&hostile, PASS, NEW_PASS));
+    // A seal format this code does not know (v 2), and a salt that is not hex.
+    let v2 = change(&Sealed { v: 2, ..reg.sealed_keyring.clone() }, PASS, NEW_PASS);
+    assert_eq!(v2.0, "unknown sealed format");
+    errors.push(v2);
+    let bad_salt = change(&Sealed { salt: "zz".repeat(16), ..reg.sealed_keyring.clone() }, PASS, NEW_PASS);
+    assert_eq!(bad_salt.0, "bad salt");
+    errors.push(bad_salt);
     let mut ct = hex::decode(&reg.sealed_keyring.ct).unwrap();
     ct[40] ^= 1;
     errors.push(change(&Sealed { ct: hex::encode(ct), ..reg.sealed_keyring.clone() }, PASS, NEW_PASS));
@@ -352,6 +359,66 @@ fn change_passphrase_fails_closed() {
     }
     // Nothing changed: the old seal still opens with the old passphrase.
     assert!(Drive::recover(&aid, &reg.sealed_keyring, PASS, &display).is_ok());
+}
+
+/// Settings `open_with_passphrase` refuses: one past each end of each range. Were a seal not to check them, none
+/// would cost more than one 256 MiB Argon2 pass.
+const OUT_OF_RANGE: [KdfParams; 6] = [
+    KdfParams { m_kib: 7, t: 1, p: 1 },
+    KdfParams { m_kib: 256 * 1024 + 1, t: 1, p: 1 },
+    KdfParams { m_kib: 64, t: 0, p: 1 },
+    KdfParams { m_kib: 64, t: 11, p: 1 },
+    KdfParams { m_kib: 64, t: 1, p: 0 },
+    KdfParams { m_kib: 64, t: 1, p: 5 },
+];
+
+#[test]
+fn out_of_range_kdf_settings_are_refused_on_every_seal() {
+    let (d, reg) = Drive::create_account(PASS, KdfParams::FAST).unwrap();
+    let display = d.secret_key_display();
+    let sk = SecretKey::parse(&display).unwrap();
+    let aid = d.account_id();
+    let k = d.read_key();
+    let held = [hex::encode(sk.0), hex::encode(k.sign_seed), hex::encode(k.box_secret), hex::encode(k.drive_key)];
+    let mut secrets = vec![PASS, NEW_PASS, "local pass phrase", display.as_str()];
+    secrets.extend(held.iter().map(String::as_str));
+    for kdf in OUT_OF_RANGE {
+        // Each entry point that seals returns an error, so there is no Registration, KeyringUpdate or Sealed for the
+        // caller to send to the node or write to storage.
+        let errors = [
+            Drive::create_account(PASS, kdf).err().unwrap(),
+            Drive::create_derived_account(PASS, kdf, d1_key(), &d4_seed()).err().unwrap(),
+            d.change_passphrase(&reg.sealed_keyring, 0, PASS, NEW_PASS, kdf).unwrap_err(),
+            d.seal_state("local pass phrase", kdf).unwrap_err(),
+            seal_with_passphrase(PASS, &sk, kdf, &aid, b"x").unwrap_err(),
+        ];
+        for e in &errors {
+            assert_eq!(e.0, "key derivation settings are out of range", "{kdf:?}");
+            assert_no_secret(e, &secrets);
+        }
+    }
+    // The keyring the node holds is untouched: the old passphrase still opens it and an in-range change still works.
+    assert!(Drive::recover(&aid, &reg.sealed_keyring, PASS, &display).is_ok());
+    assert_eq!(d.change_passphrase(&reg.sealed_keyring, 0, PASS, NEW_PASS, KdfParams::FAST).unwrap().version, 1);
+}
+
+#[test]
+fn kdf_settings_at_the_range_ends_still_seal_and_open() {
+    // The low end of each range and the top of passes and lanes (Argon2 itself needs 8 KiB per lane). The 256 MiB
+    // top is checked in keys.rs on the shared check, without running Argon2 at that size.
+    let derived_display = vector("D2 drive display n0");
+    for kdf in [KdfParams { m_kib: 8, t: 1, p: 1 }, KdfParams { m_kib: 8, t: 10, p: 1 }, KdfParams { m_kib: 32, t: 1, p: 4 }] {
+        let (d, reg) = Drive::create_account(PASS, kdf).unwrap();
+        let display = d.secret_key_display();
+        assert_eq!(reg.sealed_keyring.kdf, kdf);
+        assert_eq!(Drive::recover(&reg.account_id, &reg.sealed_keyring, PASS, &display).unwrap().0.account_id(), reg.account_id);
+        let (_, dreg) = Drive::create_derived_account(PASS, kdf, d1_key(), &d4_seed()).unwrap();
+        assert!(Drive::recover(D4_ACCOUNT_ID, &dreg.sealed_keyring, PASS, &derived_display).is_ok());
+        let up = d.change_passphrase(&reg.sealed_keyring, 0, PASS, NEW_PASS, kdf).unwrap();
+        assert!(Drive::recover(&reg.account_id, &up.sealed_keyring, NEW_PASS, &display).is_ok());
+        let st = d.seal_state("local pass phrase", kdf).unwrap();
+        assert_eq!(Drive::unlock(&st, "local pass phrase", &display).unwrap().device_pub(), d.device_pub());
+    }
 }
 
 #[test]

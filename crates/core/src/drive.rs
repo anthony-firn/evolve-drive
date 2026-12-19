@@ -177,8 +177,9 @@ impl Drive {
     /// `keyring_version` (0 when it has none); the result carries `current_version + 1`. Fails closed: unless the
     /// old passphrase opens `current` and what it opens is this device's keyring, nothing is sealed. The opened
     /// bytes are sealed again unchanged, so the Secret Key, signing seed, box secret, drive key (and the recovery
-    /// hash) stay the same and fields a newer client added are kept. The seal stays `Sealed` v1 (spec 7). This
-    /// device's local state (`seal_state`) is separate: the caller re-seals it if it uses the same passphrase.
+    /// hash) stay the same and fields a newer client added are kept. The seal stays `Sealed` v1 (spec 7). `kdf`
+    /// should be `KdfParams::DEFAULT`; settings the open side would refuse are refused here and nothing is sealed.
+    /// This device's local state (`seal_state`) is separate: the caller re-seals it if it uses the same passphrase.
     pub fn change_passphrase(&self, current: &Sealed, current_version: u64, old_passphrase: &str, new_passphrase: &str, kdf: KdfParams) -> Result<KeyringUpdate> {
         if new_passphrase.trim().chars().count() < 8 {
             return err("passphrase must have at least 8 characters");
