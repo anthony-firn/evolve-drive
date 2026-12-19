@@ -112,14 +112,14 @@ characters). The node never receives anything that opens a record.
 Routes. Each checks in the order given, so a request without a valid token (for a claim: without the setup code or a
 device signature) learns nothing about the body checks. Errors are `{"error":"<text>"}` with the texts quoted here.
 
-- `POST /v1/roots/<rid>/claim`, body exactly `{"token_sha256":"<64 lowercase hex>"}`, byte for byte (no spaces, no
-  other key). Rate; then who claims: when any `x-evd-` request header is present, a device of an account on this node
-  (the signed-request check every signed route uses: 400, 401 or 403 as there, and a signature already used is 409
-  `replayed request`; a body the route did not read whole cannot be checked and is 401 `bad signature`); otherwise the
-  setup code in `x-evd-setup`, compared as registration compares it (spaces and dashes removed, letters uppercased,
-  BLAKE3 of both), 403 `wrong setup code` (also when the node has no setup code). Then the rid and the body, 400
-  `bad claim`; a slot for the rid, 409 `slot exists`; the owner's count, 409 `slot limit`; then 200 `{"ok":true}`, an
-  empty slot holding the hash.
+- `POST /v1/roots/<rid>/claim`, body exactly `{"token_sha256":"<64 lowercase hex>"}`, byte for byte (no spaces, no other
+  key). Rate; then who claims: when any device header (`x-evd-account`, `-device`, `-time`, `-sig`) is present, a device
+  of an account on this node (the signed-request check every signed route uses: 400, 401 or 403 as there, and a
+  signature already used is 409 `replayed request`; a body the route did not read whole cannot be checked and is 401
+  `bad signature`); otherwise the setup code in `x-evd-setup`, compared as registration compares it (spaces and dashes
+  removed, letters uppercased, BLAKE3 of both), 403 `wrong setup code` (also when the node has no setup code). Then the
+  rid and the body, 400 `bad claim`; a slot for the rid, 409 `slot exists`; the owner's count, 409 `slot limit`; then
+  200 `{"ok":true}`, an empty slot holding the hash.
 - `PUT /v1/roots/<rid>` with `x-evr-token`, body the envelope. Rate; rid and token, 404 `not found`; size, 413
   `too large` over 65,536 bytes (the route reads no more than that); the envelope's form, 400 `bad envelope`; its `rid`
   equal to the path, 400 `rid mismatch`; its `version` greater than the stored one (any version in an empty slot), 409

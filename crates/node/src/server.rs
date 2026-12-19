@@ -501,9 +501,9 @@ fn root_not_found<T>() -> R<T> {
     bad(404, "not found")
 }
 
-/// `POST /v1/roots/:rid/claim`. Checked in this order: rate; who claims (a device signature when any `x-evd-` request
-/// header is present, otherwise the setup code, compared as `register` does); the rid and the body; a live slot for the
-/// rid; the owner's slot count.
+/// `POST /v1/roots/:rid/claim`. Checked in this order: rate; who claims (a device signature when any device header,
+/// `x-evd-account`, `-device`, `-time` or `-sig`, is present, otherwise the setup code, compared as `register` does);
+/// the rid and the body; a live slot for the rid; the owner's slot count.
 async fn claim_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid: Result<Path<String>, PathRejection>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
     app.rate(&client_key(peer, &h), "root-write", 20)?;
     let signed = ["x-evd-account", "x-evd-device", "x-evd-time", "x-evd-sig"].iter().any(|n| h.contains_key(*n));
