@@ -247,10 +247,15 @@ impl SheetDoc {
             let mut ids = HashSet::new();
             for op in &ops {
                 if let Op::Set { tab, data, .. } = op {
-                    let Some(t) = lay.by_name(tab.trim()) else { continue }; // a tab this run adds is made whole
-                    ids.insert(t.id.clone());
+                    // a tab this run adds is made whole, but its formulas may still name an existing tab: with no
+                    // current tab, only references that name their tab are resolved
+                    let t = lay.by_name(tab.trim());
+                    if let Some(t) = t {
+                        ids.insert(t.id.clone());
+                    }
+                    let cur = t.map_or("", |t| t.id.as_str());
                     for text in data.iter().flatten().filter(|x| x.starts_with('=')) {
-                        ids.extend(needed_sizes(text, &t.id, lay).into_keys());
+                        ids.extend(needed_sizes(text, cur, lay).into_keys());
                     }
                 }
             }
@@ -482,12 +487,20 @@ mod tests {
         let (mut a, _, tab) = two();
         damaged_tab(&mut a);
         a.set_cell(&tab, 0, 0, "mine").unwrap();
-        // the damaged tab is the second place written to, or only named in a formula written to a good tab
-        for later in [serde_json::json!({ "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }), serde_json::json!({ "op": "set", "tab": "Data", "r": 2, "c": 0, "data": [["=Bad!A5"]] })] {
-            let run = ops(serde_json::json!([{ "op": "set", "tab": "Data", "r": 1, "c": 0, "data": [["partial"]] }, later]));
-            let e = a.apply_script_ops(&run).unwrap_err();
+        let tabs = a.tabs().len();
+        // the damaged tab is the second place written to, or only named in a formula written to a good tab, or to a
+        // tab the same run adds
+        for later in [
+            serde_json::json!([{ "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }]),
+            serde_json::json!([{ "op": "set", "tab": "Data", "r": 2, "c": 0, "data": [["=Bad!A5"]] }]),
+            serde_json::json!([{ "op": "tab", "name": "New" }, { "op": "set", "tab": "New", "r": 0, "c": 0, "data": [["=Bad!A5"]] }]),
+        ] {
+            let mut run = vec![serde_json::json!({ "op": "set", "tab": "Data", "r": 1, "c": 0, "data": [["partial"]] })];
+            run.extend(later.as_array().unwrap().iter().cloned());
+            let e = a.apply_script_ops(&ops(serde_json::Value::Array(run))).unwrap_err();
             assert!(e.0.contains("damaged"), "{e}");
             assert_eq!(a.input(&tab, 1, 0).unwrap(), "");
+            assert_eq!(a.tabs().len(), tabs, "no tab added");
             assert!(!a.can_redo(), "nothing for Ctrl+Y to bring back");
             assert!(!a.redo().unwrap());
             assert_eq!(a.input(&tab, 1, 0).unwrap(), "", "Ctrl+Y does not re-apply part of the failed run");
