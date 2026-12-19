@@ -3,8 +3,23 @@
 use crate::paths::{self, Scope};
 use crate::state::{self, Lock};
 use evolve_drive_core::Drive;
-use evolve_drive_node::client::Client;
+use evolve_drive_node::client::{status_of, Client};
 use std::path::PathBuf;
+
+/// What the model is told when a call to the node failed. The error text can come from the node (an error body, a
+/// reply this program could not use), and the model would read it as this program's own words: so the model gets the
+/// HTTP status and a fixed message, and the full text goes to this program's log (stderr).
+pub fn node_error(what: &str, err: &str) -> String {
+    eprintln!("evolve-drive-mcp: {what}: {err}");
+    let why = match status_of(err) {
+        Some(403) => "the node answered with HTTP status 403 (it does not accept this device: was it revoked?)".to_string(),
+        Some(429) => "the node answered with HTTP status 429 (too many requests: try again in a minute)".to_string(),
+        Some(507) => "the node answered with HTTP status 507 (the account's storage on the node is full)".to_string(),
+        Some(code) => format!("the node answered with HTTP status {code}"),
+        None => "the node could not be reached, or its reply could not be used".to_string(),
+    };
+    format!("{what}: {why}. The details are in this program's log (stderr).")
+}
 
 /// Limits enforced by this program (not by cryptography: the device key can open the whole drive).
 #[derive(Clone, Debug, Default)]
@@ -63,7 +78,7 @@ impl Session {
         if !matches!(&r, Ok(rep) if *rep == Default::default()) {
             self.persist();
         }
-        r.map_err(|e| format!("cannot sync with the node: {e}"))?;
+        r.map_err(|e| node_error("cannot sync with the node", &e))?;
         if let Some(d) = &self.state_dir {
             state::mark_synced(d);
         }

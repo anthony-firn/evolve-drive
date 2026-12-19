@@ -42,6 +42,12 @@ pub fn clean_text(s: &str, max: usize) -> String {
     out
 }
 
+/// The HTTP status an error from a node call starts with (`"<status>: <the node's text>"`), if it has one.
+pub fn status_of(err: &str) -> Option<u16> {
+    let (code, _) = err.split_once(": ")?;
+    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) { code.parse().ok() } else { None }
+}
+
 fn bad_reply() -> String {
     "the node sent a reply this program does not understand".to_string()
 }

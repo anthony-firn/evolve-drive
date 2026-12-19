@@ -4,7 +4,7 @@
 use crate::a1;
 use crate::paths::{self, kind_label, quote, Node, Scope};
 use crate::rpc::Handler;
-use crate::session::{Policy, Session};
+use crate::session::{node_error, Policy, Session};
 use evolve_drive_core::crypto::random;
 use evolve_drive_core::sheet::SheetDoc;
 use evolve_drive_core::Entry;
@@ -262,7 +262,7 @@ impl Session {
             _ => {}
         }
         check_read_size(e.size, max).map_err(|m| format!("not read: {m}"))?;
-        let bytes = self.client.download_file_max(&self.drive, &e.id, max).map_err(|m| format!("cannot download the file: {m}"))?;
+        let bytes = self.client.download_file_max(&self.drive, &e.id, max).map_err(|m| node_error("cannot download the file", &m))?;
         if bytes.len() > max {
             return Err(format!("not read: the file is {} bytes, over the limit of {max} bytes", bytes.len()));
         }

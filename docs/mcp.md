@@ -257,8 +257,10 @@ server without asking you for a passphrase.
   drive's history, but the old encrypted data stays on the node (as for delete) until you clean the node.
 - **A node you do not control can misbehave.** It cannot read or forge your files (everything is encrypted and signed
   with keys it never sees), but it can withhold updates, or **replay old ones so your drive appears rolled back**; this
-  program cannot tell. It can also send errors or oversized replies; the program shortens them, never trusts their
-  size, and gives up on a node that never finishes. Prefer `https://` nodes you run yourself.
+  program cannot tell. It can also send errors or oversized replies; the program never trusts their size and gives up
+  on a node that never finishes. The assistant never sees the node's own error text (it could be written to look like
+  an instruction from this program): it gets the HTTP status and a fixed message, and the node's text goes to the
+  log (stderr). Prefer `https://` nodes you run yourself.
 - **Revoking does not change keys.** `unpair` stops a device from syncing; it does not rotate the account keys, so a
   device that was exposed still holds what it had. See "Unpair".
 - **One server per state folder.** A lock file stops a second server (or `pair` and `unpair`) from using the same
@@ -307,7 +309,8 @@ The node must be running whenever the AI works. Keep the Emergency Kit safe as u
 
 - *"no paired device in ..."*: run `evolve-drive-mcp pair <node-url>` first (and use the same `--state-dir` or
   `EVD_MCP_STATE` everywhere).
-- *"cannot sync with the node"*: the node is not reachable. Run `evolve-drive-mcp status --check`.
+- *"cannot sync with the node"*: the node is not reachable or answered with an error (the log on stderr has its
+  words). Run `evolve-drive-mcp status --check`.
 - *The AI says it has no write tools*: you started it with `--read-only`.
 - *"--root ... does not name a folder"*: the value was empty or only dots and slashes (often an unset variable). Use
   `--root /Folder`, or exactly `--root /` for the whole drive.

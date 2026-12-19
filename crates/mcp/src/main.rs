@@ -109,7 +109,7 @@ fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
             }
             println!("First sync done. Next: add `evolve-drive-mcp` to your AI client (see docs/mcp.md).");
         }
-        Err(e) => println!("Paired, but the first sync failed ({e}). It will retry when the server runs."),
+        Err(e) => println!("Paired, but the first sync failed. {e} It will retry when the server runs."),
     }
     Ok(())
 }
@@ -176,7 +176,7 @@ fn serve(a: &Args, dir: &PathBuf) -> Result<(), String> {
     // Push whatever an earlier run could not upload, catch up, and fix the --root folder by id.
     let synced = s.sync();
     if let Err(e) = &synced {
-        eprintln!("evolve-drive-mcp: {e}. Changes are kept on this device and retried on the next call.");
+        eprintln!("evolve-drive-mcp: {e} Changes are kept on this device and retried on the next call.");
     }
     if synced.is_ok() {
         s.ensure_label();
