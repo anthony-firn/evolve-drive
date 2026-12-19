@@ -83,8 +83,8 @@ it would leave the node holding the copy under the old passphrase.
   `{"version": <stored + 1>, "sealed_keyring": {...}}`, signed by the device, then seals this device's own keys under the
   new passphrase. Other devices keep unlocking with their own passphrase.
 - The node takes the PUT only from a registered device of that account (checked again under the account's lock, which
-  a revoke also takes), once (a replayed signature is refused within its 5-minute window), at most 8 KiB (checked before
-  parsing), as JSON objects with no unknown or repeated fields, `Sealed` v1 with key derivation settings clients open, a
+  a revoke also takes), once (a replayed signature is refused within its 5-minute window), at most 8 KiB (the route
+  reads no more than that, after the rate check and before any parsing; a larger body is 413), as JSON objects with no unknown or repeated fields, `Sealed` v1 with key derivation settings clients open, a
   16-byte salt and a ciphertext at least a nonce and a tag long, and only when `version` is exactly the stored version
   plus one and at most 2^53 - 1. Any other version is 409 `{"error":"version must be the stored version plus 1",
   "version":<stored>}`. The version check and the write happen under the account's lock, so of two devices changing it
@@ -92,10 +92,13 @@ it would leave the node holding the copy under the old passphrase.
   a minute per client. Paths below the route answer 404, never a redirect.
 - On a 409 the page reads the keyring again and tries once more; if the current passphrase it was given no longer
   opens it, it says another device changed it and changes nothing. If the PUT gets no answer, the page reads the
-  keyring again and reports stored, not stored, or "cannot tell"; a later try with the same passphrases then finds the
-  node's keyring opening with the new one and finishes on this device. Every message says whether anything changed.
-- No redirect is followed for these calls, nor for the Emergency Kit sign-in calls that carry the recovery token (the
-  web app uses `redirect: 'error'`; the Rust client follows no redirect at all).
+  keyring again and reports stored, "may still arrive" (the version has not moved yet, but the PUT can land later) or
+  "cannot tell" (no answer); after the last two, a try with the same passphrases finds the node's keyring opening with
+  the new one and finishes on this device, or makes the change. Every message says whether anything changed, or that it
+  may have.
+- No call to the node follows a redirect: the web app's node calls and keyring reads use `redirect: 'error'` (they
+  carry signatures, the setup code, the recovery token or encrypted data), and the Rust client follows none. Only the
+  address check, a plain `GET /v1/health`, follows one.
 - The Rust client (`crates/node/src/client.rs`) has the same calls (`fetch_keyring_versioned`, `replace_keyring`); no
   command uses them yet.
 
@@ -346,6 +349,11 @@ flat `row,col` map with the id based model above.
   version only stops the replace route from taking an older or equal copy; nothing stops a node from serving one.
   Devices already signed in keep their keys too, so a change does not lock out a lost device. After the passphrase and
   the Secret Key have both leaked, changing the passphrase is not enough: move to a new account.
+- **The node cannot check that a replacement keyring opens.** It checks only the form (see Changing the passphrase).
+  Any registered device can store, as the next version, a keyring that opens with no passphrase (well-formed random
+  ciphertext) or an older keyring under an older, possibly leaked, passphrase. After that, Emergency Kit sign-in on a
+  new device and every later passphrase change fail (or the old passphrase works again), while devices already signed in
+  keep working from their own sealed keys. Revoking that device does not undo it, and no repair action exists yet.
 - The update log is never compacted and the whole log is pulled at start. Fine for thousands of operations,
   not for years of heavy use. Nothing is cached locally except the sealed keys.
 - Whole files pass through browser memory on download (chunks are encrypted one at a time on upload).
