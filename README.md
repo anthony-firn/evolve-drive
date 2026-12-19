@@ -74,7 +74,9 @@ passphrase. Save the Emergency Kit: without it and the passphrase nobody can rec
   because it would then serve the setup code over HTTP.
 - **Backups.** Everything is in the data folder (`node-data`, or the `evolve-drive-data` Docker volume): copy it
   while the node is idle, or snapshot it. It is only ciphertext, so the backup needs no extra protection beyond
-  your passphrase and Emergency Kit also being safe. Restore by putting it back before starting the node.
+  your passphrase and Emergency Kit also being safe. Restore by putting it back before starting the node. On Linux
+  and macOS the folder is private to the node's user (folders 0700, files 0600); at start the node also tightens
+  data that other users could read, so a backup job must run as that user.
 - **Limits.** 1 GiB per account (`--quota-mb`), at least 4 KiB charged per stored object, 100,000 objects.
 
 ## Use it with your AI

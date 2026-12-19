@@ -316,6 +316,10 @@ flat `row,col` map with the id based model above.
   of a plain-http node cannot refill the log. The node remembers the signature's bytes, not its hex text, so the same
   signature resent in other letter case is a replay too. Without HTTPS a network observer still sees sizes and timing (only
   ciphertext). A failed disk write no longer burns a sequence number (the log never has a gap).
+- The data folder is private to the node's user on unix: folders are created 0700 and files 0600, and when the node
+  starts it tightens anything in it (the folder, `setup-code`, `accounts/`) that other users could open, as data
+  from earlier versions is. Links inside are not followed. Without it, another local user could copy the sealed
+  keyring, recovery hash and all ciphertext.
 - CORS is closed: the node answers cross-origin pages only if started with `--origin <site>` (repeatable), for example
   `--origin https://www.evolvetech.dev`. The pages it serves itself work without it.
 - **Lost devices.** Revocation removes a device from the node but it keeps the keys it already held, and any device

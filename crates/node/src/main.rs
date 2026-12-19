@@ -25,7 +25,7 @@ fn stored_setup_code(dir: &std::path::Path) -> std::io::Result<String> {
             return Ok(c.trim().to_string());
         }
     }
-    std::fs::create_dir_all(dir)?;
+    evolve_drive_node::store::private_dir(dir)?;
     let code = evolve_drive_core::crypto::group(&evolve_drive_core::crypto::base32(&evolve_drive_core::crypto::random::<10>()), 4);
     let mut f = std::fs::OpenOptions::new();
     f.write(true).create(true).truncate(true);
@@ -65,7 +65,7 @@ fn main() {
     }
     // The web app is served as static files: it must never be able to reach the data folder (it holds the setup code).
     if let Some(app) = &cfg.web_dir {
-        let _ = std::fs::create_dir_all(&cfg.dir);
+        let _ = evolve_drive_node::store::private_dir(&cfg.dir);
         let (a, d) = (app.canonicalize(), cfg.dir.canonicalize());
         match (a, d) {
             (Ok(a), Ok(d)) if a.starts_with(&d) || d.starts_with(&a) => {

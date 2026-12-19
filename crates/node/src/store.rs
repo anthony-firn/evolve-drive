@@ -8,6 +8,8 @@
 //!                            /updates/<seq>    ciphertext, seq zero-padded to 12 digits
 //! ```
 //! All ids are validated as 64 hex characters before touching the file system.
+//! On unix every folder is created 0700 and every file 0600 (only the node's own user), and data left open to other
+//! users (by an older version) is made private when the store opens.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,9 +74,71 @@ pub struct Store {
 
 type Res<T> = std::io::Result<T>;
 
+/// Creates a folder and any missing parents, each with mode 0700 from the start (unix).
+pub fn private_dir(p: &Path) -> Res<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p)
+}
+
+/// Makes the data folder, `setup-code` and everything under `accounts/` private to this user (folders 0700, files
+/// 0600) where other users had any access, for data written by an older version. Symbolic links are not followed.
+/// Unix only; a file this user cannot change is reported, not fatal.
+fn make_private(root: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut fixed, mut failed) = (0u64, 0u64);
+        let mut fix = |p: &Path, m: &fs::Metadata| {
+            if m.permissions().mode() & 0o077 != 0 {
+                let want = if m.is_dir() { 0o700 } else { 0o600 };
+                match fs::set_permissions(p, fs::Permissions::from_mode(want)) {
+                    Ok(()) => fixed += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        };
+        // the data folder is the one given to the node (followed if it is a link); what is inside is not followed
+        if let Ok(m) = fs::metadata(root) {
+            fix(root, &m);
+        }
+        let code = root.join("setup-code");
+        if let Some(m) = fs::symlink_metadata(&code).ok().filter(|m| m.is_file()) {
+            fix(&code, &m);
+        }
+        let mut todo = vec![root.join("accounts")];
+        while let Some(d) = todo.pop() {
+            let Ok(m) = fs::symlink_metadata(&d) else { continue };
+            if !m.is_dir() {
+                continue;
+            }
+            fix(&d, &m);
+            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let Ok(m) = e.metadata() else { continue }; // of the entry itself: a link is neither a file nor a folder
+                if m.is_dir() {
+                    todo.push(e.path());
+                } else if m.is_file() {
+                    fix(&e.path(), &m);
+                }
+            }
+        }
+        if fixed > 0 {
+            eprintln!("evolve-drive-node: made {fixed} folder(s) and file(s) in {} private to this user (0700 and 0600)", root.display());
+        }
+        if failed > 0 {
+            eprintln!("evolve-drive-node: warning: could not make {failed} folder(s) or file(s) in {} private (owned by another user?)", root.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+}
+
 impl Store {
     pub fn open(root: &Path) -> Res<Store> {
-        fs::create_dir_all(root.join("accounts"))?;
+        private_dir(&root.join("accounts"))?;
+        make_private(root);
         Ok(Store { root: root.to_path_buf(), locks: Default::default(), create_lock: Mutex::new(()), usage: Default::default(), next_seq: Default::default() })
     }
 
@@ -124,17 +188,28 @@ impl Store {
         let l = self.lock_of(aid);
         let _g = l.lock().unwrap();
         let d = self.dir(aid).join("seen");
-        if self.device_cert(aid, dev).is_none() || fs::create_dir_all(&d).is_err() {
+        if self.device_cert(aid, dev).is_none() || private_dir(&d).is_err() {
             return;
         }
-        if let Ok(f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(d.join(dev)) {
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        if let Ok(f) = o.open(d.join(dev)) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
     }
 
+    /// Writes a temporary file (mode 0600) and renames it over `path`.
     fn write_atomic(path: &Path, data: &[u8]) -> Res<()> {
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        let mut f = fs::File::create(&tmp)?;
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&tmp)?;
+        #[cfg(unix)]
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?; // a leftover from a crash keeps its mode on open
         f.write_all(data)?;
         f.sync_all()?;
         fs::rename(tmp, path)
@@ -153,7 +228,7 @@ impl Store {
         }
         let made = (|| {
             for s in ["devices", "blobs", "updates"] {
-                fs::create_dir_all(d.join(s))?;
+                private_dir(&d.join(s))?;
             }
             Self::write_atomic(&d.join("devices").join(first_device), cert.as_bytes())?;
             Self::write_atomic(&d.join("account.json"), &serde_json::to_vec(acct).unwrap())
@@ -368,6 +443,55 @@ mod tests {
         let aid2 = "d".repeat(64);
         assert_eq!(s.create_account(&aid2, &acct(), &format!("{:064x}", 0), "cert", 2).unwrap(), Created::Ok);
         assert_eq!(s.add_device(&aid2, &format!("{:064x}", 5), "cert", u64::MAX, 1).unwrap(), Added::Quota);
+    }
+
+    /// Folders 0700 and files 0600 from the start, and data left open to other users (by an older version) is made
+    /// private when the node starts. A symbolic link is never followed.
+    #[cfg(unix)]
+    #[test]
+    fn data_is_private_to_the_node_user_and_older_data_is_tightened_at_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("node-data");
+        let s = Store::open(&root).unwrap();
+        let (aid, dev, blob) = ("a".repeat(64), format!("{:064x}", 0), "b".repeat(64));
+        assert_eq!(s.create_account(&aid, &acct(), &dev, "cert", 1).unwrap(), Created::Ok);
+        assert!(s.put_blob(&aid, &blob, &[1; 10], u64::MAX, 100).unwrap());
+        assert_eq!(s.append_update(&aid, &[2; 300], u64::MAX, 100).unwrap(), Some(1));
+        s.touch_seen(&aid, &dev);
+        drop(s);
+        let a = root.join("accounts").join(&aid);
+        let dirs = [root.clone(), root.join("accounts"), a.clone(), a.join("devices"), a.join("blobs"), a.join("updates"), a.join("seen")];
+        let files = [a.join("account.json"), a.join("devices").join(&dev), a.join("blobs").join(&blob), a.join("updates").join(format!("{:012}", 1)), a.join("seen").join(&dev)];
+        for d in &dirs {
+            assert_eq!(mode(d), 0o700, "{}", d.display());
+        }
+        for f in &files {
+            assert_eq!(mode(f), 0o600, "{}", f.display());
+        }
+        // as an older version left them (the owner's node had 775 and 664), plus a link to a file outside
+        for d in &dirs {
+            set(d, 0o775);
+        }
+        for f in &files {
+            set(f, 0o664);
+        }
+        fs::write(root.join("setup-code"), "CODE").unwrap();
+        set(&root.join("setup-code"), 0o644);
+        let outside = t.path().join("outside.txt");
+        fs::write(&outside, "not the node's").unwrap();
+        set(&outside, 0o644);
+        std::os::unix::fs::symlink(&outside, a.join("blobs").join("c".repeat(64))).unwrap();
+        Store::open(&root).unwrap();
+        for d in &dirs {
+            assert_eq!(mode(d), 0o700, "{}", d.display());
+        }
+        for f in files.iter().chain([&root.join("setup-code")]) {
+            assert_eq!(mode(f), 0o600, "{}", f.display());
+        }
+        assert_eq!(mode(&outside), 0o644, "a link is not followed");
     }
 
     #[test]
