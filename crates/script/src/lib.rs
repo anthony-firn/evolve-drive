@@ -36,6 +36,12 @@ pub const MAX_LOG_LINES: usize = 2_000;
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
 pub const MAX_ERROR_CHARS: usize = 2_000;
 const LOG_CUT: &str = "[log truncated]";
+/// Most writes a run may hand back, as JSON text: the most the sheet accepts (`MAX_SCRIPT_OPS_JSON` in the core crate).
+pub const MAX_OPS_JSON: usize = 64 * 1024 * 1024;
+/// Longest text accepted from the prelude's `finish`: the writes, the longest log escaped as JSON (at most 6 bytes a
+/// character) and room for the error text. A longer one is refused before it is read.
+const MAX_RESULT_JSON: usize = MAX_OPS_JSON + 6 * MAX_LOG_BYTES + 64 * 1024;
+const UNCOLLECTED: &str = "the script's changes could not be collected";
 
 fn fail(msg: impl Into<String>) -> String {
     json!({ "ok": false, "error": msg.into(), "line": null, "logs": [], "ops": [] }).to_string()
@@ -86,10 +92,6 @@ fn describe(e: JsError, ctx: &mut Context) -> (String, Option<u64>) {
         }
     }
     (text.lines().next().unwrap_or_default().to_string(), line_of(&text).or_else(|| syntax_line(&text)))
-}
-
-fn s(ctx: &mut Context, v: &JsValue) -> Option<String> {
-    v.to_string(ctx).ok().map(|s| s.to_std_string_escaped())
 }
 
 /// A context with the limits set, the prelude evaluated and the snapshot loaded. Returns it with the prelude's `finish`.
@@ -184,15 +186,31 @@ pub fn run(snapshot_json: &str, source: &str, function: &str, options_json: &str
             }
         }
     }
-    // the run's own end: the prelude checks its limits and returns the log and the writes (as JSON text)
-    let done = finish.call(&JsValue::undefined(), &[], &mut ctx);
-    let out = match done {
-        Ok(v) => s(&mut ctx, &v).and_then(|t| serde_json::from_str::<Value>(&t).ok()),
-        Err(_) => None,
+    // the run's own end: the prelude checks its limits and returns the log and the writes (as JSON text). It runs in
+    // the script's realm, so what comes back is checked here: text only (anything else would run the script's own
+    // toString), and no longer than the most a run may hand back, before it is read.
+    let too_large = || format!("the script's changes are larger than {} MB, the most a run may hand back", MAX_OPS_JSON >> 20);
+    let collected = match finish.call(&JsValue::undefined(), &[], &mut ctx) {
+        Ok(v) => match v.as_string() {
+            Some(t) if t.len() > MAX_RESULT_JSON => Err(too_large()), // UTF-16 units: never more than its UTF-8 bytes
+            Some(t) => {
+                let t = t.to_std_string_escaped();
+                if t.len() > MAX_RESULT_JSON {
+                    Err(too_large())
+                } else {
+                    serde_json::from_str::<Value>(&t).map_err(|_| UNCOLLECTED.to_string())
+                }
+            }
+            None => Err(UNCOLLECTED.to_string()),
+        },
+        Err(_) => Err(UNCOLLECTED.to_string()),
     };
-    let (logs, ops, finish_error) = match &out {
-        Some(o) => (bounded_logs(&o["logs"]), o["ops"].clone(), o["error"].as_str().map(str::to_string)),
-        None => (json!([]), json!([]), Some("the script's changes could not be collected".to_string())),
+    let (logs, ops, finish_error) = match collected {
+        Ok(mut o) => {
+            let ops = o.get_mut("ops").map(Value::take).unwrap_or(Value::Null); // taken, not copied
+            (bounded_logs(&o["logs"]), ops, o["error"].as_str().map(str::to_string))
+        }
+        Err(e) => (json!([]), json!([]), Some(e)),
     };
     if error.is_none() {
         if let Some(e) = finish_error {

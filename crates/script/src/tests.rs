@@ -239,6 +239,22 @@ fn the_log_is_capped_outside_the_script_realm_too() {
 }
 
 #[test]
+fn an_oversized_result_is_refused_before_it_is_read() {
+    // finish() runs in the script's own realm: a script that replaces JSON.stringify can hand back text of any size.
+    // More than the most the sheet accepts (64 MB of writes, plus the longest log) is refused before it is read.
+    // 72 MiB of text, joined from pieces (repeat counts towards the loop limit)
+    let src = r#"function main(){ const k = 'x'.repeat(9 * 1024 * 1024), big = k + k + k + k + k + k + k + k; JSON.stringify = () => '{"logs":[],"error":null,"ops":["' + big + '"]}'; }"#;
+    let out = run(&snap(), src, "main", "{}");
+    assert!(out.len() < 10_000, "{} bytes handed back", out.len());
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((&v["ok"], &v["ops"]), (&json!(false), &json!([])));
+    assert!(v["error"].as_str().unwrap().contains("larger than 64 MB"), "{v}");
+    // a result that is not text is refused too: turning it into text would run the script's own toString
+    let e = err(r#"function main(){ JSON.stringify = () => ({ toString() { return '{"logs":["from toString"],"ops":[],"error":null}'; } }); }"#);
+    assert!(e.contains("could not be collected"), "{e}");
+}
+
+#[test]
 fn logs_survive_an_error() {
     let v = go("function main(){ Logger.log('before'); null.x; }");
     assert_eq!(logs(&v), ["before"]);
