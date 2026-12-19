@@ -233,14 +233,38 @@ fn function_picker_lists_top_level_functions() {
     assert_eq!(v["functions"], json!(["b", "main", "onOpen"]), "{v}");
     let v: Value = serde_json::from_str(&functions("function (")).unwrap();
     assert_eq!(v["ok"], false);
-    let v: Value = serde_json::from_str(&functions("while(true){}")).unwrap();
-    assert_eq!(v["ok"], false);
     // top level code that uses the API does not break the listing
     let v: Value = serde_json::from_str(&functions("var s = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();\nfunction go(){}")).unwrap();
     assert_eq!(v["functions"], json!(["go"]));
     // a function name is a plain identifier
     let v: Value = serde_json::from_str(&run(&snap(), "function main(){}", "main(); evil", "{}")).unwrap();
     assert_eq!(v["ok"], false);
+}
+
+#[test]
+fn listing_functions_runs_none_of_the_script() {
+    // an endless loop at the top level: the list comes back at once (running it would spin 20 million times and fail)
+    let t0 = std::time::Instant::now();
+    let v: Value = serde_json::from_str(&functions("while (true) {}\nfunction a() {}")).unwrap();
+    assert_eq!((&v["ok"], &v["functions"]), (&json!(true), &json!(["a"])), "{v}");
+    assert!(t0.elapsed().as_secs() < 2, "listing took {:?}", t0.elapsed());
+    // top level code with an effect the listing would see (it throws) does not run
+    let v: Value = serde_json::from_str(&functions("throw new Error('top level ran');\nfunction b() {}")).unwrap();
+    assert_eq!((&v["ok"], &v["functions"]), (&json!(true), &json!(["b"])), "{v}");
+    assert!(!v.to_string().contains("top level ran"));
+    // so functions made only by running code are not listed: declarations and `var name = function` are
+    let v: Value = serde_json::from_str(&functions(
+        "globalThis.made = function () {};\neval('function viaEval() {}');\nfunction c() {}\nvar d = function () {};\nvar e = () => 1, n = 2;\nlet f = function () {};\nif (true) { function g() {} }\nfunction c() {}",
+    ))
+    .unwrap();
+    assert_eq!(v["functions"], json!(["c", "d", "e"]), "{v}");
+    // a syntax error still says where
+    let v: Value = serde_json::from_str(&functions("function a() {}\nfunction (")).unwrap();
+    assert_eq!((&v["ok"], &v["line"]), (&json!(false), &json!(2)), "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("SyntaxError: "), "{v}");
+    // a run still runs the top level first, as Apps Script does
+    let v = go("Logger.log('top'); function main(){ Logger.log('main'); }");
+    assert_eq!(logs(&v), ["top", "main"]);
 }
 
 #[test]

@@ -8,7 +8,14 @@
 //! Built as its own wasm (loaded only when Scripts is used) and run inside a Web Worker.
 
 use boa_engine::{
-    context::time::FixedClock, js_string, object::builtins::JsFunction, property::Attribute, Context, JsError, JsValue, Source,
+    ast::{declaration::Binding, expression::Identifier, scope::Scope, Declaration, Expression, Statement, StatementListItem},
+    context::time::FixedClock,
+    interner::{Interner, ToInternedString},
+    js_string,
+    object::builtins::JsFunction,
+    parser::Parser,
+    property::Attribute,
+    Context, JsError, JsValue, Source,
 };
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -168,28 +175,46 @@ pub fn run(snapshot_json: &str, source: &str, function: &str, options_json: &str
     }
 }
 
-/// The names of the functions the script declares at its top level (those ending in `_` are private, as in Apps Script).
-/// The source's top level code runs once, against an empty spreadsheet and with the same limits; nothing is applied.
-/// Returns `{ok: true, functions: [...]}` or `{ok: false, error, line}`.
+/// The names of the functions the script declares at its top level (those ending in `_` are private, as in Apps Script):
+/// `function name() {}` and `var name = function () {}` or `var name = () => {}`.
+/// Found by parsing only: nothing of the script runs (a script runs only on an explicit Run).
+/// Returns `{ok: true, functions: [...]}` or `{ok: false, error, line}` for a syntax error.
 pub fn functions(source: &str) -> String {
     if source.len() > MAX_SOURCE_BYTES {
         return fail("the script is larger than 256 KB");
     }
-    let (mut ctx, _) = match start(r#"{"active":"","tabs":[]}"#, &json!({})) {
-        Ok(x) => x,
-        Err(e) => return fail(e),
+    let mut interner = Interner::default();
+    let script = match Parser::new(Source::from_bytes(source)).parse_script(&Scope::new_global(), &mut interner) {
+        Ok(s) => s,
+        Err(e) => {
+            let text = e.to_string();
+            let msg = text.lines().next().unwrap_or_default();
+            return json!({ "ok": false, "error": format!("SyntaxError: {msg}"), "line": syntax_line(&text), "functions": [] }).to_string();
+        }
     };
-    let names = |ctx: &mut Context| -> Vec<String> {
-        let src = "JSON.stringify(Object.getOwnPropertyNames(globalThis).filter(function (k) { try { return typeof globalThis[k] === 'function'; } catch (e) { return false; } }))";
-        ctx.eval(Source::from_bytes(src)).ok().and_then(|v| s(ctx, &v)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
-    };
-    let before = names(&mut ctx);
-    if let Err(e) = ctx.eval(Source::from_bytes(source)) {
-        let (msg, line) = describe(e, &mut ctx);
-        return json!({ "ok": false, "error": msg, "line": line, "functions": [] }).to_string();
+    let name = |id: Identifier| id.to_interned_string(&interner);
+    let mut out: Vec<String> = Vec::new();
+    for item in script.statements().statements() {
+        match item {
+            StatementListItem::Declaration(d) => {
+                if let Declaration::FunctionDeclaration(f) = d.as_ref() {
+                    out.push(name(f.name()));
+                }
+            }
+            StatementListItem::Statement(st) => {
+                if let Statement::Var(v) = st.as_ref() {
+                    for var in v.0.as_ref() {
+                        if let (Binding::Identifier(id), Some(Expression::FunctionExpression(_) | Expression::ArrowFunction(_))) = (var.binding(), var.init()) {
+                            out.push(name(*id));
+                        }
+                    }
+                }
+            }
+        }
     }
-    let mut out: Vec<String> = names(&mut ctx).into_iter().filter(|n| !before.contains(n) && !n.ends_with('_') && valid_ident(n)).collect();
+    out.retain(|n| !n.ends_with('_') && valid_ident(n));
     out.sort();
+    out.dedup();
     json!({ "ok": true, "error": null, "line": null, "functions": out }).to_string()
 }
 

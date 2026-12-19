@@ -1183,6 +1183,10 @@ try {
     await A.waitFor('document.getElementById("script-code") && document.getElementById("script-code").value.includes("sumRows")', 'the starter script');
     await A.waitFor('document.querySelectorAll("#script-fn option").length === 1 || document.getElementById("script-state").className.includes("error")', 'function picker lists sumRows');
     assert.equal(await A.eval('document.querySelectorAll("#script-fn option").length'), 1, `picker: ${await A.text('#script-state')} / ${A.logs.join(' | ')}`);
+    // the function list comes from parsing only: top level code (a throw, an endless loop) does not run while editing
+    await A.fill('#script-code', "throw new Error('top level ran');\nwhile (true) {}\nfunction listedOnly() {}\n");
+    await A.waitFor('[...document.querySelectorAll("#script-fn option")].map((o) => o.value).join() === "listedOnly"', 'listed without running the top level');
+    assert.ok(!(await A.text('#script-state')).includes('top level ran'), 'the top level did not run');
     const code = [
       "function sums() {",
       "  const s = SpreadsheetApp.getActiveSheet();",
