@@ -83,44 +83,95 @@ pub fn private_dir(p: &Path) -> Res<()> {
     b.create(p)
 }
 
+/// What [`private_one`] did with one folder or file.
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum Private {
+    /// Already private (0700 or 0600 or tighter).
+    Already,
+    /// Made private.
+    Fixed,
+    /// The change was refused (owned by this user but not changeable): not looked inside.
+    Failed,
+    /// Not touched and not looked inside: owned by another user, a file with more than one name (a hard link may be
+    /// a file outside the data folder), or not the kind expected (a link, a pipe: the path was swapped).
+    LeftAlone,
+}
+
+/// Makes one folder or file private (0700 or 0600) through an open handle: the path is opened without following a
+/// link and without waiting on a pipe, and the checks and the change are made on that handle (fstat, fchmod), so a
+/// path swapped for a link after it was listed changes nothing outside.
+#[cfg(unix)]
+fn private_one(p: &Path, dir: bool, owner: u32) -> Private {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut o = fs::OpenOptions::new();
+    o.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if dir { libc::O_DIRECTORY } else { 0 });
+    let Ok(f) = o.open(p) else { return Private::LeftAlone };
+    let Ok(m) = f.metadata() else { return Private::LeftAlone };
+    let kind_ok = if dir { m.is_dir() } else { m.is_file() && m.nlink() == 1 };
+    if !kind_ok || m.uid() != owner {
+        return Private::LeftAlone;
+    }
+    if m.mode() & 0o077 == 0 {
+        return Private::Already;
+    }
+    match f.set_permissions(fs::Permissions::from_mode(if dir { 0o700 } else { 0o600 })) {
+        Ok(()) => Private::Fixed,
+        Err(_) => Private::Failed,
+    }
+}
+
 /// Makes the data folder, `setup-code` and everything under `accounts/` private to this user (folders 0700, files
-/// 0600) where other users had any access, for data written by an older version. Symbolic links are not followed.
-/// Unix only; a file this user cannot change is reported, not fatal.
+/// 0600) where other users had any access, for data written by an older version. Folders are made private before
+/// they are looked inside, and only folders owned by the data folder's owner and now private are looked inside, so
+/// nobody else can swap what is in them meanwhile. Links are not followed. Unix only; problems are reported, not fatal.
 fn make_private(root: &Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let (mut fixed, mut failed) = (0u64, 0u64);
-        let mut fix = |p: &Path, m: &fs::Metadata| {
-            if m.permissions().mode() & 0o077 != 0 {
-                let want = if m.is_dir() { 0o700 } else { 0o600 };
-                match fs::set_permissions(p, fs::Permissions::from_mode(want)) {
-                    Ok(()) => fixed += 1,
-                    Err(_) => failed += 1,
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let (mut fixed, mut failed, mut left) = (0u64, 0u64, 0u64);
+        let mut count = |r: Private| -> bool {
+            match r {
+                Private::Already => true,
+                Private::Fixed => {
+                    fixed += 1;
+                    true
+                }
+                Private::Failed => {
+                    failed += 1;
+                    false
+                }
+                Private::LeftAlone => {
+                    left += 1;
+                    false
                 }
             }
         };
-        // the data folder is the one given to the node (followed if it is a link); what is inside is not followed
-        if let Ok(m) = fs::metadata(root) {
-            fix(root, &m);
-        }
-        let code = root.join("setup-code");
-        if let Some(m) = fs::symlink_metadata(&code).ok().filter(|m| m.is_file()) {
-            fix(&code, &m);
-        }
-        let mut todo = vec![root.join("accounts")];
-        while let Some(d) = todo.pop() {
-            let Ok(m) = fs::symlink_metadata(&d) else { continue };
-            if !m.is_dir() {
-                continue;
+        // the data folder is the one given to the node (followed if it is a link); its owner is the owner of the data
+        let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(root) else { return };
+        let Ok(m) = f.metadata() else { return };
+        let owner = m.uid();
+        let root_ok = m.mode() & 0o077 == 0 || count(match f.set_permissions(fs::Permissions::from_mode(0o700)) {
+            Ok(()) => Private::Fixed,
+            Err(_) => Private::Failed,
+        });
+        if root_ok {
+            let code = root.join("setup-code");
+            if fs::symlink_metadata(&code).is_ok_and(|m| m.is_file()) {
+                count(private_one(&code, false, owner));
             }
-            fix(&d, &m);
-            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-                let Ok(m) = e.metadata() else { continue }; // of the entry itself: a link is neither a file nor a folder
-                if m.is_dir() {
-                    todo.push(e.path());
-                } else if m.is_file() {
-                    fix(&e.path(), &m);
+            let mut todo = vec![root.join("accounts")];
+            while let Some(d) = todo.pop() {
+                if !count(private_one(&d, true, owner)) {
+                    continue;
+                }
+                for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+                    let Ok(t) = e.file_type() else { continue }; // of the entry itself: a link is neither
+                    if t.is_dir() {
+                        todo.push(e.path());
+                    } else if t.is_file() {
+                        count(private_one(&e.path(), false, owner));
+                    }
                 }
             }
         }
@@ -128,7 +179,13 @@ fn make_private(root: &Path) {
             eprintln!("evolve-drive-node: made {fixed} folder(s) and file(s) in {} private to this user (0700 and 0600)", root.display());
         }
         if failed > 0 {
-            eprintln!("evolve-drive-node: warning: could not make {failed} folder(s) or file(s) in {} private (owned by another user?)", root.display());
+            eprintln!("evolve-drive-node: warning: could not make {failed} folder(s) or file(s) in {} private; what is inside them was not changed", root.display());
+        }
+        if left > 0 {
+            eprintln!(
+                "evolve-drive-node: warning: left {left} folder(s) or file(s) in {} as they are: owned by another user, a file with more than one name (hard link), or changed while being checked",
+                root.display()
+            );
         }
     }
     #[cfg(not(unix))]
@@ -484,6 +541,11 @@ mod tests {
         fs::write(&outside, "not the node's").unwrap();
         set(&outside, 0o644);
         std::os::unix::fs::symlink(&outside, a.join("blobs").join("c".repeat(64))).unwrap();
+        // and a hard link to a file outside: one file with two names, so changing it would change the outside one
+        let linked = t.path().join("linked.txt");
+        fs::write(&linked, "not the node's either").unwrap();
+        set(&linked, 0o644);
+        fs::hard_link(&linked, a.join("updates").join(format!("{:012}", 2))).unwrap();
         Store::open(&root).unwrap();
         for d in &dirs {
             assert_eq!(mode(d), 0o700, "{}", d.display());
@@ -492,6 +554,51 @@ mod tests {
             assert_eq!(mode(f), 0o600, "{}", f.display());
         }
         assert_eq!(mode(&outside), 0o644, "a link is not followed");
+        assert_eq!(mode(&linked), 0o644, "a file with more than one name is left alone");
+    }
+
+    /// The step that makes one path private works on what it opened: a path swapped for a link to a file or folder
+    /// outside is not followed; a file with a second name and anything another user owns are left alone.
+    #[cfg(unix)]
+    #[test]
+    fn making_one_path_private_never_follows_a_link_or_touches_what_is_not_the_nodes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let me = fs::metadata(t.path()).unwrap().uid();
+        let (out_file, out_dir) = (t.path().join("outside.txt"), t.path().join("outside"));
+        fs::write(&out_file, "x").unwrap();
+        set(&out_file, 0o644);
+        fs::create_dir(&out_dir).unwrap();
+        set(&out_dir, 0o755);
+        // stand-ins for a file and a folder swapped for a link after they were listed as a plain file and folder
+        let (l_file, l_dir) = (t.path().join("was-a-file"), t.path().join("was-a-folder"));
+        std::os::unix::fs::symlink(&out_file, &l_file).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &l_dir).unwrap();
+        assert_eq!(private_one(&l_file, false, me), Private::LeftAlone);
+        assert_eq!(private_one(&l_dir, true, me), Private::LeftAlone);
+        assert_eq!((mode(&out_file), mode(&out_dir)), (0o644, 0o755), "the links were not followed");
+        // a second name for a file outside
+        let second = t.path().join("second-name");
+        fs::hard_link(&out_file, &second).unwrap();
+        assert_eq!(private_one(&second, false, me), Private::LeftAlone);
+        assert_eq!(mode(&out_file), 0o644, "a file with two names is left alone");
+        // owned by another user (stand-in: the owner given is another uid)
+        let mine = t.path().join("mine.txt");
+        fs::write(&mine, "m").unwrap();
+        set(&mine, 0o644);
+        assert_eq!(private_one(&mine, false, me.wrapping_add(1)), Private::LeftAlone);
+        assert_eq!(private_one(&out_dir, true, me.wrapping_add(1)), Private::LeftAlone);
+        assert_eq!((mode(&mine), mode(&out_dir)), (0o644, 0o755));
+        // not the kind expected
+        assert_eq!(private_one(&out_dir, false, me), Private::LeftAlone);
+        assert_eq!(private_one(&mine, true, me), Private::LeftAlone);
+        // this user's, the kind expected, one name: made private, then already private
+        assert_eq!(private_one(&mine, false, me), Private::Fixed);
+        assert_eq!(private_one(&mine, false, me), Private::Already);
+        assert_eq!(private_one(&out_dir, true, me), Private::Fixed);
+        assert_eq!((mode(&mine), mode(&out_dir)), (0o600, 0o700));
     }
 
     #[test]

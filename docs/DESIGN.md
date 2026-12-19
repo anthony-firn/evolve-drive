@@ -320,8 +320,10 @@ flat `row,col` map with the id based model above.
   ciphertext). A failed disk write no longer burns a sequence number (the log never has a gap).
 - The data folder is private to the node's user on unix: folders are created 0700 and files 0600, and when the node
   starts it tightens anything in it (the folder, `setup-code`, `accounts/`) that other users could open, as data
-  from earlier versions is. Links inside are not followed. Without it, another local user could copy the sealed
-  keyring, recovery hash and all ciphertext.
+  from earlier versions is. Each path is opened without following a link and changed through that handle; files
+  with a second name (hard links), anything another user owns, and folders it could not make private are left as
+  they are and not looked inside. Without it, another local user could copy the sealed keyring, recovery hash and
+  all ciphertext.
 - CORS is closed: the node answers cross-origin pages only if started with `--origin <site>` (repeatable), for example
   `--origin https://www.evolvetech.dev`. The pages it serves itself work without it.
 - **Lost devices.** Revocation removes a device from the node but it keeps the keys it already held, and any device

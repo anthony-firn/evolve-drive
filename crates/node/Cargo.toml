@@ -20,5 +20,8 @@ blake3 = "1"
 ed25519-dalek = "2"
 ureq = { version = "2", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2" # open flags only (O_NOFOLLOW, O_NONBLOCK): already in the build through tokio
+
 [dev-dependencies]
 tempfile = "3"
