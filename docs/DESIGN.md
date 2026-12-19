@@ -209,7 +209,8 @@ are made and other devices' edits arrive with the 5 second sync poll.
 
 The sheet screen has no app header: top left a home button (back to the folder), then the file name as the largest
 text (click to rename in place; Enter or blur saves through the drive's rename, Esc cancels, the core's name rules
-apply), the sync state ("Synced automatically", "Saving...", "Offline"), and a Share button on the right. Under the
+apply), the sync state ("Synced automatically", or "Saved in this browser" in this-browser mode; "Saving...";
+"Offline: saved on this device, will sync when connected"), and a Share button on the right. Under the
 name is a menu bar (File, Edit, View, Insert, Format, Data, Help; Tools and Scripts are left out of the bar until
 they have real items), then the formatting toolbar and the formula bar. Menus are data (`BASE_MENUS` in
 `web/sheet.js`); other code adds one with `registerMenu({ id, label, after, items })`, and registering items for
@@ -267,8 +268,9 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
   update log is never compacted (as in phase 1).
 - CSV export marks text that starts with `=`, `+`, `-` or `@` (not plain numbers) with a leading `'`; see Limits (phase 1).
 - Functions: whatever IronCalc implements (it covers most common Google Sheets functions; not all, and no
-  `QUERY`, `IMPORTRANGE`, `ARRAYFORMULA` and similar). Number formats are the five in the toolbar. No charts, cell
-  colours, merged cells, data validation or conditional formats.
+  `QUERY`, `IMPORTRANGE`, `ARRAYFORMULA` and similar). Number formats are the eleven in the toolbar's list besides
+  Automatic (number, integer, percent, currency, accounting, scientific, date, time, date time, duration, plain text).
+  No charts, data validation or conditional formats.
 - Sizes: up to 100,000 rows and 702 columns (A to ZZ) per tab. A new tab has 1,000 rows and 26 columns; arrow-down
   at the end, a reference to a farther cell, a paste or an import make it grow.
 - Everything is held in memory in the page (all sheets of the account are applied at start, as the tree is).
@@ -277,8 +279,11 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
 
 Import and export use the full `ironcalc` crate (MIT OR Apache-2.0; adds `zip` with the pure Rust deflate backend and
 `quick-xml`), behind the cargo feature `xlsx` (on in `scripts/build-web.sh`; `FEATURES="" ./scripts/build-web.sh`
-leaves it out). Export writes the whole spreadsheet (every tab, values and formulas, no cell formats); import adds
-each sheet of the file as a new tab and keeps formulas, including references between tabs. What IronCalc cannot read
+leaves it out). Export writes the whole spreadsheet: every tab with values, formulas, formats, borders, merged cells,
+sizes, hidden lines and frozen panes (at most 2,000 distinct cell styles per file; cells past that lose their
+formatting in the file, and the page says so). Import adds each sheet of the file as a new tab and keeps formulas,
+including references between tabs, formats, borders, merged cells, column widths, row heights, hidden lines, frozen
+panes and gridlines. What IronCalc cannot read
 or write (charts, pivot tables, macros, styles beyond its own set) is dropped. Tested in Rust (`xlsx_round_trip`) and
 in the browser test.
 
