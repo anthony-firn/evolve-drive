@@ -215,7 +215,8 @@ fn node_storage_has_no_plaintext() {
     assert_eq!(theirs.values(&tab).unwrap(), vec![vec!["SECRET-CELL-VALUE-4711".to_string(), "".into()], vec!["1234".to_string(), "2468".into()]]);
     assert_eq!(b.get(&sid).unwrap().name, "Household Budget Workbook");
 
-    let needles: Vec<&[u8]> = vec![marker, b"PLAINTEXT-MARKER", b"confidential-roadmap", b"renamed-secret-name", b"Quarterly Budget", b"docx", b"a long passphrase", b"Household Budget", b"Vacation Savings", b"SECRET-CELL-VALUE", b"4711", b"=A2*2", b"Workbook"];
+    let needles: Vec<&[u8]> = vec![marker, b"PLAINTEXT-MARKER", b"confidential-roadmap", b"renamed-secret-name", b"Quarterly Budget", b"docx", b"a long passphrase", b"Household Budget", b"Vacation Savings", b"SECRET-CELL-VALUE", b"=A2*2", b"Workbook"];
+    // (no needle made only of hex digits: certificates and keys are stored as hex text and would match by chance)
     let (mut files, mut total) = (0, 0u64);
     let mut stack = vec![dir.path().to_path_buf()];
     while let Some(p) = stack.pop() {
