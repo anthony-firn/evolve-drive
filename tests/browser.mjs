@@ -133,6 +133,13 @@ try {
   // an input method's Enter (composing, or the legacy keyCode 229) picks a candidate: sends both to the element and
   // answers whether it is still open (in the page and not hidden), that is, nothing was committed
   const imeEnterOn = (d, sel) => d.eval(`(() => { const q = () => document.querySelector(${JSON.stringify(sel)}); const open = () => { const el = q(); return !!el && el.isConnected && !el.hidden; }; for (const composing of [true, false]) { if (!open()) return false; const ev = new KeyboardEvent('keydown', { key: 'Enter', isComposing: composing, bubbles: true, cancelable: true }); if (!composing) Object.defineProperty(ev, 'keyCode', { get: () => 229 }); q().dispatchEvent(ev); } return open(); })()`);
+  // an emulated resize fires "resize" a moment later, and a resize closes open menus: wait for it, then one frame
+  const resizeTo = async (d, w, hh) => {
+    const same = await d.eval(`innerWidth === ${w} && innerHeight === ${hh}`);
+    await d.eval(`window.__resized = new Promise((r) => addEventListener('resize', () => r(), { once: true })); 0`);
+    await d.view(w, hh);
+    if (!same) await d.eval(`Promise.race([window.__resized, new Promise((r) => setTimeout(r, 3000))]).then(() => new Promise((r) => { requestAnimationFrame(() => r()); setTimeout(r, 500); }))`);
+  };
 
   // fictional sample file: 600 KiB so it spans three chunks
   const sample = Buffer.alloc(600 * 1024 + 123);
@@ -933,8 +940,7 @@ try {
 
   // --- layout: the page never scrolls, the grid is edge to edge, no bubble around it
   for (const [w, hh] of [[1280, 800], [800, 600], [420, 700]]) {
-    await A.view(w, hh);
-    await A.eval('new Promise((r) => setTimeout(r, 400))'); // the resize event closes popups: let it pass first
+    await resizeTo(A, w, hh);
     await A.click('#btn-share'); await A.waitFor('document.querySelector(".sharebox")', 'share at ' + w);
     const m = await A.eval(`(() => { const g = document.getElementById('grid').getBoundingClientRect(), c = document.querySelector('.rh').getBoundingClientRect(), se = document.scrollingElement, sb = document.querySelector('.sharebox').getBoundingClientRect(); const gs = getComputedStyle(document.getElementById('grid')); return { sh: se.scrollHeight, ih: innerHeight, sw: se.scrollWidth, iw: innerWidth, gl: g.left, gr: g.right, rl: c.left, rad: gs.borderRadius, shadow: gs.boxShadow, tabs: document.getElementById('tabs').getBoundingClientRect().bottom, sbr: sb.right, sbb: sb.bottom }; })()`);
     assert.ok(m.sh <= m.ih && m.sw <= m.iw, `no page scroll at ${w}x${hh}: ${JSON.stringify(m)}`);
@@ -1306,8 +1312,7 @@ try {
     const boxes = geo.parts.filter(([i]) => ['script-code', 'script-log'].includes(i));
     assert.ok(boxes[0][4] <= boxes[1][3] + 1, 'the code box and the log do not overlap');
     if (shots) await A.shot(join(shots, 'sheet-scripts-narrow.png'));
-    await A.view(1280, 800);
-    await A.eval('new Promise((r) => setTimeout(r, 400))'); // the resize event closes popups: let it pass first
+    await resizeTo(A, 1280, 800);
     await A.click('#script-close');
     // Scripts > Run > a function (the list is known now) opens the editor and runs it
     await A.click('#menu-scripts'); await pick(A, 'mi-scripts-run');
