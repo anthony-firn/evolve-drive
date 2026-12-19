@@ -47,15 +47,16 @@ async function guarded(fn) {
 // ---- node calls ----
 const enc = new TextEncoder();
 // Raw call to a node over HTTP(S). Signed unless the endpoint is one of the unauthenticated ones.
-// An error answer carries `status` and the parsed JSON body as `data`. `redirect: 'error'` refuses any redirect.
-async function nodeCall(method, path, body, { signed = true, raw = false, headers = {}, redirect = 'follow' } = {}) {
+// An error answer carries `status` and the parsed JSON body as `data`. No redirect is followed: these calls carry
+// signatures, the setup code, the recovery token or encrypted data, and a node never redirects its API.
+async function nodeCall(method, path, body, { signed = true, raw = false, headers = {} } = {}) {
   const bytes = body == null ? new Uint8Array(0) : body instanceof Uint8Array ? body : enc.encode(JSON.stringify(body));
   const hd = { ...headers };
   if (signed) {
     const a = JSON.parse(engine.sign(method, path, bytes, Math.floor(Date.now() / 1000)));
     Object.assign(hd, { 'x-evd-account': a.account, 'x-evd-device': a.device, 'x-evd-time': a.time, 'x-evd-sig': a.sig });
   }
-  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || method === 'DELETE' ? undefined : bytes, redirect });
+  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || method === 'DELETE' ? undefined : bytes, redirect: 'error' });
   if (!res.ok) {
     let msg = res.status, data = null;
     try { data = await res.json(); msg = (data && data.error) || msg; } catch { /* not json */ }
@@ -299,13 +300,12 @@ function recoverScreen() {
       const secret = document.getElementById('rec-secret').value;
       const pass = document.getElementById('rec-pass').value;
       say('Opening keyring...');
-      // The node hands out the sealed keyring only against a token derived from the Secret Key. Calls that carry the
-      // token refuse redirects (a followed one would take it to another host).
+      // The node hands out the sealed keyring only against a token derived from the Secret Key.
       const token = recoveryTokenFor(secret);
-      const sealed = await nodeCall('GET', `/v1/accounts/${acc}/keyring`, null, { signed: false, headers: { 'x-evd-recovery': token }, redirect: 'error' });
+      const sealed = await nodeCall('GET', `/v1/accounts/${acc}/keyring`, null, { signed: false, headers: { 'x-evd-recovery': token } });
       engine = Engine.recover(acc, JSON.stringify(sealed), pass, secret);
       const d = JSON.parse(engine.recoveredDeviceJson());
-      await nodeCall('POST', `/v1/accounts/${acc}/devices`, d, { signed: false, headers: { 'x-evd-recovery': engine.recoveryToken() }, redirect: 'error' });
+      await nodeCall('POST', `/v1/accounts/${acc}/devices`, d, { signed: false, headers: { 'x-evd-recovery': engine.recoveryToken() } });
       saveDevice(pass);
       say('');
       await driveScreen();
@@ -706,7 +706,7 @@ async function replaceKeyring(oldPass, newPass) {
         : `That is not the current passphrase of your drive (the one that works with your Emergency Kit). ${NOTHING}`);
     }
     try {
-      await nodeCall('PUT', `${acct()}/keyring`, enc.encode(body), { redirect: 'error' });
+      await nodeCall('PUT', `${acct()}/keyring`, enc.encode(body));
       return false;
     } catch (e) {
       if (e.status === 409 && e.data && Number.isSafeInteger(e.data.version)) continue; // another device stored first: read again, try once more

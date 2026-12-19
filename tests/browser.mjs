@@ -54,6 +54,20 @@ await new Promise((ok) => staticServer.listen(0, '127.0.0.1', ok));
 const hosted = `http://127.0.0.1:${staticServer.address().port}`;
 const base2 = await startNode('node2', ['--origin', hosted]);
 process.on('exit', () => staticServer.close());
+// a "node" whose API redirects: health answers like a node, any other call gets a 307 to a path on this server that
+// records what reaches it. CORS is open, so only the app's refusal of redirects keeps requests from arriving there.
+const followed = [];
+const redirector = createServer((req, res) => {
+  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-methods': '*', 'access-control-allow-headers': '*' };
+  const path = new URL(req.url, 'http://x').pathname;
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); res.end(); return; }
+  if (path.startsWith('/followed/')) { followed.push(`${req.method} ${path} (setup code ${req.headers['x-evd-setup'] ? 'sent' : 'not sent'})`); res.writeHead(500, cors); res.end('{}'); return; }
+  if (path === '/v1/health') { res.writeHead(200, { ...cors, 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, app: 'evolve-drive-node', registration: 'setup-code' })); return; }
+  res.writeHead(307, { ...cors, location: '/followed' + path }); res.end();
+});
+await new Promise((ok) => redirector.listen(0, '127.0.0.1', ok));
+const redirecting = `http://127.0.0.1:${redirector.address().port}`;
+process.on('exit', () => redirector.close());
 const { m: cm } = await startOutput(chromePath,
   ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${join(tmp, 'chrome')}`, '--no-first-run', '--disable-gpu', '--disable-extensions', '--remote-debugging-address=127.0.0.1', 'about:blank'],
   /DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/\S+)/);
@@ -1424,6 +1438,14 @@ try {
     await L.click('#btn-move');
     await L.waitFor(`document.getElementById("node").value === ${JSON.stringify(base3)}`, 'node address filled in');
     if (shots) await L.shot(join(shots, 'move-to-node.png'));
+    // an address whose API answers with redirects: the move stops at the first one, the setup code goes nowhere else
+    await L.fill('#node', redirecting); await L.fill('#setup-code', SETUP);
+    await L.eval(`document.getElementById("status").textContent = ''; document.getElementById("status").className = ''; true`);
+    await L.click('#btn-move-go');
+    await L.waitFor('document.getElementById("status").className === "error"', 'move to a redirecting address refused');
+    assert.deepEqual(followed, [], 'a node call followed a redirect');
+    assert.equal(await L.eval('localStorage.getItem("evd.mode")'), 'local', 'still in this-browser mode');
+    await L.fill('#node', base3);
     await L.fill('#setup-code', 'WRONG'); await L.click('#btn-move-go');
     await L.waitFor('document.getElementById("status").textContent.includes("wrong setup code")', 'wrong code on move');
     // the connection fails halfway (after the account was created): the move stops, the browser copy stays in charge
@@ -1451,7 +1473,7 @@ try {
     await L.eval(`[...document.querySelectorAll('#list .sheet-link')].find(e => e.textContent === 'Local Sheet').click()`);
     await L.waitFor('document.getElementById("vp")', 'sheet after move');
     await waitCell(L, 0, 0, 'kept');
-    console.log('browser test: this-browser mode ok (create, no pairing, reload, no Change passphrase, move to a node, identical bytes and sheet from the node)'); }
+    console.log('browser test: this-browser mode ok (create, no pairing, reload, no Change passphrase, a redirecting node refused, move to a node, identical bytes and sheet from the node)'); }
 
   // ================= hosted page (static origin) talking to a node on another origin =================
   { const H = await newDevice('H');
