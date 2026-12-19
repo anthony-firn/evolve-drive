@@ -62,6 +62,13 @@ const SHORTCUTS = [
   ['View', [['Zoom', mod + 'mouse wheel'], ['Context menu', 'Right-click or Shift+F10'], ['This list', mod + '/']]],
 ];
 
+/** A synced name made safe as the name of a downloaded file: no control or text direction characters (they can
+ *  disguise an extension) and no path or reserved characters. */
+export function fileName(name, ext = '') {
+  const base = String(name).replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\\/:*?"<>|]/g, '_').trim();
+  return (base || 'download') + ext;
+}
+
 export function colName(i) {
   let s = '';
   for (i += 1; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s;
@@ -740,11 +747,11 @@ export function openSheet(ctx) {
   }
   function exportCsv() {
     const t = tabs.find((x) => x.id === tab);
-    download(`${ctx.name} - ${t ? t.name : 'sheet'}.csv`.replace(/[\\/:*?"<>|]/g, '_'), E().sheetExportCsv(id, tab), 'text/csv');
+    download(fileName(`${ctx.name} - ${t ? t.name : 'sheet'}`, '.csv'), E().sheetExportCsv(id, tab), 'text/csv');
     say('Exported CSV.');
   }
   function exportXlsx() {
-    download(`${ctx.name}.xlsx`.replace(/[\\/:*?"<>|]/g, '_'), E().sheetExportXlsx(id), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    download(fileName(ctx.name, '.xlsx'), E().sheetExportXlsx(id), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     const notes = JSON.parse(E().sheetTakeWarnings(id));
     say('Exported xlsx (values, formulas and formats).' + (notes.length ? ' ' + notes.join('. ') + '.' : ''));
   }

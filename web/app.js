@@ -1,7 +1,7 @@
 // Evolve Drive web app. All crypto is in the WASM core; this file draws the page and talks to the node.
 // The spreadsheet screen (Evolve Grid) is web/sheet.js.
 // Page text is only ever set with textContent: file names are user data.
-import { openSheet } from './sheet.js';
+import { openSheet, fileName } from './sheet.js';
 import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask } from './menu.js';
 import { LocalStore } from './localstore.js';
 import { devicesScreen } from './devices.js';
@@ -477,7 +477,7 @@ function openSheetEntry(e, { route = null } = {}) {
   const ctx = { engine: () => engine, id: e.id, name: e.name, h, say, sync: () => sync(), mount: (root) => show(root), mode, initial: route || {},
     back: () => goFolder(cwd),
     setRoute: (tab, range) => replaceRoute(e.id, tab, range),
-    link: () => location.origin + location.pathname + location.search + hashFor('file', e.id, ctx.tab, ctx.range),
+    link: () => location.origin + location.pathname + hashFor('file', e.id, ctx.tab, ctx.range), // never the query: only the route
     rename: async (n) => { engine.rename(e.id, n); await sync(); const cur = JSON.parse(engine.get(e.id)); ctx.name = cur.name; return cur.name; },
     currentName: () => { try { return JSON.parse(engine.get(e.id)).name; } catch { return ctx.name; } },
     newSheet: () => guarded(async () => { const sid = engine.newSheet(cwd || undefined, 'Untitled spreadsheet'); await sync(); openSheetEntry(JSON.parse(engine.get(sid))); }),
@@ -591,7 +591,7 @@ async function download(e) {
   const ids = dl.chunkIds();
   for (let i = 0; i < ids.length; i++) parts.push(dl.decryptChunk(i, await call('GET', `${acct()}/blobs/${ids[i]}`, null, { raw: true })));
   const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
-  const a = h('a', { href: url, download: e.name });
+  const a = h('a', { href: url, download: fileName(e.name) });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
   say(`Downloaded ${e.name}.`);

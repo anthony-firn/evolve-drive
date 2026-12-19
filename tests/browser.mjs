@@ -903,10 +903,14 @@ try {
   }
   await A.click('#btn-share'); await A.waitFor('document.getElementById("share-copylink")', 'copy link');
   assert.match(await A.text('#share-copylink'), /Copy link - opens on your own devices/);
+  // the link copied: the route only (no name, and never the page's query, which may hold anything)
+  await A.eval(`history.replaceState(null, '', location.pathname + '?token=private' + location.hash)`);
+  await A.eval(`(() => { if (navigator.clipboard) navigator.clipboard.writeText = (t) => { window.__copied = t; return Promise.resolve(); }; })()`);
   await A.click('#share-copylink');
   await A.waitFor('/Link copied|Copy the selected link/.test(document.getElementById("status").textContent)', 'copy link answers');
-  { const link = await A.eval(`document.getElementById('share-link')?.value ?? navigator.clipboard.readText().catch(() => '')`);
-    if (link) { assert.ok(link.startsWith(base + '/#/f/' + sheetId), link); assert.ok(!link.includes('Share'), 'no name in the link'); } }
+  { const link = await A.eval(`window.__copied ?? document.getElementById('share-link')?.value ?? ''`);
+    assert.ok(link.startsWith(base + '/#/f/' + sheetId), `copied link: ${link}`); assert.ok(!link.includes('Share') && !link.includes('private'), 'no name and no query in the link'); }
+  await A.eval(`(() => { if (navigator.clipboard) delete navigator.clipboard.writeText; delete window.__copied; history.replaceState(null, '', location.pathname + location.hash); })()`);
   await A.key('Escape');
   const copied = await hashOf(A);
 
