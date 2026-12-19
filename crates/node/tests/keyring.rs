@@ -274,8 +274,7 @@ fn the_body_is_checked_before_anything_is_stored() {
     padded.resize((8 << 10) + 1, b' ');
     let r = put(&padded, 1);
     assert_eq!((r.status, r.body.as_str()), (413, r#"{"error":"too large"}"#));
-    // and far over the node-wide body limit
-    assert_eq!(raw(&url, "PUT", &path, &[("x-forwarded-for", "10.1.1.2".into())], &vec![b' '; 3 << 20]).status, 413);
+    // a body far larger is refused after 8 KiB, before the rest is sent (an_oversized_body_is_refused_without_being_read_whole)
 
     let good = serde_json::to_value(&u).unwrap();
     let sealed = serde_json::to_string(&u.sealed_keyring).unwrap();
@@ -438,6 +437,40 @@ fn keyring_writes_are_rate_limited_per_client() {
     assert!(statuses.contains(&429), "{statuses:?}");
     assert!(statuses.iter().all(|s| *s == 401 || *s == 429), "{statuses:?}");
     assert_eq!(raw(&url, "PUT", &path, &[("x-forwarded-for", "10.3.0.2".into())], b"{}").status, 401, "another client is not limited");
+    // the rate comes before the size check too: oversized bodies count, and get 429 once over
+    let big = vec![b' '; (8 << 10) + 1];
+    let statuses: Vec<u16> = (0..41).map(|_| raw(&url, "PUT", &path, &[("x-forwarded-for", "10.3.0.3".into())], &big).status).collect();
+    assert!(statuses.contains(&429), "{statuses:?}");
+    assert!(statuses.iter().all(|s| *s == 413 || *s == 429), "{statuses:?}");
+}
+
+#[test]
+fn an_oversized_body_is_refused_without_being_read_whole() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(dir.path());
+    let url = node.url();
+    let a = account(&Client::new(&url));
+    // declares 1 MiB (under the node-wide 2 MiB limit), sends 16 KiB of it, then nothing more. Only a node that stops
+    // reading at the route's 8 KiB answers; one that reads on waits for the rest (10 s idle timeout here).
+    let host = url.trim_start_matches("http://");
+    let mut s = std::net::TcpStream::connect(host).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let head = format!("PUT {} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-forwarded-for: 10.1.2.1\r\n\r\n", kpath(&a), 1 << 20);
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(&vec![b' '; 16 << 10]).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !String::from_utf8_lossy(&got).contains("too large") {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) => panic!("no answer while the body was unfinished ({e}); got {:?}", String::from_utf8_lossy(&got)),
+        }
+    }
+    let text = String::from_utf8_lossy(&got);
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+    assert!(text.ends_with(r#"{"error":"too large"}"#), "{text}");
 }
 
 #[test]

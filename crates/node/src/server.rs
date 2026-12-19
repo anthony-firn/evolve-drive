@@ -1,6 +1,8 @@
 use crate::store::{valid_id, AccountFile, Added, Created, Replaced, Store};
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::handler::Handler;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -31,7 +33,8 @@ const PAIR_TTL: Duration = Duration::from_secs(600);
 const MAX_PAIRS: usize = 1000;
 /// Pairing messages are tiny; a grant is the sealed keyring.
 const MAX_PAIR_BODY: usize = 8 << 10;
-/// A keyring replace carries one sealed keyring (well under 1 KiB) and a version.
+/// A keyring replace carries one sealed keyring (well under 1 KiB) and a version. It is also the route's own body
+/// limit, so a larger body is refused without being read whole.
 const MAX_KEYRING_BODY: usize = 8 << 10;
 /// Response header of `GET /v1/accounts/:aid/keyring`: the stored keyring's version (0 until it is first replaced).
 /// The body is the sealed keyring, as before the replace route existed.
@@ -413,14 +416,18 @@ impl StrictSealed {
 }
 
 /// Replaces the sealed keyring (Evolve account spec 4.6), for a passphrase change: a registered device of the account
-/// sends the keyring sealed again, with the stored version plus one. Checked in this order: rate, size (before any
-/// parsing), a registered device's signature, replay, the body's shape; then, under the account lock, that the device
-/// is still registered and the version. Any version but the stored one plus one is 409 with the stored version.
-async fn put_keyring(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Bytes) -> R<Response> {
+/// sends the keyring sealed again, with the stored version plus one. Checked in this order: rate, size (the body is
+/// read only up to `MAX_KEYRING_BODY`, before any parsing), a registered device's signature, replay, the body's shape;
+/// then, under the account lock, that the device is still registered and the version. Any version but the stored one
+/// plus one is 409 with the stored version.
+async fn put_keyring(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Response> {
     app.rate(&client_key(peer, &h), "keyring-write", 20)?;
-    if body.len() > MAX_KEYRING_BODY {
-        return bad(413, "too large");
-    }
+    // a body over the route's limit is an error here (taken as a Result so the rate check still comes first)
+    let body = match body {
+        Ok(b) if b.len() <= MAX_KEYRING_BODY => b,
+        Err(e) if e.status() != StatusCode::PAYLOAD_TOO_LARGE => return bad(400, "could not read the body"),
+        _ => return bad(413, "too large"),
+    };
     let a = app.authenticate(&aid, &h, &m, &uri, &body)?;
     app.not_replayed(&a.account, &a.sig)?;
     let bad_update = || ApiError(StatusCode::BAD_REQUEST, "bad keyring update");
@@ -776,7 +783,7 @@ fn router(app: Arc<App>) -> Router {
             }),
         )
         .route("/v1/accounts/:aid", put(register))
-        .route("/v1/accounts/:aid/keyring", get(get_keyring).put(put_keyring))
+        .route("/v1/accounts/:aid/keyring", get(get_keyring).put(put_keyring.layer(DefaultBodyLimit::max(MAX_KEYRING_BODY))))
         .route("/v1/accounts/:aid/keyring/*rest", axum::routing::any(nothing_below))
         .route("/v1/accounts/:aid/devices", get(list_devices).post(add_device_recovery))
         .route("/v1/accounts/:aid/devices/:dev", axum::routing::delete(revoke_device))
