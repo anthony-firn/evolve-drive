@@ -1171,9 +1171,14 @@ try {
     assert.equal(await D.eval(`document.getElementById('formula').value.includes('SU')`), true, 'Escape closed only the list');
     await D.key('Escape'); // cancels
     assert.equal(await bar('t.value'), '');
-    // collapse again; the choice is kept
+    // collapse again; the choice is kept. Rows below the fold of the expanded bar are not drawn; once it collapses they
+    // come into view and must be drawn with no other redraw pending (a scroll event draws now, then two frames pass)
+    await D.eval(`document.getElementById('grid').dispatchEvent(new Event('scroll'))`);
+    await D.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 100))))`);
+    assert.ok(!(await D.eval(`!!document.querySelector('.rh[data-row="18"]')`)), 'row 19 is not drawn below the fold of the expanded bar');
     await D.eval(`document.getElementById('fe-toggle').click()`);
     await D.waitFor(`document.querySelector('.fe:not(.open)')`, 'collapsed');
+    await D.waitFor(`document.querySelector('.rh[data-row="18"]')`, 'rows below the old fold drawn after collapsing the bar', 3000);
     assert.equal(await D.eval(`JSON.parse(localStorage.getItem('evolve-grid.formula-bar')).open`), false);
     // the cell editor completes too
     await clickCell(D, 18, 0);

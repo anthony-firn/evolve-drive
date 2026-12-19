@@ -1394,6 +1394,10 @@ export function openSheet(ctx) {
   $grid.addEventListener('scroll', redraw);
   const onResize = () => redraw();
   window.addEventListener('resize', onResize);
+  // the grid also changes size without a window resize (the formula bar expands, is dragged or collapses): draw the rows
+  // that come into view then too
+  const gridSize = new ResizeObserver(onResize);
+  gridSize.observe($grid);
 
   // ---- keyboard ----
   $grid.addEventListener('keydown', guard((e) => {
@@ -1487,6 +1491,7 @@ export function openSheet(ctx) {
     document.removeEventListener('cut', onCut);
     document.removeEventListener('paste', onPaste);
     window.removeEventListener('resize', onResize);
+    gridSize.disconnect();
     FB.destroy();
     ctx.sync().catch(() => {});
   }
