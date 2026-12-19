@@ -1,18 +1,25 @@
+use evolve_drive_node::store::{valid_rid, Roots, ROOT_SLOT_TTL};
 use evolve_drive_node::{spawn, Config};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn usage() -> ! {
     eprintln!(
         "evolve-drive-node [--dir DIR] [--bind ADDR] [--allow-public] [--app WEBDIR] [--quota-mb N] [--max-accounts N]\n\
-         \x20                 [--setup-code CODE] [--origin URL]...\n\
+         \x20                 [--setup-code CODE] [--origin URL]... [--roots]\n\
+         evolve-drive-node roots list [--dir DIR]\n\
+         evolve-drive-node roots remove RID [--dir DIR]\n\
          Defaults: --dir ./node-data --bind 127.0.0.1:8787 --max-accounts 1.\n\
          Creating an account needs the setup code: generated on first start into DIR/setup-code and printed\n\
          in the log, or set with --setup-code or EVD_SETUP_CODE (at least 12 characters, not a repeated pattern; random is best). --origin (or EVD_ORIGINS, comma separated) lets\n\
          a web page on another site call this node (repeat it; e.g. --origin https://www.evolvetech.dev);\n\
          by default only the node's own pages can.\n\
          A non-loopback address needs --allow-public; put it behind HTTPS first (browsers need it for\n\
-         encryption outside localhost)."
+         encryption outside localhost).\n\
+         --roots serves the Evolve account root record slots (/v1/roots/...); off by default.\n\
+         `roots list` shows the slots in DIR, `roots remove RID` erases one (a slot whose token is lost);\n\
+         both work while the node runs."
     );
     std::process::exit(2)
 }
@@ -35,7 +42,63 @@ fn stored_setup_code(dir: &std::path::Path) -> std::io::Result<String> {
     Ok(code)
 }
 
+/// `roots list` and `roots remove RID`: the operator's view of the root slots in the data folder. Exits.
+fn roots_command(args: &[String]) -> ! {
+    let mut dir = PathBuf::from("node-data");
+    let mut rest = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" => dir = it.next().unwrap_or_else(|| usage()).into(),
+            _ => rest.push(a.as_str()),
+        }
+    }
+    let roots = Roots::new(&dir);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    match rest.as_slice() {
+        ["list"] => {
+            let all = roots.list();
+            if all.is_empty() {
+                println!("no root slots in {}", dir.join("roots").display());
+            }
+            for (rid, slot) in all {
+                let Some(s) = slot else {
+                    println!("{rid}  cannot be read as a slot (remove it with: roots remove {rid})");
+                    continue;
+                };
+                let age = now.saturating_sub(s.claimed);
+                let state = match &s.envelope {
+                    Some(e) => format!("version {}, {} bytes", s.version, e.len()),
+                    None if s.freed(now) => "empty, freed (no PUT within an hour); erased at the next claim".to_string(),
+                    None => format!("empty, freed in {} s unless a PUT comes", ROOT_SLOT_TTL.saturating_sub(age)),
+                };
+                println!("{rid}  owner {}  claimed {} ({age} s ago)  {state}", s.owner, s.claimed);
+            }
+            std::process::exit(0)
+        }
+        ["remove", rid] if valid_rid(rid) => match roots.remove(rid) {
+            Ok(true) => {
+                println!("removed root slot {rid}");
+                std::process::exit(0)
+            }
+            Ok(false) => {
+                eprintln!("no root slot {rid} in {}", dir.join("roots").display());
+                std::process::exit(1)
+            }
+            Err(e) => {
+                eprintln!("cannot remove root slot {rid}: {e}");
+                std::process::exit(1)
+            }
+        },
+        _ => usage(),
+    }
+}
+
 fn main() {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("roots") {
+        roots_command(all.get(1..).unwrap_or_default());
+    }
     let mut cfg = Config::new(PathBuf::from("node-data"));
     let mut bind: SocketAddr = "127.0.0.1:8787".parse().unwrap();
     let mut allow_public = false;
@@ -56,6 +119,7 @@ fn main() {
             "--max-accounts" => cfg.max_accounts = val().parse().unwrap_or_else(|_| usage()),
             "--setup-code" => code = Some(val()),
             "--origin" => cfg.origins.push(val().trim_end_matches('/').to_string()),
+            "--roots" => cfg.roots = true,
             _ => usage(),
         }
     }
