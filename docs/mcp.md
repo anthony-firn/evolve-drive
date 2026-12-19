@@ -260,7 +260,8 @@ server without asking you for a passphrase.
   program cannot tell. It can also send errors or oversized replies; the program never trusts their size and gives up
   on a node that never finishes. The assistant never sees the node's own error text (it could be written to look like
   an instruction from this program): it gets the HTTP status and a fixed message, and the node's text goes to the
-  log (stderr). Prefer `https://` nodes you run yourself.
+  log (stderr). Checks this program makes on what the node sent keep their own message (a file over the size limit,
+  data that does not decrypt or match its hash). Prefer `https://` nodes you run yourself.
 - **Revoking does not change keys.** `unpair` stops a device from syncing; it does not rotate the account keys, so a
   device that was exposed still holds what it had. See "Unpair".
 - **One server per state folder.** A lock file stops a second server (or `pair` and `unpair`) from using the same

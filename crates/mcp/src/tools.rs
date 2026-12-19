@@ -8,6 +8,7 @@ use crate::session::{node_error, Policy, Session};
 use evolve_drive_core::crypto::random;
 use evolve_drive_core::sheet::SheetDoc;
 use evolve_drive_core::Entry;
+use evolve_drive_node::client::DownloadError;
 use serde_json::{json, Value};
 
 pub const DEFAULT_READ: usize = 200_000;
@@ -262,7 +263,10 @@ impl Session {
             _ => {}
         }
         check_read_size(e.size, max).map_err(|m| format!("not read: {m}"))?;
-        let bytes = self.client.download_file_max(&self.drive, &e.id, max).map_err(|m| node_error("cannot download the file", &m))?;
+        let bytes = self.client.download_file_max(&self.drive, &e.id, max).map_err(|err| match err {
+            DownloadError::Local(m) => format!("cannot download the file: {m}"), // this program's own check
+            DownloadError::Node(m) => node_error("cannot download the file", &m),
+        })?;
         if bytes.len() > max {
             return Err(format!("not read: the file is {} bytes, over the limit of {max} bytes", bytes.len()));
         }

@@ -42,6 +42,24 @@ pub fn clean_text(s: &str, max: usize) -> String {
     out
 }
 
+/// Why a download failed: a call to the node failed (`Node`: the node's answer or the connection's error, so not this
+/// program's words), or a check made here on what the node sent (`Local`: written here, safe to show as is).
+#[derive(Debug)]
+pub enum DownloadError {
+    Node(String),
+    Local(String),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadError::Node(m) | DownloadError::Local(m) => f.write_str(m),
+        }
+    }
+}
+
+const DAMAGED: &str = "the file's data from the node did not decrypt or did not match its hash (changed or damaged on the node)";
+
 /// The HTTP status an error from a node call starts with (`"<status>: <the node's text>"`), if it has one.
 pub fn status_of(err: &str) -> Option<u16> {
     let (code, _) = err.split_once(": ")?;
@@ -214,23 +232,26 @@ impl Client {
     }
 
     pub fn download_file(&self, d: &Drive, node_id: &str) -> Res<Vec<u8>> {
-        self.download_file_max(d, node_id, usize::MAX)
+        self.download_file_max(d, node_id, usize::MAX).map_err(|e| e.to_string())
     }
 
     /// Like `download_file`, but refuses before fetching any chunk if the manifest itself says the file is
     /// bigger than `max` bytes, and stops as soon as the bytes fetched pass `max` (the size in the folder tree
     /// is only a claim made by a device).
-    pub fn download_file_max(&self, d: &Drive, node_id: &str, max: usize) -> Res<Vec<u8>> {
-        let e = d.get(node_id).map_err(|e| e.to_string())?;
-        let r = FileReader::open(d.read_key(), &e.manifest, &self.get_blob(d, &e.manifest)?).map_err(|e| e.to_string())?;
+    pub fn download_file_max(&self, d: &Drive, node_id: &str, max: usize) -> Result<Vec<u8>, DownloadError> {
+        use DownloadError::{Local, Node};
+        let e = d.get(node_id).map_err(|e| Local(e.to_string()))?;
+        let manifest = self.get_blob(d, &e.manifest).map_err(Node)?;
+        let r = FileReader::open(d.read_key(), &e.manifest, &manifest).map_err(|_| Local(DAMAGED.into()))?;
         if r.manifest.size > max as u64 {
-            return Err(format!("the file is {} bytes, over the limit of {max} bytes", r.manifest.size));
+            return Err(Local(format!("the file is {} bytes, over the limit of {max} bytes", r.manifest.size)));
         }
         let mut out = Vec::with_capacity((r.manifest.size as usize).min(max).min(64 << 20));
         for (i, id) in r.manifest.chunks.iter().enumerate() {
-            out.extend(r.decrypt_chunk(i, &self.get_blob(d, id)?).map_err(|e| e.to_string())?);
+            let chunk = self.get_blob(d, id).map_err(Node)?;
+            out.extend(r.decrypt_chunk(i, &chunk).map_err(|_| Local(DAMAGED.into()))?);
             if out.len() > max {
-                return Err(format!("the file is larger than the limit of {max} bytes; download stopped"));
+                return Err(Local(format!("the file is larger than the limit of {max} bytes; download stopped")));
             }
         }
         Ok(out)
