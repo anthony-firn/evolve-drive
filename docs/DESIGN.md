@@ -169,7 +169,10 @@ Who can do what:
   denial of service).
 - Whoever has the setup code can claim up to 4 slots at a time and a device of an account on the node up to 4 for its
   account; each empty one is freed an hour after its claim. Claiming a rid first, with another hash, keeps its owner out
-  of that rid on this node for that hour. Neither can read, replace or erase a slot without its token.
+  of that rid on this node: for an hour if the claimer stores nothing, and until the operator removes the slot if the
+  claimer stores an envelope with its own token (the node cannot tell that it does not open). The same way, whoever
+  has the setup code, or one device of an account, can fill that owner's 4 slots for good. `roots list` shows such
+  slots; `roots remove` frees them. Neither can read, replace or erase a slot without its token.
 - Whoever has a slot's token can read it, replace its envelope with a higher version and erase it; no other slot.
 
 Operator commands, local only: `evolve-drive-node roots list [--dir DIR]` prints each slot (rid, owner, claim time, and
