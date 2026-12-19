@@ -240,6 +240,25 @@ impl SheetDoc {
         if ops.is_empty() {
             return Ok(serde_json::json!({ "cells": 0, "tabs": 0 }).to_string());
         }
+        // Every existing tab the run writes to, or that its formulas name, must open now. A damaged tab found after the
+        // first write would be rolled back with an undo, and that undo would leave the partial run on the redo stack.
+        let ids: HashSet<String> = {
+            let lay = self.lay();
+            let mut ids = HashSet::new();
+            for op in &ops {
+                if let Op::Set { tab, data, .. } = op {
+                    let Some(t) = lay.by_name(tab.trim()) else { continue }; // a tab this run adds is made whole
+                    ids.insert(t.id.clone());
+                    for text in data.iter().flatten().filter(|x| x.starts_with('=')) {
+                        ids.extend(needed_sizes(text, &t.id, lay).into_keys());
+                    }
+                }
+            }
+            ids
+        };
+        for id in &ids {
+            tab_handles(&self.doc, id)?;
+        }
         self.doc.commit();
         let before = self.vv();
         self.undo.group_start()?;
@@ -426,23 +445,27 @@ mod tests {
         assert!(a.scripts().is_empty());
     }
 
-    #[test]
-    fn a_run_that_fails_leaves_the_users_last_edit_alone() {
-        let (mut a, _, tab) = two();
-        // a tab another device damaged: rows and columns but no cells map, so writing to it fails before any change
+    /// A tab another device damaged, named "Bad": rows and columns but no cells map, so writing to it fails.
+    fn damaged_tab(a: &mut SheetDoc) {
         let bad = new_id();
         let m = a.doc.get_map("t").insert_container(&bad, LoroMap::new()).unwrap();
         m.insert("name", "Bad").unwrap();
         m.insert_container("rows", LoroMovableList::new()).unwrap().push(new_id()).unwrap();
         m.insert_container("cols", LoroMovableList::new()).unwrap().push(new_id()).unwrap();
-        a.doc.get_movable_list("tabs").push(bad.clone()).unwrap();
+        a.doc.get_movable_list("tabs").push(bad).unwrap();
         a.doc.set_next_commit_origin("script:test");
         a.doc.commit();
+    }
+
+    #[test]
+    fn a_run_that_fails_leaves_the_users_last_edit_alone() {
+        let (mut a, _, tab) = two();
+        damaged_tab(&mut a);
         a.set_cell(&tab, 0, 0, "mine").unwrap();
         let fail_first = ops(serde_json::json!([{ "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }]));
         assert!(a.apply_script_ops(&fail_first).unwrap_err().0.contains("damaged"));
         assert_eq!(a.input(&tab, 0, 0).unwrap(), "mine", "a run that failed before its first write takes nothing back");
-        // a run that fails after writing is rolled back, and only its own writes
+        // a run whose later write meets the damaged tab changes nothing either (it is refused before its first write)
         let fail_later = ops(serde_json::json!([
             { "op": "set", "tab": "Data", "r": 1, "c": 0, "data": [["partial"]] },
             { "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }]));
@@ -451,6 +474,25 @@ mod tests {
         assert_eq!(a.input(&tab, 0, 0).unwrap(), "mine");
         // the user's edit is still the step Ctrl+Z takes back
         assert!(a.undo().unwrap());
+        assert_eq!(a.input(&tab, 0, 0).unwrap(), "");
+    }
+
+    #[test]
+    fn a_run_that_meets_a_damaged_tab_writes_nothing_so_redo_brings_nothing_back() {
+        let (mut a, _, tab) = two();
+        damaged_tab(&mut a);
+        a.set_cell(&tab, 0, 0, "mine").unwrap();
+        // the damaged tab is the second place written to, or only named in a formula written to a good tab
+        for later in [serde_json::json!({ "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }), serde_json::json!({ "op": "set", "tab": "Data", "r": 2, "c": 0, "data": [["=Bad!A5"]] })] {
+            let run = ops(serde_json::json!([{ "op": "set", "tab": "Data", "r": 1, "c": 0, "data": [["partial"]] }, later]));
+            let e = a.apply_script_ops(&run).unwrap_err();
+            assert!(e.0.contains("damaged"), "{e}");
+            assert_eq!(a.input(&tab, 1, 0).unwrap(), "");
+            assert!(!a.can_redo(), "nothing for Ctrl+Y to bring back");
+            assert!(!a.redo().unwrap());
+            assert_eq!(a.input(&tab, 1, 0).unwrap(), "", "Ctrl+Y does not re-apply part of the failed run");
+        }
+        assert!(a.undo().unwrap(), "the user's edit is still the step Ctrl+Z takes back");
         assert_eq!(a.input(&tab, 0, 0).unwrap(), "");
     }
 
