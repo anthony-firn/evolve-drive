@@ -310,7 +310,8 @@ flat `row,col` map with the id based model above.
   cannot exhaust disk or inodes. Unauthenticated endpoints (registration, pairing) are rate limited per client; each
   request has a timeout and the node limits concurrent requests.
 - A signed write is accepted once: a replay of the same request within its 5-minute window is refused, so an observer
-  of a plain-http node cannot refill the log. Without HTTPS a network observer still sees sizes and timing (only
+  of a plain-http node cannot refill the log. The node remembers the signature's bytes, not its hex text, so the same
+  signature resent in other letter case is a replay too. Without HTTPS a network observer still sees sizes and timing (only
   ciphertext). A failed disk write no longer burns a sequence number (the log never has a gap).
 - CORS is closed: the node answers cross-origin pages only if started with `--origin <site>` (repeatable), for example
   `--origin https://www.evolvetech.dev`. The pages it serves itself work without it.

@@ -405,6 +405,33 @@ fn replayed_writes_and_tiny_objects_are_refused() {
     assert_eq!(http_err(signed_request(&a, "POST", &node.url(), &path, b"x").send_bytes(b"x")), 400, "below the minimum update size");
 }
 
+/// Hex decoding accepts both letter cases, so one signature has many spellings. A resent write with its signature in
+/// other letter case is the same signature and is refused like any replay (it used to be appended again).
+#[test]
+fn a_replay_with_the_signature_in_other_letter_case_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(dir.path());
+    let c = Client::new(&node.url());
+    let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
+    c.register(&a, &reg, CODE).unwrap();
+    let path = format!("/v1/accounts/{}/updates", reg.account_id);
+    let body = vec![7u8; 400];
+    let auth = a.sign("POST", &path, &body, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs());
+    let send = |sig: String| {
+        let mut r = ureq::post(&format!("{}{path}", node.url()));
+        for (k, v) in auth.headers() {
+            r = r.set(k, if k == "x-evd-sig" { &sig } else { &v });
+        }
+        r.send_bytes(&body)
+    };
+    assert!(auth.sig.bytes().any(|b| b.is_ascii_alphabetic()), "the signature has hex letters to change");
+    assert!(send(auth.sig.clone()).is_ok());
+    assert_eq!(http_err(send(auth.sig.to_uppercase())), 409, "upper case");
+    let mixed: String = auth.sig.chars().enumerate().map(|(i, ch)| if i % 2 == 0 { ch.to_ascii_uppercase() } else { ch }).collect();
+    assert_eq!(http_err(send(mixed)), 409, "mixed case");
+    assert_eq!(dir.path().join("accounts").join(&reg.account_id).join("updates").read_dir().unwrap().count(), 1, "the update was stored once");
+}
+
 #[test]
 fn object_count_is_capped() {
     let dir = tempfile::tempdir().unwrap();

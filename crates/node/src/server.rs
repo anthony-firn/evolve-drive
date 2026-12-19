@@ -304,9 +304,11 @@ impl App {
         }
     }
 
-    /// Rejects a write whose signature was already used inside the skew window.
+    /// Rejects a write whose signature was already used inside the skew window. Keyed on the signature's 64 bytes, not
+    /// on the header text: hex decoding accepts either letter case, so one signature can be spelled many ways.
     fn not_replayed(&self, account: &str, sig: &str) -> R<()> {
-        self.seen.lock().unwrap().check(now(), account, sig)
+        let bytes: [u8; 64] = hex::decode(sig).ok().and_then(|v| v.try_into().ok()).ok_or(ApiError(StatusCode::UNAUTHORIZED, "bad signature"))?;
+        self.seen.lock().unwrap().check(now(), account, &hex::encode(bytes))
     }
 
     fn rate(&self, who: &str, kind: &str, limit: u32) -> R<()> {
