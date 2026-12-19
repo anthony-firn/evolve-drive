@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flooded_scripts_map_is_read_in_bounded_time() {
+    fn a_flooded_scripts_map_is_read_only_up_to_its_file_and_entry_caps() {
         let (mut a, _, _) = two();
         let m = a.doc.get_map("scripts");
         for i in 0..5_000 {
