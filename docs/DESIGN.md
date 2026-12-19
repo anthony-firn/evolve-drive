@@ -15,8 +15,8 @@ The storage node and anyone who copies its disk or watches its traffic see:
   big files are all 256 KiB), their number, and when and from which device they arrive.
 
 They do not see file contents, file names, folder names, the tree shape, or the number of files in a folder.
-They can delete or withhold data (denial of service) and can serve old data (rollback) but cannot alter it
-undetected: blobs are named by their hash and every update is authenticated.
+They can delete or withhold data (denial of service) and can serve old data (rollback), an older sealed keyring
+included (see Limits), but cannot alter it undetected: blobs are named by their hash and every update is authenticated.
 
 Not covered: a compromised device or browser; someone who has your passphrase and the Secret Key; the web
 page's own code, which comes from whoever serves it (serve it yourself or pin a release); traffic analysis
@@ -65,6 +65,39 @@ show it only to the device you are adding. The nameplate alone (what the node se
 The pairing messages and routes are protocol version 2 (`evolve-drive/pair/v2`, `/v2/pair/...`); the earlier
 comparison-code scheme is gone. Pairing requests live in node memory for 10 minutes. Without any device, the
 Emergency Kit plus passphrase recovers the account and registers a new device.
+
+## Changing the passphrase
+
+Labs, off by default: the web app shows **Change passphrase** under the drive only after "Labs" is ticked on the
+Devices screen (a setting kept in that browser), and only for a drive on a node. In "this browser" mode it is not
+offered: "Move to a node" sends the keyring as it was first stored, so a move started before a change and resumed after
+it would leave the node holding the copy under the old passphrase.
+
+- The node keeps a **keyring version** with the sealed keyring (`keyring_version` in `account.json`; files written
+  before it existed read as 0) and sends it in the `x-evd-keyring-version` header of `GET /v1/accounts/<id>/keyring`
+  (also to pages allowed with `--origin`). The body of that reply is unchanged.
+- The page asks for the current passphrase (the one that opens the drive with the Emergency Kit) and the new one twice.
+  The core opens the node's keyring with the current one, checks that it is this device's keyring, and seals the same
+  bytes again under the new passphrase with the same Secret Key (`Sealed` v1, the same trim-only rule): keys, account,
+  Secret Key and recovery token stay the same. The page sends `PUT /v1/accounts/<id>/keyring` with
+  `{"version": <stored + 1>, "sealed_keyring": {...}}`, signed by the device, then seals this device's own keys under the
+  new passphrase. Other devices keep unlocking with their own passphrase.
+- The node takes the PUT only from a registered device of that account (checked again under the account's lock, which
+  a revoke also takes), once (a replayed signature is refused within its 5-minute window), at most 8 KiB (checked before
+  parsing), as JSON objects with no unknown or repeated fields, `Sealed` v1 with key derivation settings clients open, a
+  16-byte salt and a ciphertext at least a nonce and a tag long, and only when `version` is exactly the stored version
+  plus one and at most 2^53 - 1. Any other version is 409 `{"error":"version must be the stored version plus 1",
+  "version":<stored>}`. The version check and the write happen under the account's lock, so of two devices changing it
+  at once exactly one is stored. The write is a temporary file, fsync, rename, then a sync of the folder. 20 such writes
+  a minute per client. Paths below the route answer 404, never a redirect.
+- On a 409 the page reads the keyring again and tries once more; if the current passphrase it was given no longer
+  opens it, it says another device changed it and changes nothing. If the PUT gets no answer, the page reads the
+  keyring again and reports stored, not stored, or "cannot tell"; a later try with the same passphrases then finds the
+  node's keyring opening with the new one and finishes on this device. Every message says whether anything changed.
+- No redirect is followed for these calls, nor for the Emergency Kit sign-in calls that carry the recovery token (the
+  web app uses `redirect: 'error'`; the Rust client follows no redirect at all).
+- The Rust client (`crates/node/src/client.rs`) has the same calls (`fetch_keyring_versioned`, `replace_keyring`); no
+  command uses them yet.
 
 ## Files and folders
 
@@ -307,6 +340,12 @@ flat `row,col` map with the id based model above.
 - **Revoking a device** removes it from the node, so it can no longer sync, but it keeps the drive key it already
   held. Real revocation needs key rotation; not built. Treat a lost device as a reason to move to a new account.
 - The passphrase is only trimmed, not Unicode-normalized.
+- **Old copies of the keyring still open with the old passphrase.** Changing the passphrase keeps the Secret Key and
+  every key. Whoever has an older sealed keyring (a node backup, a copy of the node's disk, or a node that keeps or
+  serves an older copy) can open it with the old passphrase and the Secret Key and gets the same keys as today. The
+  version only stops the replace route from taking an older or equal copy; nothing stops a node from serving one.
+  Devices already signed in keep their keys too, so a change does not lock out a lost device. After the passphrase and
+  the Secret Key have both leaked, changing the passphrase is not enough: move to a new account.
 - The update log is never compacted and the whole log is pulled at start. Fine for thousands of operations,
   not for years of heavy use. Nothing is cached locally except the sealed keys.
 - Whole files pass through browser memory on download (chunks are encrypted one at a time on upload).
