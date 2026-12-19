@@ -132,7 +132,8 @@ device signature) learns nothing about the body checks. Errors are `{"error":"<t
 The token: exactly one `x-evr-token` header of exactly 64 lowercase hex characters. The node decodes it and compares
 SHA-256 of those 32 bytes (not of the hex text, unlike Drive's recovery hash) with the slot's hash in constant time. A
 missing, repeated, malformed or wrong token, a malformed or unknown rid and a freed slot all get the same 404
-`{"error":"not found"}`. Their response times can differ (an unknown rid answers without reading a slot file).
+`{"error":"not found"}`. Their response times can differ (an unknown rid answers without reading a slot file: tens of
+microseconds on loopback), and whoever may claim learns from 409 `slot exists` whether a rid has a slot.
 
 The envelope as the node checks it: a JSON object with exactly the keys `format`, `v`, `rid`, `version`, `kdf`, `norm`,
 `aead`, `nonce`, `ct`, and in `kdf` exactly `alg`, `m`, `t`, `p`, `salt` (no key twice, no array in place of an object);
@@ -147,19 +148,24 @@ Limits:
   has received no PUT is freed once 3,600 seconds or more have passed since its claim: from then on it answers as an
   unknown rid, counts for nothing and its rid can be claimed again (its file is erased at the next claim). A slot with
   an envelope never expires; only its token (DELETE) or the operator removes it.
-- Per client, with the node's per-minute counters: 60 GETs, and 20 writes (claims, PUTs and DELETEs together),
-  checked before anything else, 429 over them. Behind a proxy that is not on the same machine or private network,
-  every client counts as one (as for every limited route).
+- Per client, with the node's per-minute counters: 60 GETs, and 20 writes (claims, PUTs and DELETEs together), the first
+  check each route makes, 429 over them (the body is read before it, up to the route's limit: 65,536 bytes for a PUT,
+  1,024 for a claim). Behind a proxy that is not on the same machine or private network, every client counts as one (as
+  for every limited route).
 - One file per slot, `roots/<rid>` in the data folder (0600, folder 0700): the token's hash, the owner (an account id,
   or `setup`), the claim time, the version and the envelope. Every write replaces it whole (temporary file, fsync,
   rename, folder sync) under a lock, so a crash leaves the old slot or the new one, and a count and the claim it allows
   are one step. A file that is not a slot is kept: its rid answers 404 and cannot be claimed until the operator removes
   it. A slot file the node cannot read at all (permissions, too many open files) is an error, never a free place: every
-  route on its rid, and every claim, answers 500 `storage error` until it can be read again.
+  route on its rid, and every claim, answers 500 `storage error` until it can be read again. The lock is an advisory
+  file lock (`flock`): on a file system without one, every claim, PUT and DELETE answers 500 `storage error` and reads
+  still work.
 - No redirect: with `--roots`, nothing under `/v1/roots` reaches the app folder. Paths below the routes answer the JSON
   404 above; other methods on the routes, 405. Pages of sites listed with `--origin` may call the routes (CORS).
-- Nothing else: no history of a slot, no quota beyond 65,536 bytes per slot and the slot counts, and no way to repair
-  or recover a slot over HTTP. A version can be raised to 2^31 - 1 in one PUT, after which the slot takes no newer one.
+- Nothing else: no history of a slot, no quota beyond the slot counts and the 65,536-byte envelope, and no way to repair
+  or recover a slot over HTTP. The slot file holds the envelope as JSON text, so one file can reach about 131 KB on disk
+  (line breaks and quotes take two bytes each): at most 4 per account plus 4 with the setup code. A version can be
+  raised to 2^31 - 1 in one PUT, after which the slot takes no newer one.
 
 Who can do what:
 
@@ -178,8 +184,9 @@ Who can do what:
 
 Operator commands, local only: `evolve-drive-node roots list [--dir DIR]` prints each slot (rid, owner, claim time, and
 the version and size, or the time an empty slot has left), never a token or hash; `evolve-drive-node roots remove RID
-[--dir DIR]` erases one slot whatever it holds (for a slot whose token is lost). Both work while the node runs: they
-take the slot folder's lock file.
+[--dir DIR]` erases one slot whatever it holds (for a slot whose token is lost). Both work while the node runs: `remove`
+takes the slot folder's lock file, as the node's writes do; `list` takes no lock (slot files are only ever replaced
+whole).
 
 ## Files and folders
 
