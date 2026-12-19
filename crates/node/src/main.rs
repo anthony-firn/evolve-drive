@@ -1,4 +1,4 @@
-use evolve_drive_node::store::{valid_rid, Roots, ROOT_SLOT_TTL};
+use evolve_drive_node::store::{valid_rid, Roots, SlotFile, ROOT_SLOT_TTL};
 use evolve_drive_node::{spawn, Config};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -57,14 +57,24 @@ fn roots_command(args: &[String]) -> ! {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     match rest.as_slice() {
         ["list"] => {
-            let all = roots.list();
+            let all = roots.list().unwrap_or_else(|e| {
+                eprintln!("cannot list {}: {e}", dir.join("roots").display());
+                std::process::exit(1)
+            });
             if all.is_empty() {
                 println!("no root slots in {}", dir.join("roots").display());
             }
-            for (rid, slot) in all {
-                let Some(s) = slot else {
-                    println!("{rid}  cannot be read as a slot (remove it with: roots remove {rid})");
-                    continue;
+            for (rid, f) in all {
+                let s = match f {
+                    SlotFile::Slot(s) => s,
+                    SlotFile::Damaged => {
+                        println!("{rid}  not a slot (remove it with: roots remove {rid})");
+                        continue;
+                    }
+                    SlotFile::Unreadable(e) => {
+                        println!("{rid}  cannot be read: {e}");
+                        continue;
+                    }
                 };
                 let age = now.saturating_sub(s.claimed);
                 let state = match &s.envelope {

@@ -83,6 +83,16 @@ impl RootSlot {
     }
 }
 
+/// A slot file as read.
+#[derive(Debug)]
+pub enum SlotFile {
+    Slot(RootSlot),
+    /// Read, but not a slot (damaged, or written by something else): kept for the operator.
+    Damaged,
+    /// Could not be read (permissions, too many open files, ...): neither a slot nor the absence of one.
+    Unreadable(std::io::Error),
+}
+
 /// What a claim did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Claimed {
@@ -139,44 +149,66 @@ impl Roots {
         }
     }
 
-    /// The slot for `rid`, unless there is none, it cannot be read, or it was freed.
-    pub fn live(&self, rid: &str, now: u64) -> Option<RootSlot> {
-        let s: RootSlot = serde_json::from_slice(&fs::read(self.file(rid)?).ok()?).ok()?;
-        (!s.freed(now)).then_some(s)
+    /// The file at `path`; `None` only when there is no such file.
+    fn read(path: &Path) -> Option<SlotFile> {
+        match fs::read(path) {
+            Ok(b) => Some(serde_json::from_slice(&b).map_or(SlotFile::Damaged, SlotFile::Slot)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(SlotFile::Unreadable(e)),
+        }
     }
 
-    /// Every slot file in rid order, with its slot or `None` when it cannot be read as one.
-    pub fn list(&self) -> Vec<(String, Option<RootSlot>)> {
-        let mut v: Vec<(String, Option<RootSlot>)> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .filter(|n| valid_rid(n))
-            .map(|n| {
-                let s = fs::read(self.dir.join(&n)).ok().and_then(|b| serde_json::from_slice(&b).ok());
-                (n, s)
-            })
-            .collect();
+    /// The slot for `rid`, unless there is none, its file is not a slot, or it was freed. A file that cannot be read is
+    /// an error, not an absent slot.
+    pub fn live(&self, rid: &str, now: u64) -> Res<Option<RootSlot>> {
+        let Some(path) = self.file(rid) else { return Ok(None) };
+        match Self::read(&path) {
+            None | Some(SlotFile::Damaged) => Ok(None),
+            Some(SlotFile::Unreadable(e)) => Err(e),
+            Some(SlotFile::Slot(s)) => Ok((!s.freed(now)).then_some(s)),
+        }
+    }
+
+    /// Every slot file in rid order, as read. Only a folder that cannot be listed is an error.
+    pub fn list(&self) -> Res<Vec<(String, SlotFile)>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut v = vec![];
+        for e in entries {
+            let Ok(name) = e?.file_name().into_string() else { continue };
+            if !valid_rid(&name) {
+                continue;
+            }
+            // `None`: erased since the folder was listed
+            if let Some(f) = Self::read(&self.dir.join(&name)) {
+                v.push((name, f));
+            }
+        }
         v.sort_by(|a, b| a.0.cmp(&b.0));
-        v
+        Ok(v)
     }
 
     /// Creates an empty slot for `rid` holding `token_sha256`, unless a slot for `rid` exists or `owner` already holds
-    /// `per_owner` slots. Freed slots are removed first and count for nothing.
+    /// `per_owner` slots. Freed slots are removed first and count for nothing. A slot file that cannot be read may be
+    /// one of the owner's, so it fails the claim (an error) rather than count as a free place.
     pub fn claim(&self, rid: &str, owner: &str, token_sha256: &str, now: u64, per_owner: usize) -> Res<Claimed> {
         let Some(path) = self.file(rid) else { return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)) };
         let _l = self.locked()?;
         let (mut taken, mut held) = (false, 0usize);
-        for (r, slot) in self.list() {
-            match slot {
-                Some(s) if s.freed(now) => {
+        for (r, f) in self.list()? {
+            match f {
+                SlotFile::Slot(s) if s.freed(now) => {
                     let _ = fs::remove_file(self.dir.join(&r));
                 }
-                Some(s) => {
+                SlotFile::Slot(s) => {
                     taken |= r == rid;
                     held += usize::from(s.owner == owner);
                 }
-                None => taken |= r == rid,
+                SlotFile::Damaged => taken |= r == rid,
+                SlotFile::Unreadable(e) => return Err(e),
             }
         }
         if taken {
@@ -196,7 +228,7 @@ impl Roots {
     pub fn put(&self, rid: &str, token: &[u8; 32], version: u64, envelope: &str, now: u64) -> Res<RootPut> {
         let Some(path) = self.file(rid) else { return Ok(RootPut::NotFound) };
         let _l = self.locked()?;
-        let Some(mut s) = self.live(rid, now).filter(|s| s.token_is(token)) else { return Ok(RootPut::NotFound) };
+        let Some(mut s) = self.live(rid, now)?.filter(|s| s.token_is(token)) else { return Ok(RootPut::NotFound) };
         if version <= s.version {
             return Ok(RootPut::NotHigher);
         }
@@ -208,20 +240,20 @@ impl Roots {
     }
 
     /// Whether a live slot for `rid` holds `token` (SHA-256 of the token bytes).
-    pub fn holds(&self, rid: &str, token: &[u8; 32], now: u64) -> bool {
-        self.live(rid, now).is_some_and(|s| s.token_is(token))
+    pub fn holds(&self, rid: &str, token: &[u8; 32], now: u64) -> Res<bool> {
+        Ok(self.live(rid, now)?.is_some_and(|s| s.token_is(token)))
     }
 
     /// The stored envelope when `token` is the slot's; `None` for no slot, no envelope yet, or another token.
-    pub fn envelope(&self, rid: &str, token: &[u8; 32], now: u64) -> Option<String> {
-        self.live(rid, now).filter(|s| s.token_is(token))?.envelope
+    pub fn envelope(&self, rid: &str, token: &[u8; 32], now: u64) -> Res<Option<String>> {
+        Ok(self.live(rid, now)?.filter(|s| s.token_is(token)).and_then(|s| s.envelope))
     }
 
     /// Erases the slot and its envelope when `token` is the slot's. `Ok(false)`: nothing erased.
     pub fn delete(&self, rid: &str, token: &[u8; 32], now: u64) -> Res<bool> {
         let Some(path) = self.file(rid) else { return Ok(false) };
         let _l = self.locked()?;
-        if !self.holds(rid, token, now) {
+        if !self.holds(rid, token, now)? {
             return Ok(false);
         }
         fs::remove_file(path)?;

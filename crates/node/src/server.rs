@@ -604,7 +604,7 @@ async fn put_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid
     let (Some(rid), Some(token)) = (rid_of(rid), root_token(&h)) else { return root_not_found() };
     let found = {
         let rid = rid.clone();
-        blk(&app, move |st| st.roots.holds(&rid, &token, now)).await?
+        blk(&app, move |st| st.roots.holds(&rid, &token, now)).await??
     };
     if !found {
         return root_not_found();
@@ -630,7 +630,7 @@ async fn get_root(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, rid
     app.rate(&client_key(peer, &h), "root-read", 60)?;
     let now = (app.cfg.roots_clock)();
     let (Some(rid), Some(token)) = (rid_of(rid), root_token(&h)) else { return root_not_found() };
-    let Some(envelope) = blk(&app, move |st| st.roots.envelope(&rid, &token, now)).await? else { return root_not_found() };
+    let Some(envelope) = blk(&app, move |st| st.roots.envelope(&rid, &token, now)).await?? else { return root_not_found() };
     Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], envelope).into_response())
 }
 

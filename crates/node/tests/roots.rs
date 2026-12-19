@@ -317,7 +317,7 @@ fn claims_not_exactly_in_the_form_are_bad_claims() {
     assert_eq!(n.signed_claim(&a, &rid(2), b"{}", now()).sb(), (400, BAD_CLAIM));
     assert_eq!(n.signed_claim(&a, "XYZ", good.as_bytes(), now()).sb(), (400, BAD_CLAIM));
     // nothing was claimed
-    assert!(!n.dir.path().join("roots").exists() || Roots::new(n.dir.path()).list().is_empty());
+    assert!(Roots::new(n.dir.path()).list().unwrap().is_empty());
     assert_eq!(n.claim(&rid(1), &h).sb(), (200, OK));
     assert_eq!(n.signed_claim(&a, &rid(2), good.as_bytes(), now()).sb(), (200, OK));
 }
@@ -354,7 +354,7 @@ fn a_claimed_rid_is_taken_and_each_owner_holds_at_most_4_slots() {
     assert_eq!(n.claim(&rid(6), &hash(&token(6))).sb(), (409, SLOT_LIMIT));
     assert_eq!(n.del(&rid(2), &token(2)).sb(), (200, OK));
     assert_eq!(n.claim(&rid(6), &hash(&token(6))).sb(), (200, OK));
-    assert_eq!(Roots::new(n.dir.path()).list().len(), 12);
+    assert_eq!(Roots::new(n.dir.path()).list().unwrap().len(), 12);
 }
 
 #[test]
@@ -756,7 +756,7 @@ fn the_store_checks_the_token_and_expiry_again_when_it_writes() {
     assert_eq!(roots.put(&r, &h(&t1), 1, &e, T0 + 3600).unwrap(), RootPut::NotFound, "the old token after a new claim");
     assert!(!roots.delete(&r, &h(&t1), T0 + 3600).unwrap());
     assert_eq!(roots.put(&r, &h(&t2), 1, &e, T0 + 3600).unwrap(), RootPut::Ok);
-    assert_eq!(roots.envelope(&r, &h(&t2), T0 + 3600), Some(e));
+    assert_eq!(roots.envelope(&r, &h(&t2), T0 + 3600).unwrap(), Some(e));
     assert!(roots.delete(&r, &h(&t2), T0 + 3600).unwrap());
     assert_eq!(roots.put(&r, &h(&t2), 2, &String::from_utf8(env_bytes(&r, 2)).unwrap(), T0 + 3600).unwrap(), RootPut::NotFound, "erased");
 }
@@ -877,9 +877,23 @@ fn the_operator_lists_and_removes_slots_while_the_node_runs() {
     assert!(line(&r1).contains("owner setup") && line(&r1).contains(&format!("version 7, {} bytes", env_bytes(&r1, 7).len())), "{out}");
     assert!(line(&r2).contains(&format!("owner {}", a.account_id())) && line(&r2).contains("empty, freed in"), "{out}");
     assert!(line(&r3).contains("owner setup") && line(&r3).contains("empty"), "{out}");
-    assert!(line(&rid(4)).contains("cannot be read"), "{out}");
+    assert!(line(&rid(4)).contains("not a slot"), "{out}");
     for i in 1..=3 {
         assert!(!out.contains(&token(i)) && !out.contains(&hash(&token(i))), "no token or hash is shown");
+    }
+    // a file the operator's user cannot read is shown as such, with the reason (unix permissions; not as root)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = roots.join(&r3);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&f).is_err() {
+            let (code, out, _) = run(&["roots", "list"]);
+            assert_eq!(code, Some(0));
+            assert!(out.lines().any(|l| l.starts_with(&r3) && l.contains("cannot be read: ")), "{out}");
+            assert!(out.lines().any(|l| l.starts_with(&r1) && l.contains("version 7")), "the others are still listed: {out}");
+        }
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     // remove: the slot is gone for the node at once
     let (code, out, _) = run(&["roots", "remove", r3.as_str()]);

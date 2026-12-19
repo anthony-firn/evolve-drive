@@ -153,8 +153,9 @@ Limits:
 - One file per slot, `roots/<rid>` in the data folder (0600, folder 0700): the token's hash, the owner (an account id,
   or `setup`), the claim time, the version and the envelope. Every write replaces it whole (temporary file, fsync,
   rename, folder sync) under a lock, so a crash leaves the old slot or the new one, and a count and the claim it allows
-  are one step. A file that cannot be read as a slot is kept: its rid answers 404 and cannot be claimed until the
-  operator removes it.
+  are one step. A file that is not a slot is kept: its rid answers 404 and cannot be claimed until the operator removes
+  it. A slot file the node cannot read at all (permissions, too many open files) is an error, never a free place: every
+  route on its rid, and every claim, answers 500 `storage error` until it can be read again.
 - No redirect: with `--roots`, nothing under `/v1/roots` reaches the app folder. Paths below the routes answer the JSON
   404 above; other methods on the routes, 405. Pages of sites listed with `--origin` may call the routes (CORS).
 - Nothing else: no history of a slot, no quota beyond 65,536 bytes per slot and the slot counts, and no way to repair

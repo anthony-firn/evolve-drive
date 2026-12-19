@@ -453,6 +453,48 @@ fn root_writes_are_whole_or_absent() {
     assert_eq!(names, want);
 }
 
+/// Unix permissions stand in for a passing read error (too many open files, a file system hiccup).
+#[cfg(unix)]
+#[test]
+fn a_slot_file_the_node_cannot_read_is_an_error_not_a_free_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let node = roots_node(dir.path());
+    let url = node.url();
+    let roots = dir.path().join("roots");
+    for i in 1..=4 {
+        assert_eq!(claim(&url, &rid_n(i), &sha(&token_n(i))).0, 200);
+    }
+    assert_eq!(put(&url, &rid_n(1), &token_n(1), &env(&rid_n(1), 1, 0)).0, 200);
+    let limit = r#"{"error":"slot limit"}"#.to_string();
+    assert_eq!(claim(&url, &rid_n(5), &sha(&token_n(5))), (409, limit.clone()));
+    let mode = |m: u32| {
+        for i in 1..=4 {
+            std::fs::set_permissions(roots.join(rid_n(i)), std::fs::Permissions::from_mode(m)).unwrap();
+        }
+    };
+    mode(0o000);
+    if std::fs::read(roots.join(rid_n(1))).is_ok() {
+        // running as a user the permissions do not stop (root): nothing to check here
+        mode(0o600);
+        return;
+    }
+    // not "not found" for the owner, and not a free place for a claim: 500 until the files can be read
+    let storage = (500, r#"{"error":"storage error"}"#.to_string());
+    assert_eq!(get(&url, &rid_n(1), &token_n(1)), storage);
+    assert_eq!(put(&url, &rid_n(1), &token_n(1), &env(&rid_n(1), 2, 0)), storage);
+    assert_eq!(del(&url, &rid_n(2), &token_n(2)), storage);
+    assert_eq!(claim(&url, &rid_n(5), &sha(&token_n(5))), storage);
+    assert_eq!(claim(&url, &rid_n(1), &sha(&token_n(9))), storage);
+    assert!(!roots.join(rid_n(5)).exists());
+    // readable again: everything as it was, and still at the limit
+    mode(0o600);
+    assert_eq!(get(&url, &rid_n(1), &token_n(1)).1.as_bytes(), &env(&rid_n(1), 1, 0)[..]);
+    assert_eq!(claim(&url, &rid_n(5), &sha(&token_n(5))), (409, limit));
+    assert_eq!(del(&url, &rid_n(2), &token_n(2)).0, 200);
+    assert_eq!(claim(&url, &rid_n(5), &sha(&token_n(5))).0, 200);
+}
+
 #[test]
 fn root_ids_cannot_reach_outside_the_slot_folder() {
     let dir = tempfile::tempdir().unwrap();
