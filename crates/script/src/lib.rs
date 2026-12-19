@@ -29,6 +29,13 @@ pub const STACK_LIMIT: usize = 10 * 1024;
 /// Largest snapshot and source accepted.
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// Most log lines and bytes a run hands back, and the longest error text. The prelude keeps the same log limits, but
+/// it runs inside the script's own realm, where the script can replace what the prelude uses (`JSON.stringify`, array
+/// methods): so the limits are enforced again here, on the trusted side.
+pub const MAX_LOG_LINES: usize = 2_000;
+pub const MAX_LOG_BYTES: usize = 256 * 1024;
+pub const MAX_ERROR_CHARS: usize = 2_000;
+const LOG_CUT: &str = "[log truncated]";
 
 fn fail(msg: impl Into<String>) -> String {
     json!({ "ok": false, "error": msg.into(), "line": null, "logs": [], "ops": [] }).to_string()
@@ -112,6 +119,29 @@ fn start(snapshot_json: &str, opts: &Value) -> Result<(Context, JsFunction), Str
     }
 }
 
+/// The log as the page gets it: text lines only, at most `MAX_LOG_LINES` lines and `MAX_LOG_BYTES` bytes, then one
+/// "[log truncated]" line. Anything that is not a list gives an empty log.
+fn bounded_logs(v: &Value) -> Value {
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    for t in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if out.len() >= MAX_LOG_LINES || bytes + t.len() > MAX_LOG_BYTES {
+            out.push(LOG_CUT);
+            break;
+        }
+        bytes += t.len();
+        out.push(t);
+    }
+    json!(out)
+}
+
+/// An error text chosen by the script (what it throws) cut to `MAX_ERROR_CHARS` characters.
+fn bounded_error(msg: String) -> String {
+    if msg.chars().count() <= MAX_ERROR_CHARS {
+        return msg;
+    }
+    msg.chars().take(MAX_ERROR_CHARS).chain("...".chars()).collect()
+}
+
 fn options(options_json: &str) -> Value {
     serde_json::from_str(options_json).ok().filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
@@ -161,7 +191,7 @@ pub fn run(snapshot_json: &str, source: &str, function: &str, options_json: &str
         Err(_) => None,
     };
     let (logs, ops, finish_error) = match &out {
-        Some(o) => (o["logs"].clone(), o["ops"].clone(), o["error"].as_str().map(str::to_string)),
+        Some(o) => (bounded_logs(&o["logs"]), o["ops"].clone(), o["error"].as_str().map(str::to_string)),
         None => (json!([]), json!([]), Some("the script's changes could not be collected".to_string())),
     };
     if error.is_none() {
@@ -170,7 +200,7 @@ pub fn run(snapshot_json: &str, source: &str, function: &str, options_json: &str
         }
     }
     match error {
-        Some((msg, line)) => json!({ "ok": false, "error": msg, "line": line, "logs": logs, "ops": [] }).to_string(),
+        Some((msg, line)) => json!({ "ok": false, "error": bounded_error(msg), "line": line, "logs": logs, "ops": [] }).to_string(),
         None => json!({ "ok": true, "error": null, "line": null, "logs": logs, "ops": ops }).to_string(),
     }
 }

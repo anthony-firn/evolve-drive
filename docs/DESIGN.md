@@ -264,6 +264,9 @@ xlsx and CSV import and export ignore scripts.
   ONE undo step (a Loro undo group). A run that errors or is stopped applies nothing. A script never runs by itself:
   the function list is found by parsing the text (Boa's parser, no evaluation), so opening or editing a script runs
   none of it; Run evaluates the file's top level and then the chosen function, as Apps Script does.
+- Log: text lines only, at most 2,000 lines and 256 KB, then "[log truncated]"; an error text is cut to 2,000
+  characters. The prelude counts as it logs, but it runs in the script's own realm, where a script can replace what it
+  uses (`JSON.stringify`, array methods), so `run()` in Rust enforces the limits again on what the realm hands back.
 - Content-Security-Policy: `new Worker(url)` is a Trusted Types sink, so `trusted-types 'none'` had to become
   `trusted-types evolve-script-worker`: one policy, created in `web/scripts.js`, that only accepts the URL of
   `script-worker.js`. Nothing else in the policy changed; the worker needs only the existing `worker-src 'self'` and

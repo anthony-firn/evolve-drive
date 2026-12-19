@@ -215,6 +215,30 @@ fn logs_from_logger_and_console_keep_order_and_are_capped() {
 }
 
 #[test]
+fn the_log_is_capped_outside_the_script_realm_too() {
+    // The prelude's limits run inside the script's own realm: a script that replaces JSON.stringify hands back any log it
+    // likes. run() bounds it again: text lines only, at most 2,000 lines and 256 KB, then "[log truncated]".
+    let swap = |logs: &str| format!("function main(){{ const real = JSON.stringify; JSON.stringify = function (o) {{ o.logs = {logs}; return real(o); }}; }}");
+    let v = ok(&swap("Array.from({ length: 50000 }, (_, i) => 'line ' + i).concat([7, null, { a: 1 }])"));
+    let l = v["logs"].as_array().unwrap();
+    assert_eq!(l.len(), 2001);
+    assert!(l.iter().all(Value::is_string), "strings only");
+    assert_eq!((l[0].as_str().unwrap(), l[2000].as_str().unwrap()), ("line 0", "[log truncated]"));
+    let v = ok(&swap("['x'.repeat(200000), 'y'.repeat(100000), 'z']"));
+    assert_eq!(logs(&v).iter().map(String::len).collect::<Vec<_>>(), [200000, "[log truncated]".len()]);
+    let v = ok(&swap("[5, 'a', ['b'], 'c']"));
+    assert_eq!(logs(&v), ["a", "c"]);
+    let v = ok(&swap("'not a list'"));
+    assert_eq!(v["logs"], json!([]));
+    // what the prelude itself returns is unchanged (see the test above)
+    let v = ok("function main(){ for (let i = 0; i < 5000; i++) Logger.log('line ' + i); }");
+    assert_eq!(logs(&v).len(), 2001);
+    // the error text a script chooses is bounded too
+    let e = err("function main(){ throw new Error('e'.repeat(100000)); }");
+    assert!(e.chars().count() <= 2003, "{} characters", e.chars().count());
+}
+
+#[test]
 fn logs_survive_an_error() {
     let v = go("function main(){ Logger.log('before'); null.x; }");
     assert_eq!(logs(&v), ["before"]);
