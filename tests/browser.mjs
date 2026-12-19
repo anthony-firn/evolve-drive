@@ -125,9 +125,9 @@ try {
   const A = await newDevice('A');
   const B = await newDevice('B');
   // menu helpers: every menu is one component; items are found by id (or by text for the folder list)
-  const menuOpen = (d) => d.waitFor('document.querySelector(".menu")', 'a menu');
+  const menuOpen = (d, why = '') => d.waitFor('document.querySelector(".menu")', 'a menu' + (why ? ` (${why})` : ''));
   const menuGone = (d) => d.waitFor('!document.querySelector(".menu")', 'the menu to close');
-  const pick = async (d, id) => { await menuOpen(d); await d.click('#' + id); };
+  const pick = async (d, id) => { await menuOpen(d, 'to pick ' + id); await d.click('#' + id); };
   const pickText = (d, text) => d.eval(`[...document.querySelectorAll('.menu .mi')].find(b => b.textContent === ${JSON.stringify(text)}).click()`);
   const askName = async (d, v) => { await d.waitFor('document.getElementById("ask-input")', 'name dialog'); await d.fill('#ask-input', v); await d.click('#ask-ok'); };
 
@@ -1189,7 +1189,7 @@ try {
     await cdp.send('Network.enable', {}, A.session);
     await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, A.session);
     // File menu > Scripts > Open script editor
-    await A.click('#menu-scripts'); await menuOpen(A);
+    await A.click('#menu-scripts'); await menuOpen(A, 'Scripts in the menu bar');
     await A.waitFor('document.getElementById("mi-scripts-open") && document.getElementById("mi-scripts-run") && document.getElementById("mi-scripts-stop")', 'Scripts menu items');
     await A.key('Escape'); await menuGone(A);
     await A.click('#menu-scripts'); await pick(A, 'mi-scripts-open');
@@ -1285,6 +1285,7 @@ try {
     assert.ok(boxes[0][4] <= boxes[1][3] + 1, 'the code box and the log do not overlap');
     if (shots) await A.shot(join(shots, 'sheet-scripts-narrow.png'));
     await A.view(1280, 800);
+    await A.eval('new Promise((r) => setTimeout(r, 400))'); // the resize event closes popups: let it pass first
     await A.click('#script-close');
     // Scripts > Run > a function (the list is known now) opens the editor and runs it
     await A.click('#menu-scripts'); await pick(A, 'mi-scripts-run');
