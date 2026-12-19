@@ -1,8 +1,8 @@
 //! A node that misbehaves must give errors, not panics, hangs or unbounded text.
 
-use evolve_drive_core::keys::KdfParams;
-use evolve_drive_core::Drive;
-use evolve_drive_node::client::{clean_text, Client};
+use evolve_drive_core::keys::{KdfParams, Sealed};
+use evolve_drive_core::{Drive, KeyringUpdate};
+use evolve_drive_node::client::{clean_text, stored_keyring_version, Client};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
@@ -92,4 +92,60 @@ fn a_cursor_that_does_not_advance_is_an_error_and_pages_are_capped() {
 fn base64_std(b: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+fn some_sealed() -> Sealed {
+    Sealed { v: 1, kdf: KdfParams::FAST, salt: "00".repeat(16), ct: "00".repeat(40) }
+}
+
+#[test]
+fn keyring_calls_do_not_follow_redirects() {
+    // the GET carries the recovery token and the PUT a signed keyring: neither may reach another host
+    let d = drive();
+    let other = fake_node(|_| panic!("a redirect was followed"));
+    for status in ["301 Moved Permanently", "302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
+        let to = other.clone();
+        let url = fake_node(move |_| http(status, &format!("Location: {to}/stolen\r\n"), ""));
+        let c = Client::new(&url);
+        let e = c.fetch_keyring_versioned(&d.account_id(), &d.recovery_token()).unwrap_err();
+        assert!(e.contains("redirect"), "{status}: {e}");
+        let e = c.replace_keyring(&d, &KeyringUpdate { version: 1, sealed_keyring: some_sealed() }).unwrap_err();
+        assert!(e.contains("redirect"), "{status}: {e}");
+    }
+}
+
+#[test]
+fn odd_keyring_replies_are_errors_not_panics() {
+    let d = drive();
+    let sealed = serde_json::to_string(&some_sealed()).unwrap();
+    let fetch = |url: &str| Client::new(url).fetch_keyring_versioned(&d.account_id(), &d.recovery_token());
+    // a node from before the replace route sends no version: the caller is told to update it
+    let body = sealed.clone();
+    let url = fake_node(move |_| http("200 OK", "", &body));
+    assert!(fetch(&url).unwrap_err().contains("update the node"));
+    // a version that is not a whole number that fits
+    for v in ["abc", "-1", "1.5", "18446744073709551616", "0x10", ""] {
+        let body = sealed.clone();
+        let url = fake_node(move |_| http("200 OK", &format!("x-evd-keyring-version: {v}\r\n"), &body));
+        assert!(fetch(&url).is_err(), "version {v:?}");
+    }
+    // a body that is not a sealed keyring
+    for body in ["nope", "{}", r#"{"v":"1"}"#, "[]"] {
+        let url = fake_node(move |_| http("200 OK", "x-evd-keyring-version: 3\r\n", body));
+        assert!(fetch(&url).is_err(), "{body}");
+    }
+    // both well formed: read
+    let body = sealed.clone();
+    let url = fake_node(move |_| http("200 OK", "x-evd-keyring-version: 3\r\n", &body));
+    assert_eq!(fetch(&url).unwrap().1, 3);
+    // a 409's version is read only from a 409 whose body holds a whole number
+    assert_eq!(stored_keyring_version(r#"409: {"error":"version must be the stored version plus 1","version":7}"#), Some(7));
+    for e in [r#"409: {"error":"replayed request"}"#, r#"409: {"version":"7"}"#, r#"409: {"version":-1}"#, r#"409: {"version":1.5}"#, r#"400: {"version":7}"#, "409: not json", "409", "connection refused"] {
+        assert_eq!(stored_keyring_version(e), None, "{e}");
+    }
+    // the node's 409 text reaches the caller short and without control characters
+    let body = format!("{{\"error\":\"x\u{1b}[31m{}\",\"version\":1}}", "y".repeat(5000));
+    let url = fake_node(move |_| http("409 Conflict", "", &body));
+    let e = Client::new(&url).replace_keyring(&d, &KeyringUpdate { version: 1, sealed_keyring: some_sealed() }).unwrap_err();
+    assert!(e.starts_with("409: ") && e.chars().count() < 320 && !e.chars().any(char::is_control), "{e:?}");
 }

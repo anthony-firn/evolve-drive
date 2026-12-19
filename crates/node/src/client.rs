@@ -3,7 +3,7 @@
 
 use base64::Engine as _;
 use evolve_drive_core::keys::Sealed;
-use evolve_drive_core::{Drive, FileReader, PairGrant, PairRequest, PairResponse, Registration};
+use evolve_drive_core::{Drive, FileReader, KeyringUpdate, PairGrant, PairRequest, PairResponse, Registration};
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -66,6 +66,15 @@ pub fn status_of(err: &str) -> Option<u16> {
     if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) { code.parse().ok() } else { None }
 }
 
+/// The stored keyring version a 409 from `replace_keyring` carries (`{"error":...,"version":<n>}`), if `err` is one.
+pub fn stored_keyring_version(err: &str) -> Option<u64> {
+    if status_of(err) != Some(409) {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(err.split_once(": ")?.1).ok()?;
+    body.get("version")?.as_u64()
+}
+
 fn bad_reply() -> String {
     "the node sent a reply this program does not understand".to_string()
 }
@@ -85,6 +94,11 @@ impl Client {
     }
 
     fn send(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Res<Vec<u8>> {
+        self.send_reading(method, path, headers, body, None).map(|(v, _)| v)
+    }
+
+    /// As `send`, and also returns the value of response header `header` (if asked for and sent).
+    fn send_reading(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8], header: Option<&str>) -> Res<(Vec<u8>, Option<String>)> {
         let mut req = self.agent.request(method, &format!("{}{}", self.base, path));
         for (k, v) in headers {
             req = req.set(k, v);
@@ -92,9 +106,10 @@ impl Client {
         match req.send_bytes(body) {
             Ok(r) if r.status() >= 300 => Err(format!("{}: the node answered with a redirect, which is not followed", r.status())),
             Ok(r) => {
+                let value = header.and_then(|h| r.header(h)).map(str::to_string);
                 let mut v = Vec::new();
                 r.into_reader().take(8 << 20).read_to_end(&mut v).map_err(|e| e.to_string())?;
-                Ok(v)
+                Ok((v, value))
             }
             Err(ureq::Error::Status(code, r)) => {
                 // The body comes from the node: read little of it, show less, and no control characters.
@@ -125,6 +140,23 @@ impl Client {
     pub fn fetch_keyring(&self, account_id: &str, recovery_token: &str) -> Res<Sealed> {
         let v = self.send("GET", &format!("/v1/accounts/{account_id}/keyring"), &[("x-evd-recovery".into(), recovery_token.into())], b"")?;
         serde_json::from_slice(&v).map_err(|e| e.to_string())
+    }
+
+    /// The sealed keyring the node holds and its version (0 until it is first replaced), for a passphrase change. A node
+    /// without the keyring replace route sends no version: that is an error.
+    pub fn fetch_keyring_versioned(&self, account_id: &str, recovery_token: &str) -> Res<(Sealed, u64)> {
+        let (v, version) = self.send_reading("GET", &format!("/v1/accounts/{account_id}/keyring"), &[("x-evd-recovery".into(), recovery_token.into())], b"", Some(crate::server::KEYRING_VERSION_HEADER))?;
+        let version = version.ok_or_else(|| "the node cannot replace the keyring (it sends no keyring version); update the node".to_string())?;
+        let version = version.parse().map_err(|_| bad_reply())?;
+        Ok((serde_json::from_slice(&v).map_err(|_| bad_reply())?, version))
+    }
+
+    /// Stores a keyring sealed again under a new passphrase (`Drive::change_passphrase` on what
+    /// `fetch_keyring_versioned` returned). The node takes only the version after the one it holds; any other gives
+    /// a 409 error that carries the stored version (`stored_keyring_version`).
+    pub fn replace_keyring(&self, d: &Drive, update: &KeyringUpdate) -> Res<()> {
+        let body = serde_json::to_vec(update).map_err(|e| e.to_string())?;
+        self.signed(d, "PUT", &format!("/v1/accounts/{}/keyring", d.account_id()), &body).map(|_| ())
     }
 
     pub fn register_recovered_device(&self, account_id: &str, recovery_token: &str, device_pub: &str, cert: &str) -> Res<()> {

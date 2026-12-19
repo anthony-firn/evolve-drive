@@ -1,7 +1,7 @@
 //! On-disk layout:
 //!
 //! ```text
-//! <dir>/accounts/<account id>/account.json     public key, sealed keyring, recovery hash
+//! <dir>/accounts/<account id>/account.json     public key, sealed keyring, recovery hash, keyring version
 //!                            /devices/<pub>    certificate (hex signature); its mtime is when the device was added
 //!                            /seen/<pub>       empty; its mtime is when the device last made a request (updated at most every 10 min)
 //!                            /blobs/<id>       ciphertext
@@ -23,7 +23,14 @@ pub struct AccountFile {
     pub account_pub: String,
     pub sealed_keyring: evolve_drive_core::Sealed,
     pub recovery_hash: String,
+    /// One more with each keyring replace (`PUT /v1/accounts/:aid/keyring`). Files written before that route existed
+    /// have no such field and read as 0.
+    #[serde(default)]
+    pub keyring_version: u64,
 }
+
+/// The highest keyring version the node accepts: 2^53 - 1, the largest whole number a JavaScript client holds exactly.
+pub const MAX_KEYRING_VERSION: u64 = (1 << 53) - 1;
 
 pub fn valid_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -60,6 +67,18 @@ pub enum Created {
     Ok,
     Exists,
     Full,
+}
+
+/// What a keyring replace did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Replaced {
+    Ok,
+    /// The version given is not the stored version plus one (or is above `MAX_KEYRING_VERSION`); holds the stored one.
+    Conflict(u64),
+    /// The signing device is not registered (any more).
+    UnknownDevice,
+    /// No readable `account.json`.
+    NoAccount,
 }
 
 pub struct Store {
@@ -272,6 +291,31 @@ impl Store {
         fs::rename(tmp, path)
     }
 
+    /// Replaces the sealed keyring when `version` is exactly the stored version plus one and at most
+    /// `MAX_KEYRING_VERSION`, and only while device `dev` is registered. The check and the write happen under the
+    /// account lock, which a revoke also takes, so of two racing replaces with the same version exactly one is stored
+    /// and a device revoked meanwhile stores nothing. `account.json` is written like every other file (temporary
+    /// file, fsync, rename), then its folder is synced (best effort) so the rename itself is on disk.
+    pub fn replace_keyring(&self, aid: &str, dev: &str, version: u64, sealed: &evolve_drive_core::Sealed) -> Res<Replaced> {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        if self.device_cert(aid, dev).is_none() {
+            return Ok(Replaced::UnknownDevice);
+        }
+        let Some(mut acct) = self.account(aid) else { return Ok(Replaced::NoAccount) };
+        if version > MAX_KEYRING_VERSION || acct.keyring_version.checked_add(1) != Some(version) {
+            return Ok(Replaced::Conflict(acct.keyring_version));
+        }
+        acct.sealed_keyring = sealed.clone();
+        acct.keyring_version = version;
+        let d = self.dir(aid);
+        Self::write_atomic(&d.join("account.json"), &serde_json::to_vec(&acct)?)?;
+        if let Ok(f) = fs::File::open(&d) {
+            let _ = f.sync_all();
+        }
+        Ok(Replaced::Ok)
+    }
+
     /// Creates the account unless it exists or the node already holds `max_accounts`. The count and the
     /// creation happen under one lock, and a failed creation leaves nothing behind.
     pub fn create_account(&self, aid: &str, acct: &AccountFile, first_device: &str, cert: &str, max_accounts: usize) -> Res<Created> {
@@ -425,7 +469,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
         let aid = "a".repeat(64);
-        let acct = AccountFile { account_pub: "00".repeat(32), sealed_keyring: serde_json::from_str(r#"{"v":1,"kdf":{"m_kib":64,"t":1,"p":1},"salt":"00","ct":"00"}"#).unwrap(), recovery_hash: "b".repeat(64) };
+        let acct = AccountFile { account_pub: "00".repeat(32), sealed_keyring: serde_json::from_str(r#"{"v":1,"kdf":{"m_kib":64,"t":1,"p":1},"salt":"00","ct":"00"}"#).unwrap(), recovery_hash: "b".repeat(64), keyring_version: 0 };
         assert_eq!(s.create_account(&aid, &acct, &"c".repeat(64), "cert", 1).unwrap(), Created::Ok);
         assert_eq!(s.append_update(&aid, &[1; 300], 1 << 20, 100).unwrap(), Some(1));
         let (up, off) = (s.dir(&aid).join("updates"), s.dir(&aid).join("updates.off"));
@@ -441,7 +485,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
         let aid = "a".repeat(64);
-        let acct = AccountFile { account_pub: "00".repeat(32), sealed_keyring: serde_json::from_str(r#"{"v":1,"kdf":{"m_kib":64,"t":1,"p":1},"salt":"00","ct":"00"}"#).unwrap(), recovery_hash: "b".repeat(64) };
+        let acct = AccountFile { account_pub: "00".repeat(32), sealed_keyring: serde_json::from_str(r#"{"v":1,"kdf":{"m_kib":64,"t":1,"p":1},"salt":"00","ct":"00"}"#).unwrap(), recovery_hash: "b".repeat(64), keyring_version: 0 };
         assert_eq!(s.create_account(&aid, &acct, &"c".repeat(64), "cert", 1).unwrap(), Created::Ok);
         // Quota of 4 blocks, one taken by the first device: the fourth one-byte blob is refused although only a few bytes are stored.
         for i in 0..3u8 {
@@ -478,7 +522,7 @@ mod tests {
     }
 
     fn acct() -> AccountFile {
-        AccountFile { account_pub: "00".repeat(32), sealed_keyring: serde_json::from_str(r#"{"v":1,"kdf":{"m_kib":64,"t":1,"p":1},"salt":"00","ct":"00"}"#).unwrap(), recovery_hash: "b".repeat(64) }
+        AccountFile { account_pub: "00".repeat(32), sealed_keyring: serde_json::from_str(r#"{"v":1,"kdf":{"m_kib":64,"t":1,"p":1},"salt":"00","ct":"00"}"#).unwrap(), recovery_hash: "b".repeat(64), keyring_version: 0 }
     }
 
     #[test]

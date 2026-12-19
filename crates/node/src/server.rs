@@ -1,4 +1,4 @@
-use crate::store::{valid_id, AccountFile, Added, Created, Store};
+use crate::store::{valid_id, AccountFile, Added, Created, Replaced, Store};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -6,8 +6,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
-use evolve_drive_core::crypto::normalize_code;
-use evolve_drive_core::keys::{verify_cert, verify_request, RequestAuth};
+use evolve_drive_core::crypto::{normalize_code, NONCE_LEN, TAG_LEN};
+use evolve_drive_core::keys::{verify_cert, verify_request, KdfParams, RequestAuth, Sealed};
 use evolve_drive_core::{PairGrant, PairRequest, PairResponse, Registration};
 use serde::Deserialize;
 use serde_json::json;
@@ -31,6 +31,11 @@ const PAIR_TTL: Duration = Duration::from_secs(600);
 const MAX_PAIRS: usize = 1000;
 /// Pairing messages are tiny; a grant is the sealed keyring.
 const MAX_PAIR_BODY: usize = 8 << 10;
+/// A keyring replace carries one sealed keyring (well under 1 KiB) and a version.
+const MAX_KEYRING_BODY: usize = 8 << 10;
+/// Response header of `GET /v1/accounts/:aid/keyring`: the stored keyring's version (0 until it is first replaced).
+/// The body is the sealed keyring, as before the replace route existed.
+pub const KEYRING_VERSION_HEADER: &str = "x-evd-keyring-version";
 /// Updates are padded by the client to at least this size.
 const MIN_UPDATE: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -353,7 +358,7 @@ async fn register(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pat
     if !valid_id(&reg.recovery_hash) {
         return bad(400, "bad registration");
     }
-    let file = AccountFile { account_pub: reg.account_pub, sealed_keyring: reg.sealed_keyring, recovery_hash: reg.recovery_hash };
+    let file = AccountFile { account_pub: reg.account_pub, sealed_keyring: reg.sealed_keyring, recovery_hash: reg.recovery_hash, keyring_version: 0 };
     let (max, dev, cert) = (app.cfg.max_accounts, reg.device_pub, reg.cert);
     match blk(&app, move |st| st.create_account(&aid, &file, &dev, &cert, max)).await?? {
         Created::Ok => Ok(Json(json!({ "ok": true }))),
@@ -362,8 +367,83 @@ async fn register(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pat
     }
 }
 
-async fn get_keyring(State(app): S, Path(aid): Path<String>, h: HeaderMap) -> R<Json<evolve_drive_core::Sealed>> {
-    Ok(Json(app.recovery_ok(&aid, &h)?.sealed_keyring))
+async fn get_keyring(State(app): S, Path(aid): Path<String>, h: HeaderMap) -> R<Response> {
+    let acct = app.recovery_ok(&aid, &h)?;
+    Ok(([(HeaderName::from_static(KEYRING_VERSION_HEADER), HeaderValue::from(acct.keyring_version))], Json(acct.sealed_keyring)).into_response())
+}
+
+/// Body of `PUT /v1/accounts/:aid/keyring` (core `KeyringUpdate`). Unknown or repeated fields are refused at every level.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyringPut {
+    version: u64,
+    sealed_keyring: StrictSealed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictSealed {
+    v: u32,
+    kdf: StrictKdf,
+    salt: String,
+    ct: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictKdf {
+    m_kib: u32,
+    t: u32,
+    p: u32,
+}
+
+fn lower_hex(s: &str) -> bool {
+    !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl StrictSealed {
+    /// Only the shape `seal_with_passphrase` makes: `Sealed` v1, key derivation settings every client opens
+    /// (`KdfParams::check`), a 16-byte salt and a ciphertext at least a nonce and a tag long, all lowercase hex. The
+    /// node cannot check that it opens.
+    fn checked(self) -> Option<Sealed> {
+        let kdf = KdfParams { m_kib: self.kdf.m_kib, t: self.kdf.t, p: self.kdf.p };
+        let ok = self.v == 1 && kdf.check().is_ok() && self.salt.len() == 32 && lower_hex(&self.salt) && lower_hex(&self.ct) && self.ct.len() >= 2 * (NONCE_LEN + TAG_LEN);
+        ok.then_some(Sealed { v: self.v, kdf, salt: self.salt, ct: self.ct })
+    }
+}
+
+/// Replaces the sealed keyring (Evolve account spec 4.6), for a passphrase change: a registered device of the account
+/// sends the keyring sealed again, with the stored version plus one. Checked in this order: rate, size (before any
+/// parsing), a registered device's signature, replay, the body's shape; then, under the account lock, that the device
+/// is still registered and the version. Any version but the stored one plus one is 409 with the stored version.
+async fn put_keyring(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Bytes) -> R<Response> {
+    app.rate(&client_key(peer, &h), "keyring-write", 20)?;
+    if body.len() > MAX_KEYRING_BODY {
+        return bad(413, "too large");
+    }
+    let a = app.authenticate(&aid, &h, &m, &uri, &body)?;
+    app.not_replayed(&a.account, &a.sig)?;
+    let bad_update = || ApiError(StatusCode::BAD_REQUEST, "bad keyring update");
+    // serde also reads a struct from a JSON array (fields in order): only objects are taken, at every level
+    let objects = |v: serde_json::Value| v.is_object() && v["sealed_keyring"].is_object() && v["sealed_keyring"]["kdf"].is_object();
+    if !serde_json::from_slice(&body).is_ok_and(objects) {
+        return Err(bad_update());
+    }
+    let put: KeyringPut = serde_json::from_slice(&body).map_err(|_| bad_update())?;
+    let sealed = put.sealed_keyring.checked().ok_or_else(bad_update)?;
+    let (version, dev) = (put.version, a.device);
+    match blk(&app, move |st| st.replace_keyring(&aid, &dev, version, &sealed)).await?? {
+        Replaced::Ok => Ok(Json(json!({ "ok": true })).into_response()),
+        Replaced::Conflict(stored) => Ok((StatusCode::CONFLICT, Json(json!({ "error": "version must be the stored version plus 1", "version": stored }))).into_response()),
+        Replaced::UnknownDevice => bad(403, "unknown device"),
+        Replaced::NoAccount => bad(404, "no such account"),
+    }
+}
+
+/// Nothing lives below the keyring route. Without this the app folder (`--app`) would answer there, and a static file
+/// server answers some paths with a redirect.
+async fn nothing_below() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "not found")
 }
 
 async fn add_device(app: &Arc<App>, aid: &str, dev: String, cert: String) -> R<()> {
@@ -693,7 +773,8 @@ fn router(app: Arc<App>) -> Router {
             }),
         )
         .route("/v1/accounts/:aid", put(register))
-        .route("/v1/accounts/:aid/keyring", get(get_keyring))
+        .route("/v1/accounts/:aid/keyring", get(get_keyring).put(put_keyring))
+        .route("/v1/accounts/:aid/keyring/*rest", axum::routing::any(nothing_below))
         .route("/v1/accounts/:aid/devices", get(list_devices).post(add_device_recovery))
         .route("/v1/accounts/:aid/devices/:dev", axum::routing::delete(revoke_device))
         .route("/v1/accounts/:aid/blobs/:id", put(put_blob).get(get_blob))
@@ -720,7 +801,9 @@ fn router(app: Arc<App>) -> Router {
     // Same origin by default (no CORS headers at all). `--origin` lists sites allowed to call this node.
     if !app.cfg.origins.is_empty() {
         let origins: Vec<HeaderValue> = app.cfg.origins.iter().filter_map(|o| o.parse().ok()).collect();
-        r = r.layer(CorsLayer::new().allow_origin(AllowOrigin::list(origins)).allow_methods(Any).allow_headers(Any));
+        // the keyring version header must be readable by those pages (Change passphrase)
+        let exposed = [HeaderName::from_static(KEYRING_VERSION_HEADER)];
+        r = r.layer(CorsLayer::new().allow_origin(AllowOrigin::list(origins)).allow_methods(Any).allow_headers(Any).expose_headers(exposed));
     }
     r.with_state(app)
 }

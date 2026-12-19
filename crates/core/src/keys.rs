@@ -137,8 +137,9 @@ impl KdfParams {
 
     /// The one range check for both seal and open: 8 KiB to 256 MiB, 1 to 10 passes, 1 to 4 lanes. Settings read
     /// from the node or from storage must not exhaust memory or time, and a seal must never be made that the open
-    /// side refuses. This bounds cost only and does not judge strength: callers should seal with `DEFAULT`.
-    pub(crate) fn check(self) -> Result<()> {
+    /// side refuses. This bounds cost only and does not judge strength: callers should seal with `DEFAULT`. The node
+    /// also applies it to a keyring sent to replace the stored one, so it never stores one that no client opens.
+    pub fn check(self) -> Result<()> {
         if !(8..=256 * 1024).contains(&self.m_kib) || !(1..=10).contains(&self.t) || !(1..=4).contains(&self.p) {
             return err("key derivation settings are out of range");
         }
