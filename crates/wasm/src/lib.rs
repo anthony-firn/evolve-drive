@@ -14,6 +14,12 @@ fn json<T: serde::Serialize>(v: &T) -> String {
 fn opt(s: Option<String>) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
+/// 2^53 - 1: the largest whole number a JavaScript number holds exactly.
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+/// A stored keyring version `changePassphrase` takes: a whole number from 0 to 2^53 - 2, so one more is still exact.
+fn keyring_version_ok(v: f64) -> bool {
+    v >= 0.0 && v.fract() == 0.0 && v < MAX_SAFE_INTEGER
+}
 
 /// Tokens of a formula for syntax highlighting (JSON, see core::formula). Never throws.
 #[wasm_bindgen(js_name = formulaTokens)]
@@ -118,6 +124,29 @@ impl Engine {
     #[wasm_bindgen(js_name = recoveryToken)]
     pub fn recovery_token(&self) -> String {
         self.d.recovery_token()
+    }
+
+    /// Passphrase change (Evolve account spec 4.6): seals the keyring the node holds again under `new_passphrase`.
+    /// `sealed_keyring_json` and `current_version` are what `GET /v1/accounts/:aid/keyring` sent (body and
+    /// `x-evd-keyring-version`). Fails unless `old_passphrase` opens it and it is this device's keyring. Returns the
+    /// body for `PUT /v1/accounts/:aid/keyring`: `{version, sealed_keyring}` with `current_version + 1`.
+    /// `current_version` must be a whole number from 0 to 2^53 - 2, so the result is exact in JavaScript.
+    #[wasm_bindgen(js_name = changePassphrase)]
+    pub fn change_passphrase(&self, sealed_keyring_json: &str, current_version: f64, old_passphrase: &str, new_passphrase: &str) -> Result<String, JsError> {
+        let sealed: Sealed = serde_json::from_str(sealed_keyring_json).map_err(|_| JsError::new("unreadable keyring"))?;
+        if !keyring_version_ok(current_version) {
+            return Err(JsError::new("keyring version out of range"));
+        }
+        Ok(json(&js(self.d.change_passphrase(&sealed, current_version as u64, old_passphrase, new_passphrase, KdfParams::DEFAULT))?))
+    }
+
+    /// Whether `passphrase` opens the keyring the node holds and it is this device's keyring, as `changePassphrase`
+    /// checks: true when an earlier change reached the node but its answer was lost. The cheap seal it also makes is
+    /// dropped.
+    #[wasm_bindgen(js_name = keyringOpensWith)]
+    pub fn keyring_opens_with(&self, sealed_keyring_json: &str, passphrase: &str) -> bool {
+        let Ok(sealed) = serde_json::from_str::<Sealed>(sealed_keyring_json) else { return false };
+        self.d.change_passphrase(&sealed, 0, passphrase, passphrase, KdfParams::FAST).is_ok()
     }
 
     /// Request signature headers as JSON: `{account, device, time, sig}`.
@@ -562,5 +591,20 @@ impl Download {
     #[wasm_bindgen(js_name = decryptChunk)]
     pub fn decrypt_chunk(&self, index: u32, ct: &[u8]) -> Result<Vec<u8>, JsError> {
         js(self.r.decrypt_chunk(index as usize, ct))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyring_versions_from_javascript_are_whole_and_exact() {
+        for v in [0.0, -0.0, 1.0, 4096.0, MAX_SAFE_INTEGER - 1.0] {
+            assert!(keyring_version_ok(v), "{v}");
+        }
+        for v in [-1.0, 0.5, 1.0 + f64::EPSILON * 4.0, MAX_SAFE_INTEGER, MAX_SAFE_INTEGER + 1.0, 1e300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!keyring_version_ok(v), "{v}");
+        }
     }
 }
