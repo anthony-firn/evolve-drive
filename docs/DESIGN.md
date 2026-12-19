@@ -336,7 +336,9 @@ flat `row,col` map with the id based model above.
 - The web build (`scripts/build-web.sh`, with `--locked`) rewrites local paths in the wasm with `--remap-path-prefix`
   (home folder, cargo registry, toolchain, workspace become `/build/...`): panic locations would otherwise publish the
   builder's home folder. `scripts/check-build-paths.sh` fails the build, and `scripts/publish-site.sh`, if a built
-  file still contains `/home/` or `/Users/`.
+  file still contains a local path: `/home/`, `/Users/`, `/root/`, `/opt/`, `/var/`, `/tmp/`, macOS
+  `/private/var|tmp|etc/`, Windows `\Users\`, `\.cargo\`, `\.rustup\` or a drive path (`C:\x`, `C:/x`).
+  `tests/check-build-paths.sh` checks it catches each kind and passes URLs and remapped paths.
 - The pages run under a strict policy (no inline script or style, Trusted Types required with one policy that only
   names the Scripts worker, `connect-src` limited to `'self'`, https and localhost); the node sends the same header
   for the pages it serves.
