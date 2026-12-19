@@ -219,12 +219,17 @@ impl SheetDoc {
             return Ok(serde_json::json!({ "cells": 0, "tabs": 0 }).to_string());
         }
         self.doc.commit();
+        let before = self.vv();
         self.undo.group_start()?;
         let done = self.run_ops(&ops);
         self.doc.commit();
         self.undo.group_end();
         if let Err(e) = done {
-            let _ = self.undo.undo();
+            // Roll back only what this run wrote: if it failed before its first change the group is empty, and an
+            // undo would take back the user's own previous edit instead.
+            if self.vv() != before {
+                let _ = self.undo.undo();
+            }
             self.gen += 1;
             return Err(e);
         }
@@ -363,6 +368,34 @@ mod tests {
         a.set_cell(&tab, 1000, 0, "1").unwrap();
         let e = a.script_snapshot(&tab).unwrap_err();
         assert!(e.0.contains("300,000"), "{e}");
+    }
+
+    #[test]
+    fn a_run_that_fails_leaves_the_users_last_edit_alone() {
+        let (mut a, _, tab) = two();
+        // a tab another device damaged: rows and columns but no cells map, so writing to it fails before any change
+        let bad = new_id();
+        let m = a.doc.get_map("t").insert_container(&bad, LoroMap::new()).unwrap();
+        m.insert("name", "Bad").unwrap();
+        m.insert_container("rows", LoroMovableList::new()).unwrap().push(new_id()).unwrap();
+        m.insert_container("cols", LoroMovableList::new()).unwrap().push(new_id()).unwrap();
+        a.doc.get_movable_list("tabs").push(bad.clone()).unwrap();
+        a.doc.set_next_commit_origin("script:test");
+        a.doc.commit();
+        a.set_cell(&tab, 0, 0, "mine").unwrap();
+        let fail_first = ops(serde_json::json!([{ "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }]));
+        assert!(a.apply_script_ops(&fail_first).unwrap_err().0.contains("damaged"));
+        assert_eq!(a.input(&tab, 0, 0).unwrap(), "mine", "a run that failed before its first write takes nothing back");
+        // a run that fails after writing is rolled back, and only its own writes
+        let fail_later = ops(serde_json::json!([
+            { "op": "set", "tab": "Data", "r": 1, "c": 0, "data": [["partial"]] },
+            { "op": "set", "tab": "Bad", "r": 0, "c": 0, "data": [["x"]] }]));
+        assert!(a.apply_script_ops(&fail_later).is_err());
+        assert_eq!(a.input(&tab, 1, 0).unwrap(), "");
+        assert_eq!(a.input(&tab, 0, 0).unwrap(), "mine");
+        // the user's edit is still the step Ctrl+Z takes back
+        assert!(a.undo().unwrap());
+        assert_eq!(a.input(&tab, 0, 0).unwrap(), "");
     }
 
     fn ops(v: serde_json::Value) -> String {
