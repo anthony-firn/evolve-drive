@@ -450,7 +450,8 @@ fn envelopes_are_checked_in_the_order_of_the_table() {
         ("fractional version".into(), set(&["version"], 1.5.into())),
         ("version as text".into(), set(&["version"], "1".into())),
         ("null version".into(), set(&["version"], Value::Null)),
-        ("version 2^53".into(), set(&["version"], (MAX_ROOT_VERSION + 1).into())),
+        ("version 2^31".into(), set(&["version"], (1u64 << 31).into())),
+        ("version 2^53 - 1".into(), set(&["version"], ((1u64 << 53) - 1).into())),
         ("rid as a number".into(), set(&["rid"], 7.into())),
         ("memory below the clamp".into(), set(&["kdf", "m"], 19_455.into())),
         ("memory above the clamp".into(), set(&["kdf", "m"], 131_073.into())),
@@ -549,10 +550,18 @@ fn versions_must_rise_and_an_equal_version_is_409() {
     // higher by any step
     assert_eq!(n.put(&r, &t, &env_bytes(&r, 4)).sb(), (200, OK));
     assert_eq!(n.put(&r, &t, &env_bytes(&r, 40)).sb(), (200, OK));
-    assert_eq!(n.put(&r, &t, &env_bytes(&r, MAX_ROOT_VERSION)).sb(), (200, OK));
-    assert_eq!(n.put(&r, &t, &env_bytes(&r, MAX_ROOT_VERSION)).sb(), (409, NOT_HIGHER));
-    assert_eq!(n.put(&r, &t, &env_bytes(&r, MAX_ROOT_VERSION + 1)).sb(), (400, BAD_ENVELOPE));
-    assert_eq!(n.get(&r, &t).body.as_bytes(), &env_bytes(&r, MAX_ROOT_VERSION)[..]);
+    // the ceiling is the account page's, 2^31 - 1
+    assert_eq!(MAX_ROOT_VERSION, (1 << 31) - 1);
+    assert_eq!(n.put(&r, &t, &env_bytes(&r, (1 << 31) - 2)).sb(), (200, OK));
+    assert_eq!(n.put(&r, &t, &env_bytes(&r, 1 << 31)).sb(), (400, BAD_ENVELOPE));
+    assert_eq!(n.put(&r, &t, &env_bytes(&r, (1 << 31) - 1)).sb(), (200, OK));
+    assert_eq!(n.put(&r, &t, &env_bytes(&r, (1 << 31) - 1)).sb(), (409, NOT_HIGHER));
+    assert_eq!(n.put(&r, &t, &env_bytes(&r, 1 << 31)).sb(), (400, BAD_ENVELOPE));
+    assert_eq!(n.get(&r, &t).body.as_bytes(), &env_bytes(&r, (1 << 31) - 1)[..]);
+    // a fresh slot refuses a first version above the ceiling too
+    assert_eq!(n.claim(&rid(2), &hash(&token(2))).status, 200);
+    assert_eq!(n.put(&rid(2), &token(2), &env_bytes(&rid(2), 1 << 31)).sb(), (400, BAD_ENVELOPE));
+    assert_eq!(n.put(&rid(2), &token(2), &env_bytes(&rid(2), (1 << 31) - 1)).sb(), (200, OK));
 }
 
 #[test]

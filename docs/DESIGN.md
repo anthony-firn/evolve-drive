@@ -134,12 +134,12 @@ SHA-256 of those 32 bytes (not of the hex text, unlike Drive's recovery hash) wi
 missing, repeated, malformed or wrong token, a malformed or unknown rid and a freed slot all get the same 404
 `{"error":"not found"}`. Their response times can differ (an unknown rid answers without reading a slot file).
 
-The envelope as the node checks it: a JSON object with exactly the keys `format`, `v`, `rid`, `version`, `kdf`,
-`norm`, `aead`, `nonce`, `ct`, and in `kdf` exactly `alg`, `m`, `t`, `p`, `salt` (no key twice, no array in place of
-an object); `format` `evolve-root`, `v` 1, `norm` `EVN1`, `aead` `A256GCM`, `alg` `argon2id`; `version` a whole number
-from 1 to 2^53 - 1; `m`, `t` and `p` inside the range record openers accept (19,456 to 131,072 KiB, 2 to 6 passes,
-1 lane, `m` times `t` at most 393,216); `salt` 16 bytes, `nonce` 12 bytes and `ct` at least 16 bytes, each as unpadded
-base64url. The node cannot check that an envelope opens.
+The envelope as the node checks it: a JSON object with exactly the keys `format`, `v`, `rid`, `version`, `kdf`, `norm`,
+`aead`, `nonce`, `ct`, and in `kdf` exactly `alg`, `m`, `t`, `p`, `salt` (no key twice, no array in place of an object);
+`format` `evolve-root`, `v` 1, `norm` `EVN1`, `aead` `A256GCM`, `alg` `argon2id`; `version` a whole number from 1 to
+2^31 - 1 (the account page's ceiling); `m`, `t` and `p` inside the range record openers accept (19,456 to 131,072 KiB, 2
+to 6 passes, 1 lane, `m` times `t` at most 393,216); `salt` 16 bytes, `nonce` 12 bytes and `ct` at least 16 bytes, each
+as unpadded base64url. The node cannot check that an envelope opens.
 
 Limits:
 
@@ -158,7 +158,7 @@ Limits:
 - No redirect: with `--roots`, nothing under `/v1/roots` reaches the app folder. Paths below the routes answer the JSON
   404 above; other methods on the routes, 405. Pages of sites listed with `--origin` may call the routes (CORS).
 - Nothing else: no history of a slot, no quota beyond 65,536 bytes per slot and the slot counts, and no way to repair
-  or recover a slot over HTTP. A version can be raised to 2^53 - 1 in one PUT, after which the slot takes no newer one.
+  or recover a slot over HTTP. A version can be raised to 2^31 - 1 in one PUT, after which the slot takes no newer one.
 
 Who can do what:
 

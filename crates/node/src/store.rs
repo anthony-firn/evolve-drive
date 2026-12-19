@@ -47,8 +47,9 @@ pub fn valid_rid(s: &str) -> bool {
 pub const ROOT_SLOTS_PER_OWNER: usize = 4;
 /// A slot that has received no PUT is freed this many seconds after its claim.
 pub const ROOT_SLOT_TTL: u64 = 3600;
-/// The highest envelope version the node stores: 2^53 - 1, the largest whole number a JavaScript client holds exactly.
-pub const MAX_ROOT_VERSION: u64 = (1 << 53) - 1;
+/// The highest envelope version the node stores: 2^31 - 1, the highest the account page accepts (a node that stored a
+/// higher one would hold a copy the page cannot read or replace).
+pub const MAX_ROOT_VERSION: u64 = (1 << 31) - 1;
 /// `RootSlot::owner` of a slot claimed with the setup code (an account id is 64 hex characters, so never this).
 pub const SETUP_OWNER: &str = "setup";
 

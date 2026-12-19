@@ -562,7 +562,7 @@ fn b64url_len(s: &str) -> Option<usize> {
 }
 
 impl Envelope {
-    /// The four constants of the wire-format table plus `alg`; `version` from 1 to 2^53 - 1; the key derivation
+    /// The four constants of the wire-format table plus `alg`; `version` from 1 to 2^31 - 1; the key derivation
     /// settings inside the openers' clamp (spec 4.1); a 16-byte salt, a 12-byte nonce and a ciphertext at least a tag
     /// long, as unpadded base64url.
     fn ok(&self) -> bool {
