@@ -201,13 +201,21 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
 - **Filter** (`set_filter`, `set_filter_condition`): per column, either the values to show or a text condition
   (contains, does not contain, starts with, ends with, is exactly, is empty, is not empty). It hides rows in the view
   only. The filter and its conditions are stored in the layout map (`fl`, `fv.<column id>`) and therefore **sync**
-  between devices, as in other spreadsheets; the hidden rows are computed from the data on every device and never
-  stored, so they follow edits. The data rows run from the header row down to the first row that is empty in the
-  filter's columns. A filter that would evaluate more than 300,000 cells hides nothing and reports it.
+  to every device that opens the sheet, as in other spreadsheets: there is one filter per tab, not a filter view per
+  person, so a filter set on one device hides the same rows on the others. Each key is last writer wins: if two
+  devices change the same column's condition at the same time, one of the two conditions stays. The hidden rows are
+  computed from the data on every device and never stored, so they follow edits. The data rows run from the header
+  row down to the first row that is empty in the filter's columns. A filter that would evaluate more than 300,000
+  cells hides nothing and reports it.
 - **Find and replace** (`find`, `replace`): match case, whole cell, search formulas (A1 text) instead of shown
-  values; this tab or all tabs. Replace all is one commit (one undo step) and syncs like any edit; a match that is the
-  result of a formula is left alone unless formulas are searched. Bounds: 200 characters of query, 1,000,000 cells
-  scanned, 10,000 matches (replace all refuses beyond that), 50,000 characters of a cell examined.
+  values; this tab or all tabs. Replace all is one commit (one undo step) and syncs like any edit. A match is found in
+  the shown text but replaced in what was typed, so a match that is the result of a formula (unless formulas are
+  searched), a match only in a number or date format, and a cell longer than 50,000 characters are left alone and
+  counted in the message, never changed silently or cut. Bounds: 200 characters of query, 1,000,000 cells and 32 MB
+  of text scanned, 10,000 matches (replace all refuses beyond that), 50,000 characters of a cell examined; a
+  replacement may not make a cell longer than 50,000 characters or write more than 32 MB, and fails before writing
+  anything if it would. Searching as you type stops at 100,000 cells or 4 MB of text and asks for Enter, which
+  searches everything (the search runs on the page's thread).
 - **Zoom**: 50 to 200 percent, a setting of this device (`localStorage`, never synced).
 
 ### Limits (phase 2)
@@ -253,11 +261,15 @@ xlsx and CSV import and export ignore scripts.
 - Writes: recorded by the API (`crates/script/src/prelude.js`) with an overlay, so reads after writes see them, and
   returned as a list of operations (new tabs, blocks of cell inputs). `SheetDoc::apply_script_ops` validates the list
   again (known tabs, sheet limits, at most 300,000 cells, 50,000 blocks, 20 new tabs) and applies it all or nothing as
-  ONE undo step (a Loro undo group). A run that errors or is stopped applies nothing. A script never runs by itself.
+  ONE undo step (a Loro undo group). A run that errors or is stopped applies nothing. A script never runs by itself:
+  the function list is found by parsing the text (Boa's parser, no evaluation), so opening or editing a script runs
+  none of it; Run evaluates the file's top level and then the chosen function, as Apps Script does.
 - Content-Security-Policy: `new Worker(url)` is a Trusted Types sink, so `trusted-types 'none'` had to become
   `trusted-types evolve-script-worker`: one policy, created in `web/scripts.js`, that only accepts the URL of
   `script-worker.js`. Nothing else in the policy changed; the worker needs only the existing `worker-src 'self'` and
-  `'wasm-unsafe-eval'`. A static host (the public site) must send the same two words in its header.
+  `'wasm-unsafe-eval'`. **A static host (the public site) must send `trusted-types evolve-script-worker` in its
+  Content-Security-Policy header** (in place of `trusted-types 'none'`) and serve `script-pkg/` with the wasm as
+  `application/wasm`; without it Scripts says it cannot start on this page (the rest of the app is unaffected).
 - Not yet: triggers (`onOpen`, `onEdit`), custom functions (`=MYFUNC()`), custom menus (`SpreadsheetApp.getUi()`),
   formatting calls, `Utilities`, and every Google service (they throw "not available in Evolve Grid").
 
@@ -308,8 +320,9 @@ flat `row,col` map with the id based model above.
 - Importing an xlsx reads the zip directory first and refuses more than 100 MB uncompressed or 500 parts; CSV import
   is capped at 2 million cells. CSV export (not the clipboard) prefixes `'` to text that starts with `=`, `+`, `-`,
   `@`, tab or carriage return and is not a plain number, so other spreadsheet programs do not run it as a formula.
-- The pages run under a strict policy (no inline script or style, Trusted Types required with no policy, `connect-src`
-  limited to `'self'`, https and localhost); the node sends the same header for the pages it serves.
+- The pages run under a strict policy (no inline script or style, Trusted Types required with one policy that only
+  names the Scripts worker, `connect-src` limited to `'self'`, https and localhost); the node sends the same header
+  for the pages it serves.
 - "Try it in this browser" mode keeps the same encrypted data in IndexedDB instead of on a node (nothing leaves the
   browser). It has no other device, so no pairing; clearing the site's data deletes it. "Move to a node" uploads the
   account, the encrypted update log in order and every blob to a node, then switches; the browser copy is kept.
