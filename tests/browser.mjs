@@ -933,8 +933,9 @@ try {
   // names of downloaded files: no control, direction, zero-width or separator characters, no path characters
   assert.deepEqual(await A.eval(`import(new URL('sheet.js', location.href).href).then(({ fileName }) => [
     fileName('a\\u200bb\\u200cc\\u200dd\\ufeffe\\u2028f\\u2029g'), fileName('invoice\\u202efdp.exe', '.csv'), fileName('x/y:z', '.xlsx'),
-    fileName(' \\u200b\\u2028\\u0007 ', '.csv'), fileName('Report\\u200e 2026\\u2066', '.xlsx')])`),
-  ['abcdefg', 'invoicefdp.exe.csv', 'x_y_z.xlsx', 'download.csv', 'Report 2026.xlsx']);
+    fileName(' \\u200b\\u2028\\u0007 ', '.csv'), fileName('Report\\u200e 2026\\u2066', '.xlsx'),
+    fileName('s\\u00ado\\u180ef\\u2060t\\u2061h\\u2064y', '.csv')])`),
+  ['abcdefg', 'invoicefdp.exe.csv', 'x_y_z.xlsx', 'download.csv', 'Report 2026.xlsx', 'softhy.csv']);
   await A.key('Escape');
   const copied = await hashOf(A);
 
