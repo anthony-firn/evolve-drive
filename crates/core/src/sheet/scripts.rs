@@ -23,6 +23,10 @@ pub const MAX_SCRIPT_NEW_TABS: usize = 20;
 pub const MAX_SCRIPT_CELL_CHARS: usize = 50_000;
 /// Longest operations text accepted.
 pub const MAX_SCRIPT_OPS_JSON: usize = 64 * 1024 * 1024;
+/// Largest snapshot handed to a script; the same as `MAX_SNAPSHOT_BYTES` of crates/script, which refuses anything larger.
+pub const MAX_SCRIPT_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
+/// Most entries of the `scripts` map looked at (the app writes at most `MAX_SCRIPT_FILES`; more is another device's doing).
+pub const MAX_SCRIPT_MAP_ENTRIES: usize = 1_000;
 const ORIGIN: &str = "script:edit";
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -51,19 +55,25 @@ impl SheetDoc {
     // ---- storage ----
 
     /// The valid script files, by name. At most `MAX_SCRIPT_FILES`; anything else in the map is ignored.
+    /// Only the first `MAX_SCRIPT_MAP_ENTRIES` entries (in key order, the same on every device) are looked at, and only
+    /// the files returned are copied, so a map flooded by another device costs little.
     pub fn scripts(&mut self) -> Vec<ScriptFile> {
         let m = self.doc.get_map("scripts");
-        let mut out = Vec::new();
+        let (mut seen, mut found) = (0usize, Vec::new());
         m.for_each(|k, v| {
+            seen += 1;
+            if seen > MAX_SCRIPT_MAP_ENTRIES {
+                return;
+            }
             if let ValueOrContainer::Value(LoroValue::String(s)) = v {
-                if valid_script_name(k).is_ok() && s.len() <= MAX_SCRIPT_BYTES {
-                    out.push(ScriptFile { name: k.to_string(), source: s.to_string() });
+                if s.len() <= MAX_SCRIPT_BYTES && valid_script_name(k).is_ok() {
+                    found.push((k.to_string(), s));
                 }
             }
         });
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out.truncate(MAX_SCRIPT_FILES);
-        out
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found.truncate(MAX_SCRIPT_FILES);
+        found.into_iter().map(|(name, s)| ScriptFile { name, source: s.to_string() }).collect()
     }
 
     fn scripts_commit(&mut self) {
@@ -119,8 +129,13 @@ impl SheetDoc {
 
     /// The used cells of every tab as JSON: `{active, tabs: [{name, rows, cols, cells: [[r, c, value, formula, kind?]]}]}`
     /// (zero based; `value` is a number, text, boolean or null; `kind` 1 marks a number shown as a date).
-    /// Fails if the spreadsheet holds more than `MAX_SCRIPT_CELLS` cells.
+    /// Fails if the spreadsheet holds more than `MAX_SCRIPT_CELLS` cells or its JSON would pass
+    /// `MAX_SCRIPT_SNAPSHOT_BYTES` (counted while it is built, so a sheet of huge cells stops early).
     pub fn script_snapshot(&mut self, active_tab: &str) -> Result<String> {
+        self.snapshot_capped(active_tab, MAX_SCRIPT_SNAPSHOT_BYTES)
+    }
+
+    fn snapshot_capped(&mut self, active_tab: &str, max_bytes: usize) -> Result<String> {
         self.ensure_model()?;
         let ids: Vec<String> = self.lay().tabs.iter().map(|t| t.id.clone()).collect();
         for id in &ids {
@@ -128,7 +143,7 @@ impl SheetDoc {
         }
         let lay = &self.layout.as_ref().unwrap().1;
         let model = &self.calc.as_ref().unwrap().1;
-        let mut total = 0usize;
+        let (mut total, mut bytes) = (0usize, 256usize); // 256: the outer object and the active tab's name
         let mut tabs = Vec::new();
         let mut active = lay.tabs.first().map(|t| t.name.clone()).unwrap_or_default();
         for (ix, t) in lay.tabs.iter().enumerate() {
@@ -138,10 +153,11 @@ impl SheetDoc {
             let h = tab_handles(&self.doc, &t.id)?;
             let fm = &self.fmts[&t.id].1;
             let (mut mr, mut mc) = (0usize, 0usize);
-            let mut cells: Vec<(usize, usize, serde_json::Value)> = Vec::new();
+            let mut cells: Vec<(usize, usize, String)> = Vec::new();
+            bytes = bytes.saturating_add(t.name.len() * 6 + 64);
             h.cells.for_each(|k, v| {
                 let ValueOrContainer::Value(LoroValue::String(raw)) = v else { return };
-                if raw.is_empty() || total > MAX_SCRIPT_CELLS {
+                if raw.is_empty() || total > MAX_SCRIPT_CELLS || bytes > max_bytes {
                     return;
                 }
                 let Some((r, c)) = k.split_once('.') else { return };
@@ -162,15 +178,21 @@ impl SheetDoc {
                 if date {
                     cell.as_array_mut().unwrap().push(serde_json::json!(1));
                 }
-                cells.push((r, c, cell));
+                let text = cell.to_string();
+                bytes = bytes.saturating_add(text.len() + 1);
+                cells.push((r, c, text));
             });
             if total > MAX_SCRIPT_CELLS {
                 return err("this spreadsheet has more than 300,000 filled cells: too large for scripts");
             }
+            if bytes > max_bytes {
+                return err(&format!("this spreadsheet holds more than {} MB of cell text: too large for scripts", max_bytes >> 20));
+            }
             cells.sort_by_key(|(r, c, _)| (*r, *c));
-            tabs.push(serde_json::json!({ "name": t.name, "rows": mr, "cols": mc, "cells": cells.into_iter().map(|x| x.2).collect::<Vec<_>>() }));
+            let cells: Vec<String> = cells.into_iter().map(|x| x.2).collect();
+            tabs.push(format!(r#"{{"name":{},"rows":{mr},"cols":{mc},"cells":[{}]}}"#, serde_json::Value::from(t.name.as_str()), cells.join(",")));
         }
-        Ok(serde_json::json!({ "active": active, "tabs": tabs }).to_string())
+        Ok(format!(r#"{{"active":{},"tabs":[{}]}}"#, serde_json::Value::from(active), tabs.join(",")))
     }
 
     // ---- what a script writes ----
@@ -368,6 +390,40 @@ mod tests {
         a.set_cell(&tab, 1000, 0, "1").unwrap();
         let e = a.script_snapshot(&tab).unwrap_err();
         assert!(e.0.contains("300,000"), "{e}");
+    }
+
+    #[test]
+    fn snapshot_stops_at_its_byte_cap() {
+        let (mut a, _, tab) = two();
+        let block: Vec<Vec<String>> = (0..10).map(|_| vec!["x".repeat(1000)]).collect();
+        a.set_cells(&tab, 0, 0, &block).unwrap();
+        assert!(a.snapshot_capped(&tab, 20_000).is_ok());
+        let e = a.snapshot_capped(&tab, 5_000).unwrap_err();
+        assert!(e.0.contains("too large for scripts"), "{e}");
+        // the real cap is the script engine's own limit
+        assert_eq!(MAX_SCRIPT_SNAPSHOT_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_flooded_scripts_map_is_read_in_bounded_time() {
+        let (mut a, _, _) = two();
+        let m = a.doc.get_map("scripts");
+        for i in 0..5_000 {
+            m.insert(&format!("{i:05}.gs"), "x").unwrap();
+        }
+        a.doc.commit();
+        let names: Vec<_> = a.scripts().into_iter().map(|f| f.name).collect();
+        assert_eq!(names.len(), MAX_SCRIPT_FILES);
+        assert_eq!(names[0], "00000.gs", "the first entries in key order, the same on every device");
+        // entries past the first 1,000 are not looked at
+        let (mut a, _, _) = two();
+        let m = a.doc.get_map("scripts");
+        for i in 0..MAX_SCRIPT_MAP_ENTRIES {
+            m.insert(&format!("a{i:05}"), 5i64).unwrap();
+        }
+        m.insert("z.gs", "late").unwrap();
+        a.doc.commit();
+        assert!(a.scripts().is_empty());
     }
 
     #[test]
