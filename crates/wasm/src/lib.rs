@@ -142,7 +142,8 @@ impl Engine {
 
     /// Whether `passphrase` opens the keyring the node holds and it is this device's keyring, as `changePassphrase`
     /// checks: true when an earlier change reached the node but its answer was lost. The cheap seal it also makes is
-    /// dropped.
+    /// dropped. A passphrase under 8 characters gives false even if it opens (the core refuses to seal under one);
+    /// the page checks the length before it gets here.
     #[wasm_bindgen(js_name = keyringOpensWith)]
     pub fn keyring_opens_with(&self, sealed_keyring_json: &str, passphrase: &str) -> bool {
         let Ok(sealed) = serde_json::from_str::<Sealed>(sealed_keyring_json) else { return false };
