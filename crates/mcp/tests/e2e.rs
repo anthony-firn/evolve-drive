@@ -339,7 +339,9 @@ fn state_is_private_and_unpair_revokes() {
     assert_eq!(w.client.devices(&w.a).unwrap().len(), 2);
     let o = run(&["unpair"]);
     let out = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(o.status.success() && out.contains("Revoked") && out.contains("nothing was deleted"), "{out}");
+    assert!(o.status.success() && out.contains("Revoked") && out.contains("Nothing was deleted"), "{out}");
+    // the folder kept aside still opens the whole account: its name and the note say so, and to delete it
+    assert!(out.contains("STILL HOLDS THE FULL ACCOUNT CREDENTIALS") && out.contains("Delete that folder now"), "{out}");
     assert!(!out.contains(&key));
     assert_eq!(w.client.devices(&w.a).unwrap().len(), 1);
     w.client.sync(&mut w.a).unwrap();
@@ -347,7 +349,10 @@ fn state_is_private_and_unpair_revokes() {
     assert!(!dir.join("meta.json").exists());
     let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("unpaired-")).collect();
     assert_eq!(aside.len(), 1);
-    assert!(aside[0].path().join("device.secret.json").exists());
+    let name = aside[0].file_name().to_string_lossy().to_string();
+    assert!(name.ends_with("-HOLDS-FULL-ACCOUNT-CREDENTIALS-DELETE-ME"), "{name}");
+    assert!(out.contains(&name), "the note names the folder: {out}");
+    assert!(aside[0].path().join("device.secret.json").exists(), "what is kept is unchanged");
     assert!(!run(&["status"]).status.success(), "no longer paired");
     assert!(!Command::new(bin).args(["--state-dir", dir.to_str().unwrap()]).stdin(Stdio::null()).output().unwrap().status.success(), "serve needs a paired device");
 }

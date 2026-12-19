@@ -162,7 +162,9 @@ fn unpair(a: &Args, dir: &PathBuf) -> Result<(), String> {
         }
     }
     let aside = state::move_aside(dir)?;
-    println!("Moved the local device state to {} (nothing was deleted; delete that folder yourself once you are sure).", aside.display());
+    println!("Moved the local device state to {}. Nothing was deleted.", aside.display());
+    println!("That folder STILL HOLDS THE FULL ACCOUNT CREDENTIALS: the keys, passphrase and Secret Key that open your whole drive");
+    println!("and can register a device on the account again. Delete that folder now (for example: rm -r <that folder>).");
     println!("Note: revoking stops node access, but the account keys this device held cannot be taken back (key rotation is not built yet).");
     Ok(())
 }

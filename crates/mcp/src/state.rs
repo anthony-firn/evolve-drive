@@ -211,9 +211,10 @@ pub fn last_sync(dir: &Path) -> Option<u64> {
     fs::read_to_string(dir.join("last_sync")).ok()?.trim().parse().ok()
 }
 
-/// Moves the state into `<dir>/unpaired-<unix time>/` (never deletes). Returns the new folder.
+/// Moves the state into `<dir>/unpaired-<unix time>-HOLDS-FULL-ACCOUNT-CREDENTIALS-DELETE-ME/` (never deletes). The
+/// files still open the whole drive and can register a device again, and the name says so. Returns the new folder.
 pub fn move_aside(dir: &Path) -> Result<PathBuf, String> {
-    let aside = dir.join(format!("unpaired-{}", now_secs()));
+    let aside = dir.join(format!("unpaired-{}-HOLDS-FULL-ACCOUNT-CREDENTIALS-DELETE-ME", now_secs()));
     private_dir(&aside).map_err(|e| e.to_string())?;
     for f in FILES {
         let from = dir.join(f);

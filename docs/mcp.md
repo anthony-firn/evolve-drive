@@ -273,8 +273,9 @@ evolve-drive-mcp unpair
 ```
 
 This asks the node to **revoke this device** (it can no longer sync) and moves the local state into
-`<state folder>/unpaired-<time>/`. Nothing is deleted; delete that folder yourself when you are sure (it still
-contains keys). Add `--local-only` to skip the node.
+`<state folder>/unpaired-<time>-HOLDS-FULL-ACCOUNT-CREDENTIALS-DELETE-ME/`. Nothing is deleted, but **that folder still
+holds the full account credentials** (the keys, passphrase and Secret Key that open your whole drive and can register
+a device on the account again): delete it right away, and the program says so. Add `--local-only` to skip the node.
 
 If the state folder is lost or stolen, or the computer is out of reach, open **Devices** in the web app and revoke
 the AI assistant from there (see above). A revoked device keeps the account keys it already held: changing the keys
