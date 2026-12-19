@@ -28,8 +28,9 @@ export function ago(secs, now = Date.now() / 1000) {
 }
 
 /**
- * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename() }.
- * `rename(label)` asks for and stores this device's own label.
+ * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename(), labs }.
+ * `rename(label)` asks for and stores this device's own label. `labs`: { on(), set(on) } for the "Change passphrase"
+ * test feature, kept on this device only.
  */
 export async function devicesScreen(api) {
   const { h, show, say } = api;
@@ -66,6 +67,8 @@ export async function devicesScreen(api) {
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),
       h('table', { id: 'devices' }, h('tbody', {}, rows)),
       h('p', { class: 'muted' }, 'Revoking a device stops it syncing. Anything it already holds, including the keys, stays with it, so revoke a lost or untrusted device and treat what it could open as exposed. An AI assistant added with evolve-drive-mcp shows up here as "AI assistant (computer name)".'),
+      api.labs ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-change-pass', checked: api.labs.on(), onchange: (ev) => api.labs.set(ev.target.checked) }),
+        ' Labs: show "Change passphrase" under your drive (still being tested; this device only)')) : '',
       h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => api.back() }, 'Back'))));
   };
   const doRevoke = async (key, name) => {

@@ -1407,12 +1407,15 @@ try {
     assert.equal(await L.eval('Object.keys(localStorage).includes("evd.sealedState") && localStorage.getItem("evd.mode")'), 'local');
     // nothing went to a node: node3 has no account yet
     assert.equal((await (await fetch(base3 + '/v1/health')).json()).registration, 'setup-code');
-    // reload: unlock from the browser's own storage
+    // reload: unlock from the browser's own storage. Labs "Change passphrase" is set on, yet not offered in this mode.
+    await L.eval(`localStorage.setItem('evd.labs.changePassphrase', 'on'); true`);
     await L.open(base3 + '/');
     await L.waitFor('document.getElementById("btn-unlock")', 'lock screen (local)');
     await L.fill('#pass', 'local passphrase one'); await L.click('#btn-unlock');
     await L.waitFor('document.getElementById("file-input")', 'unlocked (local)');
     await L.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "sample-report.bin")', 'file survives reload');
+    assert.equal(await L.eval('!!document.getElementById("btn-move") && !document.getElementById("btn-change-pass")'), true, 'no Change passphrase in this-browser mode');
+    await L.eval(`localStorage.removeItem('evd.labs.changePassphrase'); true`);
     // move to the node that served this page
     await L.click('#btn-move');
     await L.waitFor(`document.getElementById("node").value === ${JSON.stringify(base3)}`, 'node address filled in');
@@ -1444,7 +1447,7 @@ try {
     await L.eval(`[...document.querySelectorAll('#list .sheet-link')].find(e => e.textContent === 'Local Sheet').click()`);
     await L.waitFor('document.getElementById("vp")', 'sheet after move');
     await waitCell(L, 0, 0, 'kept');
-    console.log('browser test: this-browser mode ok (create, no pairing, reload, move to a node, identical bytes and sheet from the node)'); }
+    console.log('browser test: this-browser mode ok (create, no pairing, reload, no Change passphrase, move to a node, identical bytes and sheet from the node)'); }
 
   // ================= hosted page (static origin) talking to a node on another origin =================
   { const H = await newDevice('H');
@@ -1462,10 +1465,130 @@ try {
     await H.waitFor('document.getElementById("status").textContent.includes("http://localhost")', 'plain http to another machine refused');
     await H.fill('#node', base2); await H.click('#btn-create');
     await H.waitFor('document.getElementById("kit-secret")', 'account on a node of another origin (CORS via --origin)');
+    const hSecret = await H.text('#kit-secret'), hAccount = await H.text('#kit-account');
     await H.click('#kit-saved'); await H.click('#btn-kit-continue');
     await H.waitFor('document.getElementById("file-input")', 'drive (hosted)');
     await H.click('#btn-new'); await pick(H, 'mi-newfolder'); await askName(H, 'Hosted Folder');
     await H.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Hosted Folder")', 'folder (hosted)');
+
+    // ---- Change passphrase (Labs, off by default), from this hosted page: the node's keyring version header must be
+    // readable across origins. P1 is the passphrase the drive was made with.
+    const P1 = 'hosted passphrase one', P2 = 'hosted passphrase two', P3 = 'hosted passphrase three', P4 = 'hosted passphrase four';
+    const K1 = 'second profile temporary', K2 = 'second profile final', HX = 'hosted passphrase lost race';
+    const statusHas = (d, text, what) => d.waitFor(`document.getElementById("status").textContent.includes(${JSON.stringify(text)})`, what);
+    // a change that went through says so and goes back to the drive
+    const changed = async (d, text, what) => { await statusHas(d, text, what); await d.waitFor('!!document.getElementById("btn-lock") && !document.getElementById("cp-old")', `${what}: back at the drive`); };
+    const labsOn = async (d) => {
+      assert.equal(await d.eval('!!document.getElementById("btn-change-pass")'), false, 'Change passphrase is off by default');
+      await d.click('#btn-devices'); await d.waitFor('document.getElementById("labs-change-pass")', 'Labs setting on the Devices screen');
+      assert.equal(await d.eval('document.getElementById("labs-change-pass").checked'), false);
+      await d.click('#labs-change-pass');
+      await d.click('#btn-devices-back'); await d.waitFor('document.getElementById("btn-change-pass")', 'Change passphrase shown once ticked');
+    };
+    // types the three passphrases and presses Change passphrase (opens the screen first if needed)
+    const change = async (d, cur, next, again = next) => {
+      if (!(await d.eval('!!document.getElementById("cp-old")'))) { await d.click('#btn-change-pass'); await d.waitFor('document.getElementById("cp-old")', 'change passphrase screen'); }
+      await d.fill('#cp-old', cur); await d.fill('#cp-new', next); await d.fill('#cp-new2', again);
+      await d.click('#btn-cp-go');
+    };
+    const emptied = (d) => d.eval(`['cp-old', 'cp-new', 'cp-new2'].every((id) => document.getElementById(id).value === '')`);
+    const keyringFetch = (d, kind) => d.eval(`(() => {
+      const real = window.__realFetch || window.fetch; window.__realFetch = real; window.__putDone = false; window.__atGate = false;
+      const keyring = (u) => String(u).endsWith('/keyring');
+      if (${JSON.stringify(kind)} === 'down') window.fetch = (u, o) => (keyring(u) ? Promise.reject(new TypeError('Failed to fetch')) : real(u, o));
+      // the PUT reaches the node but its answer is lost, and the node is gone right after
+      if (${JSON.stringify(kind)} === 'lost') window.fetch = async (u, o) => {
+        if (keyring(u) && o && o.method === 'PUT') { await real(u, o); window.__putDone = true; throw new TypeError('Failed to fetch'); }
+        if (keyring(u) && window.__putDone) throw new TypeError('Failed to fetch');
+        return real(u, o);
+      };
+      // the first PUT waits until the test opens the gate
+      if (${JSON.stringify(kind)} === 'gate') { window.__gate = new Promise((r) => { window.__openGate = r; }); let first = true;
+        window.fetch = async (u, o) => { if (first && keyring(u) && o && o.method === 'PUT') { first = false; window.__atGate = true; await window.__gate; } return real(u, o); }; }
+      if (${JSON.stringify(kind)} === 'real') window.fetch = real;
+      return true;
+    })()`);
+    await labsOn(H);
+    // mistakes are refused before anything is sent, and the fields are emptied after every try
+    await change(H, P1, P2, P2 + 'x');
+    await statusHas(H, 'The two new passphrases are not the same. Nothing was changed.', 'mismatch refused');
+    assert.ok(await emptied(H), 'fields emptied after a refused try');
+    await change(H, P1, P1);
+    await statusHas(H, 'same as the current one', 'same passphrase refused');
+    await change(H, 'not the passphrase', P2);
+    await statusHas(H, 'That is not the current passphrase of your drive', 'wrong current passphrase refused');
+    assert.ok(await emptied(H));
+    // node unreachable: nothing changed
+    await keyringFetch(H, 'down');
+    await change(H, P1, P2);
+    await statusHas(H, 'Could not reach your node. Nothing was changed.', 'unreachable node');
+    // the answer to the PUT is lost: the app cannot tell, and says so; a second try finishes the change
+    await keyringFetch(H, 'lost');
+    await change(H, P1, P2);
+    await statusHas(H, 'cannot tell whether it was', 'lost answer reported');
+    await keyringFetch(H, 'real');
+    await change(H, P1, P2);
+    await changed(H, 'already had the new passphrase', 'second try finished the change');
+    await change(H, P2, P3);
+    await changed(H, 'Passphrase changed.', 'changed from P2 to P3');
+    // this device: the old passphrase no longer unlocks it, the new one does
+    await H.click('#btn-lock'); await H.waitFor('document.getElementById("btn-unlock")', 'lock (hosted)');
+    await H.fill('#pass', P1); await H.click('#btn-unlock');
+    await statusHas(H, 'wrong passphrase', 'old passphrase refused on this device');
+    await H.fill('#pass', P3); await H.click('#btn-unlock');
+    await H.waitFor('document.getElementById("btn-change-pass")', 'unlocked with the new passphrase');
+    // a second browser profile signs in with the Emergency Kit: old passphrase refused, new one opens the drive
+    const kitSignIn = async (d, pass) => {
+      if (!(await d.eval('!!document.getElementById("rec-pass")'))) {
+        await d.open(hosted + '/'); await d.waitFor('document.getElementById("btn-connect-node")', 'welcome');
+        await d.click('#btn-connect-node'); await d.waitFor('document.getElementById("btn-recover")', 'node screen');
+        await d.click('#btn-recover'); await d.waitFor('document.getElementById("rec-pass")', 'Emergency Kit screen');
+      }
+      await d.fill('#node', base2); await d.fill('#rec-account', hAccount); await d.fill('#rec-secret', hSecret); await d.fill('#rec-pass', pass);
+      await d.click('#btn-recover-go');
+    };
+    const K = await newDevice('K');
+    await K.view(1000, 760);
+    await kitSignIn(K, P1);
+    await statusHas(K, 'wrong passphrase', 'Emergency Kit with the old passphrase refused on a second profile');
+    await kitSignIn(K, P3);
+    await K.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Hosted Folder")', 'Emergency Kit with the new passphrase opens the drive');
+    await labsOn(K);
+    // a race: H read the keyring and is about to store; meanwhile K changes it twice, ending on the same passphrase.
+    // H's PUT gets 409, H reads again, the passphrase it typed still opens it, the retry is stored.
+    await keyringFetch(H, 'gate');
+    await change(H, P3, P4);
+    await H.waitFor('window.__atGate', 'H holding its PUT');
+    await change(K, P3, K1); await changed(K, 'Passphrase changed.', 'K changed it');
+    await change(K, K1, P3); await changed(K, 'Passphrase changed.', 'K changed it back');
+    await H.eval('window.__openGate(); true');
+    await changed(H, 'Passphrase changed.', 'H retried once after the 409 and stored');
+    await keyringFetch(H, 'real');
+    // the same race where K ends on another passphrase: H reports that another device changed it, nothing changed
+    await keyringFetch(H, 'gate');
+    await change(H, P4, HX);
+    await H.waitFor('window.__atGate', 'H holding its PUT again');
+    await change(K, P4, K2); await changed(K, 'Passphrase changed.', 'K changed it to its own');
+    await H.eval('window.__openGate(); true');
+    await statusHas(H, 'Another device changed the passphrase just now', 'H told another device changed it');
+    assert.ok(await emptied(H));
+    await keyringFetch(H, 'real');
+    // a third profile: only K's passphrase opens the drive now
+    const Q = await newDevice('Q');
+    await Q.view(1000, 760);
+    for (const old of [P1, P3, P4, HX]) { await kitSignIn(Q, old); await statusHas(Q, 'wrong passphrase', `Emergency Kit refuses an old passphrase on a third profile`); await Q.eval(`document.getElementById("status").textContent = ''`); }
+    await kitSignIn(Q, K2);
+    await Q.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Hosted Folder")', 'the current passphrase opens it');
+    // no passphrase anywhere it could leak: page markup (attributes included), address, storage, console
+    for (const d of [H, K, Q]) {
+      const where = await d.eval(`JSON.stringify([document.documentElement.outerHTML, location.href, Object.values(localStorage), Object.values(sessionStorage)])`);
+      for (const pw of [P1, P2, P3, P4, K1, K2, HX]) {
+        assert.ok(!where.includes(pw), `${d.name}: a passphrase is in the page, address or storage`);
+        assert.ok(!d.logs.some((l) => l.includes(pw)), `${d.name}: a passphrase is in the console`);
+      }
+    }
+    await H.click('#btn-cp-back'); await H.waitFor('document.getElementById("btn-lock")', 'H back at the drive');
+    console.log('browser test: change passphrase ok (Labs off by default, mismatch, same and wrong passphrase refused, fields emptied, unreachable node, lost answer then finished, old passphrase refused and new one opens on this device and on other profiles, 409 retried once, another device wins, no passphrase in markup, address, storage or console)');
     // a node that does not list this page's origin cannot be used from it
     await H.click('#btn-lock'); await H.waitFor('document.getElementById("btn-forget")', 'lock (hosted)');
     console.log('browser test: hosted page ok (empty address, https/localhost rule, cross-origin node via --origin)'); }

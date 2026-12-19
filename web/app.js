@@ -9,7 +9,7 @@ import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from '
 
 const CHUNK = 256 * 1024;
 const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
-const LS = { node: 'evd.node', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount' };
+const LS = { node: 'evd.node', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase' };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 
@@ -47,19 +47,21 @@ async function guarded(fn) {
 // ---- node calls ----
 const enc = new TextEncoder();
 // Raw call to a node over HTTP(S). Signed unless the endpoint is one of the unauthenticated ones.
-async function nodeCall(method, path, body, { signed = true, raw = false, headers = {} } = {}) {
+// An error answer carries `status` and the parsed JSON body as `data`. `redirect: 'error'` refuses any redirect.
+async function nodeCall(method, path, body, { signed = true, raw = false, headers = {}, redirect = 'follow' } = {}) {
   const bytes = body == null ? new Uint8Array(0) : body instanceof Uint8Array ? body : enc.encode(JSON.stringify(body));
   const hd = { ...headers };
   if (signed) {
     const a = JSON.parse(engine.sign(method, path, bytes, Math.floor(Date.now() / 1000)));
     Object.assign(hd, { 'x-evd-account': a.account, 'x-evd-device': a.device, 'x-evd-time': a.time, 'x-evd-sig': a.sig });
   }
-  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || method === 'DELETE' ? undefined : bytes });
+  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || method === 'DELETE' ? undefined : bytes, redirect });
   if (!res.ok) {
-    let msg = res.status;
-    try { msg = (await res.json()).error || msg; } catch { /* not json */ }
+    let msg = res.status, data = null;
+    try { data = await res.json(); msg = (data && data.error) || msg; } catch { /* not json */ }
     const e = new Error(`node: ${msg}`);
     e.status = res.status;
+    e.data = data;
     throw e;
   }
   return raw ? new Uint8Array(await res.arrayBuffer()) : res.json();
@@ -297,12 +299,13 @@ function recoverScreen() {
       const secret = document.getElementById('rec-secret').value;
       const pass = document.getElementById('rec-pass').value;
       say('Opening keyring...');
-      // The node hands out the sealed keyring only against a token derived from the Secret Key.
+      // The node hands out the sealed keyring only against a token derived from the Secret Key. Calls that carry the
+      // token refuse redirects (a followed one would take it to another host).
       const token = recoveryTokenFor(secret);
-      const sealed = await nodeCall('GET', `/v1/accounts/${acc}/keyring`, null, { signed: false, headers: { 'x-evd-recovery': token } });
+      const sealed = await nodeCall('GET', `/v1/accounts/${acc}/keyring`, null, { signed: false, headers: { 'x-evd-recovery': token }, redirect: 'error' });
       engine = Engine.recover(acc, JSON.stringify(sealed), pass, secret);
       const d = JSON.parse(engine.recoveredDeviceJson());
-      await nodeCall('POST', `/v1/accounts/${acc}/devices`, d, { signed: false, headers: { 'x-evd-recovery': engine.recoveryToken() } });
+      await nodeCall('POST', `/v1/accounts/${acc}/devices`, d, { signed: false, headers: { 'x-evd-recovery': engine.recoveryToken() }, redirect: 'error' });
       saveDevice(pass);
       say('');
       await driveScreen();
@@ -571,7 +574,8 @@ function render() {
     h('section', { class: 'foot' },
       mode === 'local'
         ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.')]
-        : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices')],
+        : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices'),
+          labsPass() ? h('button', { id: 'btn-change-pass', onclick: changePassScreen }, 'Change passphrase') : ''],
       h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await sync(); render(); say('Synced.'); }) }, 'Sync now'),
       h('button', { id: 'btn-lock', onclick: () => { clearInterval(pollTimer); closeSheet(); engine = null; unlockScreen(); } }, 'Lock')));
 }
@@ -620,7 +624,102 @@ function showDevices() {
   clearInterval(pollTimer);
   closeSheet();
   pushRoute('#/'); // Back in the browser returns to where you were
-  return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice }));
+  return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice,
+    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) } }));
+}
+
+// ---- change passphrase (Labs: shown only when ticked on the Devices screen; node mode only) ----
+// The node's copy of the keyring is sealed under the passphrase that works with the Emergency Kit. This seals it again
+// under a new one (same Secret Key and keys: core change_passphrase) and stores it with PUT .../keyring, which the node
+// takes only as the version after the one it holds; then this device's own keys are sealed under the new one too.
+// Not offered in "this browser" mode: "Move to a node" sends the keyring as it was first stored, so a move started
+// before a change and resumed after it would leave the node with the copy under the old passphrase.
+const labsPass = () => localStorage.getItem(LS.labsPass) === 'on';
+const NOTHING = 'Nothing was changed.';
+const WRONG_PASS = 'wrong passphrase or Secret Key'; // the core's error when a seal does not open (crates/core/src/keys.rs)
+const RACED = 'Another device changed the passphrase at the same time; your node holds that change, not this one. This device still unlocks with its current passphrase.';
+const LOST = 'Your node stopped answering while the change was being stored, so this app cannot tell whether it was. This device still unlocks with its current passphrase. When the node answers again, open Change passphrase again and type the same passphrases: it finishes the change if the node has it, or makes it.';
+
+function changePassScreen() {
+  clearInterval(pollTimer);
+  const field = (id, label, autocomplete) => [h('label', { for: id }, label), h('input', { id, type: 'password', autocomplete })];
+  show(h('section', {},
+    h('h2', {}, 'Change passphrase'),
+    h('p', {}, 'The new passphrase opens your drive with your Emergency Kit on a new device, and unlocks this device. Your Secret Key and your files stay the same. Your other signed-in devices keep unlocking with their own passphrase.'),
+    field('cp-old', 'Current passphrase (the one that works with your Emergency Kit)', 'current-password'),
+    field('cp-new', 'New passphrase (8 or more characters)', 'new-password'),
+    field('cp-new2', 'New passphrase again', 'new-password'),
+    h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+    h('div', {}, h('button', { id: 'btn-cp-go', onclick: () => guarded(changePassphrase) }, 'Change passphrase'), h('button', { id: 'btn-cp-back', onclick: () => driveScreen() }, 'Back'))));
+}
+
+async function changePassphrase() {
+  const inputs = ['cp-old', 'cp-new', 'cp-new2'].map((id) => document.getElementById(id));
+  const [oldPass, newPass, again] = inputs.map((i) => i.value);
+  for (const i of inputs) i.value = ''; // emptied at once, whatever happens next
+  if (!oldPass) throw new Error(`Enter your current passphrase. ${NOTHING}`);
+  if (newPass !== again) throw new Error(`The two new passphrases are not the same. ${NOTHING}`);
+  if (newPass.trim().length < 8) throw new Error(`Use a new passphrase of at least 8 characters. ${NOTHING}`);
+  if (newPass === oldPass) throw new Error(`The new passphrase is the same as the current one. ${NOTHING}`);
+  say('Changing the passphrase (this takes a moment)...');
+  const already = await replaceKeyring(oldPass, newPass);
+  try { localStorage.setItem(LS.state, engine.sealState(newPass)); }
+  catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
+  say(already
+    ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
+    : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');
+  await driveScreen();
+}
+
+// The keyring the node holds and its version (response header), fetched with the recovery token as Emergency Kit
+// sign-in does, never through a redirect (it would carry the token to another host). Null when the node does not answer.
+async function readKeyring() {
+  let res, sealed;
+  try {
+    res = await fetch(`${node}${acct()}/keyring`, { headers: { 'x-evd-recovery': engine.recoveryToken() }, redirect: 'error', cache: 'no-store' });
+    sealed = await res.text();
+  } catch { return null; }
+  if (!res.ok) throw new Error(`Your node did not send the keyring (${res.status}). ${NOTHING}`);
+  const v = res.headers.get('x-evd-keyring-version');
+  if (v === null) throw new Error(`Your node cannot change the passphrase yet: update it first. ${NOTHING}`);
+  if (!/^\d{1,16}$/.test(v) || !Number.isSafeInteger(Number(v))) throw new Error(`Your node sent a reply this app does not understand. ${NOTHING}`);
+  return { sealed, version: Number(v) };
+}
+const sameSeal = (sealedText, body) => {
+  try { const a = JSON.parse(sealedText), b = JSON.parse(body).sealed_keyring; return a.salt === b.salt && a.ct === b.ct; } catch { return false; }
+};
+
+// Seals the node's keyring under `newPass` and stores it. Returns true when the node already held it under `newPass`
+// (an earlier change whose answer was lost). Each error says whether anything changed.
+async function replaceKeyring(oldPass, newPass) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cur = await readKeyring();
+    if (!cur) throw new Error(`Could not reach your node. ${NOTHING}`);
+    let body;
+    try { body = engine.changePassphrase(cur.sealed, cur.version, oldPass, newPass); }
+    catch (e) {
+      if (engine.keyringOpensWith(cur.sealed, newPass)) return true;
+      const msg = String((e && e.message) || e);
+      if (msg !== WRONG_PASS) throw new Error(`Could not change the passphrase: ${msg}. ${NOTHING}`);
+      throw new Error(attempt
+        ? `Another device changed the passphrase just now, so the current passphrase you typed no longer opens your drive. ${NOTHING}`
+        : `That is not the current passphrase of your drive (the one that works with your Emergency Kit). ${NOTHING}`);
+    }
+    try {
+      await nodeCall('PUT', `${acct()}/keyring`, enc.encode(body), { redirect: 'error' });
+      return false;
+    } catch (e) {
+      if (e.status === 409 && e.data && Number.isSafeInteger(e.data.version)) continue; // another device stored first: read again, try once more
+      if (e.status && e.status < 500 && e.status !== 408) throw new Error(`Your node refused the change (${String(e.message).replace(/^node: /, '')}). ${NOTHING}`);
+      // no answer, or an error from something in front of the node: see what the node holds now
+      const now = await readKeyring().catch(() => null);
+      if (!now) throw new Error(LOST);
+      if (now.version === cur.version) throw new Error(`Your node did not store the change. ${NOTHING}`);
+      if (now.version === cur.version + 1 && sameSeal(now.sealed, body)) return false;
+      throw new Error(RACED);
+    }
+  }
+  throw new Error(`Another device changed the passphrase at the same time. ${NOTHING} Try again.`);
 }
 
 function approveScreen() {
