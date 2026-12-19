@@ -8,6 +8,7 @@ import { devicesScreen } from './devices.js';
 import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from './pkg/evolve_drive_wasm.js';
 
 const CHUNK = 256 * 1024;
+const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
 const LS = { node: 'evd.node', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount' };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
@@ -84,9 +85,15 @@ async function doSync() {
   const u = engine.prepareUpdate();
   if (u) { await call('POST', `${acct()}/updates`, u); engine.ackUpdate(); }
   for (let s = engine.prepareSheetUpdate(); s; s = engine.prepareSheetUpdate()) { await call('POST', `${acct()}/updates`, s); engine.ackSheetUpdate(); }
-  for (;;) {
-    const r = await call('GET', `${acct()}/updates?after=${engine.cursor()}`);
+  // A node that never stops sending pages, or does not move the position forward, is an error, not an endless loop
+  // (the same checks as the native client, crates/node/src/client.rs).
+  for (let page = 0; ; page++) {
+    if (page >= MAX_SYNC_PAGES) throw new Error(`The node kept sending updates after ${MAX_SYNC_PAGES.toLocaleString('en-US')} pages, so sync stopped. Press Sync now to continue.`);
+    const cursor = engine.cursor();
+    const r = await call('GET', `${acct()}/updates?after=${cursor}`);
+    if (!r || !Array.isArray(r.updates)) throw new Error('The node sent a reply this app does not understand, so sync stopped.');
     if (!r.updates.length) break;
+    if (!Number.isSafeInteger(r.next) || r.next <= cursor) throw new Error('The node did not move the sync position forward, so sync stopped. If this keeps happening, the node is not working properly.');
     for (const it of r.updates) engine.applyUpdate(Uint8Array.from(atob(it.data), (c) => c.charCodeAt(0)));
     engine.setCursor(r.next);
   }

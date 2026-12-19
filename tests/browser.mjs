@@ -1517,6 +1517,38 @@ try {
     console.log('browser test: devices ok (listed with This device, names from the drive, fingerprint, added and last used, revoke with confirm and cancel, revoked device refused by the node, rename)');
   }
 
+  // ================= a node that does not move the sync position forward =================
+  // Every non-empty page A gets says "next" is the position A asked for. The app must stop with a visible error, not
+  // ask again for ever (it used to); once the node behaves, sync carries on.
+  {
+    await A.eval(`(() => {
+      const real = window.fetch;
+      window.__realFetch = real;
+      window.__stuckPages = 0;
+      window.fetch = async (url, opts) => {
+        const res = await real(url, opts);
+        const m = /\\/updates\\?after=(\\d+)$/.exec(String(url));
+        if (!m || !res.ok) return res;
+        const j = await res.json();
+        if (j.updates.length) { j.next = Number(m[1]); window.__stuckPages++; }
+        return new Response(JSON.stringify(j), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+    })()`);
+    await A.waitFor('document.getElementById("btn-sync")', 'A back at the drive');
+    await B.waitFor('document.getElementById("btn-new")', 'B back at the drive');
+    await B.click('#btn-new'); await pick(B, 'mi-newfolder'); await askName(B, 'Stuck Folder');
+    await A.waitFor('document.getElementById("status").className === "error" && document.getElementById("status").textContent.includes("did not move the sync position forward")', 'a visible error for a node that does not move forward', 20000);
+    const before = await A.eval('window.__stuckPages');
+    await new Promise((r) => setTimeout(r, 1000));
+    const more = (await A.eval('window.__stuckPages')) - before;
+    assert.ok(more <= 10, `one request per poll, not a loop: ${more} stuck pages in 1 s`);
+    await A.eval('window.fetch = window.__realFetch');
+    await A.click('#btn-sync');
+    await A.waitFor('document.getElementById("status").textContent === "Synced."', 'sync works again');
+    await A.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Stuck Folder")', "B's folder arrives on A");
+    console.log('browser test: a node that does not move the sync position forward gives a visible error, not an endless loop');
+  }
+
   // "Remove this device" removes this app's keys only
   await B.open(base + '/');
   await B.waitFor('document.getElementById("btn-forget")', 'lock screen');

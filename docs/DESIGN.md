@@ -86,7 +86,9 @@ Emergency Kit plus passphrase recovers the account and registers a new device.
 The node keeps, per account, a blob store and an append-only update log numbered 1, 2, 3...
 
 1. Upload queued blobs (`PUT /blobs/<hash>`; the node checks the hash), then the update (`POST /updates`).
-2. Pull `GET /updates?after=<n>` until empty; import each into the local tree (any order, any number of times).
+2. Pull `GET /updates?after=<n>` until empty; import each into the local tree (any order, any number of times). A
+   page whose `next` does not move past `<n>`, or more than 10,000 pages in one sync, stops the sync with an error
+   (browser and native client alike), so a misbehaving node cannot keep a device fetching for ever.
 3. To download, fetch the manifest and chunks by id, verify each hash, decrypt, check padding.
 
 Phase 1 pulls the whole log on every start and polls every 5 seconds. **Phase 1.5**: direct device-to-device
