@@ -2,8 +2,10 @@
 //!
 //! Every operation is bounded (a sheet can come from another device or an imported file): sort touches at most
 //! `MAX_SORT_CELLS` cells, a filter evaluates at most `MAX_FILTER_CELLS` cells, a search looks at no more than
-//! `MAX_FIND_SCAN` cells and returns at most `MAX_FIND_HITS`. Over the limit the call fails with a clear message
-//! (a filter that is too large hides nothing and says so).
+//! `MAX_FIND_SCAN` cells and `MAX_FIND_BYTES` of their text and returns at most `MAX_FIND_HITS`, a search as you type
+//! (`quick`) stops much sooner, and a replacement writes at most `MAX_TEXT_CHARS` characters per cell and
+//! `MAX_REPLACE_BYTES` in all. Over the limit the call fails with a clear message before it changes anything (a filter
+//! that is too large hides nothing and says so; a quick search says the sheet is large).
 //!
 //! Sort writes cell inputs and formats (one commit, so one undo step and one set of CRDT operations).
 //! Row-relative references (`=B2*C2` in the row being moved, without `$` on the row) follow the row;
@@ -18,12 +20,23 @@ use super::*;
 pub const MAX_SORT_CELLS: usize = 300_000;
 pub const MAX_FILTER_CELLS: usize = 300_000;
 pub const MAX_FIND_SCAN: usize = 1_000_000;
+/// Most bytes of cell text (stored and shown) one search examines.
+pub const MAX_FIND_BYTES: usize = 32 * 1024 * 1024;
+/// A search as you type gives up at these sizes; the page then asks for Enter, which searches everything.
+pub const QUICK_FIND_SCAN: usize = 100_000;
+pub const QUICK_FIND_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FIND_HITS: usize = 10_000;
+/// Most bytes one replacement writes in all.
+pub const MAX_REPLACE_BYTES: usize = 32 * 1024 * 1024;
+/// Longest replacement text.
+pub const MAX_REPLACE_WITH_CHARS: usize = 10_000;
 pub const MAX_QUERY_CHARS: usize = 200;
 pub const MAX_COND_BYTES: usize = 100_000;
 const MAX_COND_VALUES: usize = 10_000;
 const MAX_DISTINCT: usize = 1_000;
-const MAX_TEXT_CHARS: usize = 50_000;
+/// Characters of a cell a search examines, and the longest cell a replacement writes (the size limit of other
+/// spreadsheets, and of what a script may write).
+pub const MAX_TEXT_CHARS: usize = 50_000;
 
 // ---------------------------------------------------------------- text helpers
 
@@ -53,6 +66,9 @@ pub struct FindOpts {
     /// search the formulas (A1 text) instead of the shown values
     #[serde(default)]
     pub formulas: bool,
+    /// a search as you type: stop at `QUICK_FIND_SCAN` cells or `QUICK_FIND_BYTES` and report `large` instead
+    #[serde(default)]
+    pub quick: bool,
 }
 
 fn text_hit(text: &str, q: &str, o: &FindOpts) -> bool {
@@ -202,13 +218,19 @@ pub struct FindResult {
     pub hits: Vec<Hit>,
     /// more matches than `MAX_FIND_HITS`
     pub more: bool,
+    /// a quick search stopped because the sheet is large (no hits): search again without `quick`
+    pub large: bool,
 }
 
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Debug, Clone, Default)]
 pub struct ReplaceResult {
     pub replaced: usize,
     /// matches that were the result of a formula (only "search formulas" can change those)
     pub skipped: usize,
+    /// matches only in how a value is shown (a number or date format), not in what was typed: left alone
+    pub shown: usize,
+    /// matching cells longer than `MAX_TEXT_CHARS`: left alone, never cut
+    pub long: usize,
 }
 
 impl SheetDoc {
@@ -534,8 +556,9 @@ impl SheetDoc {
             return err("the search text is too long (200 characters)");
         }
         if query.is_empty() {
-            return Ok(FindResult { hits: Vec::new(), more: false });
+            return Ok(FindResult { hits: Vec::new(), more: false, large: false });
         }
+        let (max_cells, max_bytes) = if o.quick { (QUICK_FIND_SCAN, QUICK_FIND_BYTES) } else { (MAX_FIND_SCAN, MAX_FIND_BYTES) };
         self.ensure_model()?;
         self.ensure_layout();
         let tabs: Vec<TabLayout> = match tab {
@@ -544,7 +567,7 @@ impl SheetDoc {
         };
         let mut hits = Vec::new();
         let mut more = false;
-        let mut scanned = 0usize;
+        let (mut scanned, mut bytes) = (0usize, 0usize);
         for t in &tabs {
             let ix = self.tab_ix(&t.id)?;
             self.ensure_fmt(&t.id)?;
@@ -555,8 +578,11 @@ impl SheetDoc {
             let mut found: Vec<(usize, usize)> = Vec::new();
             let mut over = false;
             h.cells.for_each(|k, v| {
+                if over {
+                    return;
+                }
                 scanned += 1;
-                if scanned > MAX_FIND_SCAN {
+                if scanned > max_cells {
                     over = true;
                     return;
                 }
@@ -571,12 +597,24 @@ impl SheetDoc {
                 } else {
                     self.shown_text(&h, model, fm, lay, t, ix, r, c)
                 };
+                bytes = bytes.saturating_add(raw.len() + text.len());
+                if bytes > max_bytes {
+                    over = true;
+                    return;
+                }
                 if text_hit(&text, query, o) {
                     found.push((r, c));
                 }
             });
             if over {
-                return err("this sheet is too large to search (1,000,000 cells)");
+                if o.quick {
+                    return Ok(FindResult { hits: Vec::new(), more: false, large: true });
+                }
+                return err(if scanned > max_cells {
+                    "this sheet is too large to search (1,000,000 cells)"
+                } else {
+                    "this sheet holds too much text to search at once (32 MB)"
+                });
             }
             found.sort_unstable();
             for (r, c) in found {
@@ -587,47 +625,71 @@ impl SheetDoc {
                 hits.push(Hit { tab: t.id.clone(), r, c });
             }
         }
-        Ok(FindResult { hits, more })
+        Ok(FindResult { hits, more, large: false })
     }
 
     /// Replaces in the cells that match: all of them, or only `only` (tab, row, col). One undo step.
+    ///
+    /// Without "search formulas" a match is found in the shown text but replaced in what was typed. A match only in the
+    /// shown text (a number or date format) is left alone and counted in `shown`; a cell longer than `MAX_TEXT_CHARS`
+    /// is left alone and counted in `long` (it is never cut). A result longer than `MAX_TEXT_CHARS` in any cell, or more
+    /// than `MAX_REPLACE_BYTES` in all, fails before anything is written.
     pub fn replace(&mut self, tab: Option<&str>, query: &str, with: &str, o: &FindOpts, only: Option<(&str, usize, usize)>) -> Result<ReplaceResult> {
-        if with.chars().count() > 10_000 {
-            return err("the replacement text is too long");
+        let with_chars = with.chars().count();
+        if with_chars > MAX_REPLACE_WITH_CHARS {
+            return err("the replacement text is too long (10,000 characters)");
         }
+        let o = &FindOpts { quick: false, ..*o };
         let found = self.find(tab, query, o)?;
         if found.more && only.is_none() {
             return err("too many matches to replace at once (10,000): narrow the search");
         }
-        let (mut skipped, mut edits) = (0, Vec::new());
+        let (mut res, mut edits, mut bytes) = (ReplaceResult::default(), Vec::new(), 0usize);
         for hit in found.hits.iter().filter(|h| only.map_or(true, |(t, r, c)| h.tab == t && h.r == r && h.c == c)) {
             let input = self.input(&hit.tab, hit.r, hit.c)?;
             if input.starts_with('=') && !o.formulas {
-                skipped += 1;
+                res.skipped += 1;
                 continue;
             }
             let new = if o.whole {
                 with.to_string()
             } else {
-                let chars: Vec<char> = input.chars().take(MAX_TEXT_CHARS).collect();
-                let src: String = chars.iter().collect();
-                let mut out = String::new();
-                let mut at = 0;
-                for (a, b) in matches_in(&src, query, o.case) {
-                    out.extend(&chars[at..a]);
-                    out.push_str(with);
-                    at = b;
+                if input.chars().count() > MAX_TEXT_CHARS {
+                    res.long += 1;
+                    continue;
                 }
-                out.extend(&chars[at..]);
+                let chars: Vec<char> = input.chars().collect();
+                let at = matches_in(&input, query, o.case);
+                if at.is_empty() {
+                    res.shown += 1;
+                    continue;
+                }
+                let cut: usize = at.iter().map(|(a, b)| b - a).sum();
+                if chars.len() - cut + at.len() * with_chars > MAX_TEXT_CHARS {
+                    let name = self.lay().by_id(&hit.tab).map(|t| t.name.clone()).unwrap_or_default();
+                    return err(&format!("replacing would make {name}!{}{} longer than 50,000 characters: nothing was changed", col_name(hit.c), hit.r + 1));
+                }
+                let mut out = String::new();
+                let mut from = 0;
+                for (a, b) in at {
+                    out.extend(&chars[from..a]);
+                    out.push_str(with);
+                    from = b;
+                }
+                out.extend(&chars[from..]);
                 out
             };
+            bytes = bytes.saturating_add(new.len());
+            if bytes > MAX_REPLACE_BYTES {
+                return err("replacing would write more than 32 MB at once: nothing was changed (narrow the search)");
+            }
             if new != input {
                 edits.push((hit.tab.clone(), hit.r, hit.c, new));
             }
         }
-        let replaced = edits.len();
+        res.replaced = edits.len();
         self.set_many(&edits)?;
-        Ok(ReplaceResult { replaced, skipped })
+        Ok(res)
     }
 
     /// Writes many cell inputs in several tabs with one commit (one undo step).
@@ -921,5 +983,81 @@ mod tests {
         let t0 = std::time::Instant::now();
         c.find(Some(&t), "ba", &FindOpts::default()).unwrap();
         assert!(t0.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn replace_caps_its_output_and_fails_before_writing() {
+        let (mut a, _b, tab) = pair();
+        // 50,000 characters x a 10,000 character replacement would be 500 million: refused, nothing written
+        a.set_cell(&tab, 0, 0, &"a".repeat(MAX_TEXT_CHARS)).unwrap();
+        a.set_cell(&tab, 1, 0, "a small one").unwrap();
+        let e = a.replace(Some(&tab), "a", &"b".repeat(MAX_REPLACE_WITH_CHARS), &FindOpts::default(), None).unwrap_err();
+        assert!(e.0.contains("Sheet1!A1 longer than 50,000") && e.0.contains("nothing was changed"), "{e}");
+        assert_eq!(a.input(&tab, 1, 0).unwrap(), "a small one");
+        assert_eq!(a.input(&tab, 0, 0).unwrap().len(), MAX_TEXT_CHARS);
+        // exactly at the cell limit is fine
+        a.set_cell(&tab, 0, 0, &format!("{}x", "a".repeat(MAX_TEXT_CHARS - 1))).unwrap();
+        assert_eq!(a.replace(Some(&tab), "x", "y", &FindOpts::default(), Some((&tab, 0, 0))).unwrap().replaced, 1);
+        assert!(a.replace(Some(&tab), "y", "yz", &FindOpts::default(), Some((&tab, 0, 0))).is_err());
+        assert!(a.replace(Some(&tab), "x", &"y".repeat(MAX_REPLACE_WITH_CHARS + 1), &FindOpts::default(), None).is_err());
+        // the total of one replacement: 1,000 cells growing to 40,000 characters each is 40 MB, over the 32 MB cap
+        let mut c = SheetDoc::create("S").unwrap();
+        let t = c.tabs()[0].id.clone();
+        let block: Vec<Vec<String>> = (0..1000).map(|_| vec!["q".repeat(4)]).collect();
+        c.set_cells(&t, 0, 0, &block).unwrap();
+        let e = c.replace(Some(&t), "q", &"w".repeat(MAX_REPLACE_WITH_CHARS), &FindOpts::default(), None).unwrap_err();
+        assert!(e.0.contains("32 MB") && e.0.contains("nothing was changed"), "{e}");
+        assert_eq!((c.input(&t, 0, 0).unwrap(), c.input(&t, 999, 0).unwrap()), ("qqqq".to_string(), "qqqq".to_string()));
+    }
+
+    #[test]
+    fn replace_never_cuts_a_long_cell_or_claims_a_match_it_cannot_change() {
+        let (mut a, _b, tab) = pair();
+        // longer than the cell limit: left alone and counted, never truncated
+        let long = format!("pear {}", "z".repeat(MAX_TEXT_CHARS));
+        a.set_cell(&tab, 0, 0, &long).unwrap();
+        a.set_cell(&tab, 1, 0, "pear").unwrap();
+        let r = a.replace(Some(&tab), "pear", "kiwi", &FindOpts::default(), None).unwrap();
+        assert_eq!((r.replaced, r.long), (1, 1));
+        assert_eq!(a.input(&tab, 0, 0).unwrap(), long);
+        assert_eq!(a.input(&tab, 1, 0).unwrap(), "kiwi");
+        // a match only in how a number is shown (the format), not in what was typed: reported, not silently skipped
+        a.set_cell(&tab, 2, 0, "1234.5").unwrap();
+        a.format_range(&tab, 2, 0, 2, 0, "num:cur").unwrap();
+        let shown = a.view(&tab, 2, 3, 0, 1).unwrap()[0][0].d.clone();
+        assert!(shown.contains(','), "{shown}");
+        assert_eq!(a.find(Some(&tab), ",", &FindOpts::default()).unwrap().hits.len(), 1);
+        let r = a.replace(Some(&tab), ",", ";", &FindOpts::default(), None).unwrap();
+        assert_eq!((r.replaced, r.shown), (0, 1));
+        assert_eq!(a.input(&tab, 2, 0).unwrap(), "1234.5");
+        // what was typed is still replaced where it holds the match
+        let r = a.replace(Some(&tab), "234", "000", &FindOpts::default(), None).unwrap();
+        assert_eq!((r.replaced, r.shown), (1, 0));
+        assert_eq!(a.input(&tab, 2, 0).unwrap(), "1000.5");
+    }
+
+    #[test]
+    fn quick_find_stops_on_a_large_sheet_and_a_full_find_is_bounded() {
+        let mut c = SheetDoc::create("S").unwrap();
+        let t = c.tabs()[0].id.clone();
+        c.ensure_size(&t, 30_000, 4).unwrap();
+        peer(&mut c, &t, 30_000); // 120,000 cells
+        let quick = FindOpts { quick: true, ..FindOpts::default() };
+        let f = c.find(Some(&t), "v", &quick).unwrap();
+        assert!(f.large && f.hits.is_empty());
+        let f = c.find(Some(&t), "v", &FindOpts::default()).unwrap();
+        assert!(!f.large && f.more && f.hits.len() == MAX_FIND_HITS);
+        // a small sheet is searched as you type
+        let (mut a, _b, tab) = pair();
+        table(&mut a, &tab);
+        let f = a.find(Some(&tab), "apple", &quick).unwrap();
+        assert!(!f.large && f.hits.len() == 2);
+        // long cells use up the text budget: as you type it gives up, Enter searches them
+        let mut d = SheetDoc::create("S").unwrap();
+        let t = d.tabs()[0].id.clone();
+        let block: Vec<Vec<String>> = (0..100).map(|_| vec!["y".repeat(30_000)]).collect();
+        d.set_cells(&t, 0, 0, &block).unwrap();
+        assert!(d.find(Some(&t), "x", &quick).unwrap().large);
+        assert!(!d.find(Some(&t), "x", &FindOpts::default()).unwrap().large);
     }
 }

@@ -1156,11 +1156,12 @@ export function openSheet(ctx) {
     const scope = h('select', { id: 'find-scope', 'aria-label': 'Search in' }, h('option', { value: 'tab' }, 'This tab'), h('option', { value: 'all' }, 'All tabs'));
     const count = h('span', { id: 'find-count', class: 'count', role: 'status' });
     const $ = (sel) => el.querySelector(sel);
-    const opts = () => JSON.stringify({ case: $('#find-case').checked, whole: $('#find-whole').checked, formulas: $('#find-formulas').checked });
+    // `quick`: a search as you type, which gives up on a large sheet (Enter, Next and Previous search everything)
+    const opts = (quick = false) => JSON.stringify({ case: $('#find-case').checked, whole: $('#find-whole').checked, formulas: $('#find-formulas').checked, quick });
     const scopeTab = () => (scope.value === 'all' ? '' : tab);
     const note = (t, bad = false) => { count.textContent = t; count.classList.toggle('err', bad); };
-    const search = () => {
-      try { return JSON.parse(E().sheetFind(id, scopeTab(), q.value, opts())); } catch (e) { note(String(e.message || e), true); return null; }
+    const search = (quick = false) => {
+      try { return JSON.parse(E().sheetFind(id, scopeTab(), q.value, opts(quick))); } catch (e) { note(String(e.message || e), true); return null; }
     };
     const order = (t, rr, cc) => [tabs.findIndex((x) => x.id === t), rr, cc];
     const before = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -1170,9 +1171,10 @@ export function openSheet(ctx) {
       select(hit.r, hit.c);
     }
     /** Moves to the next (or previous) match after the cursor; `inclusive`: a match under the cursor counts. */
-    function step(dir, inclusive = false) {
+    function step(dir, inclusive = false, quick = false) {
       if (!q.value) { note(''); return; }
-      const res = search(); if (!res) return;
+      const res = search(quick); if (!res) return;
+      if (res.large) { note('Large sheet: press Enter to search'); return; }
       const n = res.hits.length, more = res.more ? '+' : '';
       if (!n) { note('No matches'); return; }
       const here = order(tab, focus.r, focus.c), keyed = res.hits.map((x) => order(x.tab, x.r, x.c));
@@ -1182,12 +1184,18 @@ export function openSheet(ctx) {
       go(res.hits[at]);
       note(`${at + 1} of ${n}${more}`);
     }
+    // what a replacement left alone, and why (never silently: see `replace` in core/src/sheet/data.rs)
+    const leftAlone = (out) => [
+      out.skipped && `${out.skipped} formula result${out.skipped === 1 ? '' : 's'} (tick "Search within formulas")`,
+      out.shown && `${out.shown} match${out.shown === 1 ? '' : 'es'} only in a number or date format`,
+      out.long && `${out.long} cell${out.long === 1 ? '' : 's'} over 50,000 characters`].filter(Boolean).join('; ');
     const replace = guard((all) => {
       if (!q.value) return;
       if (all) {
         const out = JSON.parse(E().sheetReplace(id, scopeTab(), q.value, r.value, opts(), '', 0, 0));
         changed();
-        note(out.replaced ? `Replaced ${out.replaced}` + (out.skipped ? `; ${out.skipped} formula result${out.skipped === 1 ? '' : 's'} left alone` : '') : (out.skipped ? 'Only formula results match: tick "Search within formulas"' : 'No matches'), !out.replaced && out.skipped > 0);
+        const left = leftAlone(out);
+        note(out.replaced ? `Replaced ${out.replaced}` + (left ? `; left alone: ${left}` : '') : (left ? `Nothing replaced; left alone: ${left}` : 'No matches'), !out.replaced && !!left);
         return;
       }
       const res = search(); if (!res) return;
@@ -1195,11 +1203,11 @@ export function openSheet(ctx) {
       if (!hit) { step(1, true); return; }
       const out = JSON.parse(E().sheetReplace(id, scopeTab(), q.value, r.value, opts(), tab, hit.r, hit.c));
       changed();
-      if (!out.replaced) note(out.skipped ? 'That match is a formula result' : 'Nothing to replace', true);
       step(1);
+      if (!out.replaced) note((count.textContent ? count.textContent + '. ' : '') + (leftAlone(out) ? `Left alone: ${leftAlone(out)}` : 'Nothing to replace'), true);
     });
     let timer = 0;
-    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => guard(step)(1, true), 200); };
+    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => guard(step)(1, true, true), 200); };
     const close = () => { clearTimeout(timer); el.remove(); findBox = null; document.removeEventListener('keydown', onEsc, true); if (alive) $grid.focus(); };
     const onEsc = (ev) => { if (ev.key === 'Escape' && el.contains(document.activeElement)) { ev.preventDefault(); ev.stopPropagation(); close(); } };
     for (const i of [q, r]) i.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); if (i === q) guard(step)(ev.shiftKey ? -1 : 1); else replace(false); } };
@@ -1211,7 +1219,7 @@ export function openSheet(ctx) {
       h('div', { class: 'row' }, chk('find-case', 'Match case'), chk('find-whole', 'Match entire cell'), chk('find-formulas', 'Search within formulas')),
       h('div', { class: 'row' }, b('find-prev', 'Previous', () => step(-1)), b('find-next', 'Next', () => step(1)), count),
       h('div', { class: 'row' }, b('find-replace', 'Replace', () => replace(false)), b('find-replace-all', 'Replace all', () => replace(true))));
-    for (const x of el.querySelectorAll('input[type=checkbox], select')) x.onchange = () => guard(step)(1, true);
+    for (const x of el.querySelectorAll('input[type=checkbox], select')) x.onchange = () => guard(step)(1, true, true);
     document.addEventListener('keydown', onEsc, true);
     findBox = { el, q, r, close };
     root.append(el);
