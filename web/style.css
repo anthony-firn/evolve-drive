@@ -1,15 +1,18 @@
-/* Evolve Drive and Evolve Grid. Dark by default with the teal accent; a light variant follows the system. */
+/* Evolve Drive and Evolve Grid. Dark with the teal accent, or light: web/theme.js sets data-theme on <html> before the
+   first paint (System follows the device, Light and Dark are chosen at the top right). Every colour of the page comes
+   from these variables; colours people give cells stay as they chose them. tests/formula-contrast.mjs checks the text
+   colours for 4.5:1 contrast in both themes. */
 :root {
   color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   --bg: #14181b; --panel: #1b2024; --raised: #232a2f; --text: #e6eaec; --muted: #9aa5ab; --line: #ffffff1c; --line2: #ffffff2e;
   --accent: #14b8a6; --accent-ink: #04201d; --accent-soft: #14b8a626; --danger: #f87171; --head: #1e2428; --shadow: 0 8px 28px #0009;
+  --scrim: #00000088;
   --r: 6px;
 }
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light; --bg: #ffffff; --panel: #f5f7f8; --raised: #ffffff; --text: #1c2327; --muted: #5f6b72; --line: #0000001c; --line2: #0000002e;
-    --accent: #0f766e; --accent-ink: #ffffff; --accent-soft: #0f766e1f; --danger: #c22; --head: #f1f4f5; --shadow: 0 8px 28px #0003;
-  }
+:root[data-theme="light"] {
+  color-scheme: light; --bg: #ffffff; --panel: #f5f7f8; --raised: #ffffff; --text: #1c2327; --muted: #5f6b72; --line: #0000001c; --line2: #0000002e;
+  --accent: #0f766e; --accent-ink: #ffffff; --accent-soft: #0f766e1f; --danger: #cc2222; --head: #f1f4f5; --shadow: 0 8px 28px #0003;
+  --scrim: #00000066;
 }
 * { box-sizing: border-box; }
 body { margin: 0 auto; max-width: 54rem; padding: 0 1rem 1.5rem; background: var(--bg); color: var(--text); font-size: 0.95rem; }
@@ -20,6 +23,8 @@ h1::before { content: ""; display: inline-block; width: 0.55rem; height: 0.55rem
 h2 { font-size: 1.05rem; margin: 1.2rem 0 0.3rem; }
 #status { margin-left: auto; font-size: 0.85rem; color: var(--muted); }
 #status.error { color: var(--danger); }
+#theme-pick { align-self: center; margin-left: 0.6rem; padding: 0.2rem 0.4rem; font-size: 0.85rem; }
+.gbar #theme-pick { margin: 0 0 0 0.4rem; }
 a { color: var(--accent); }
 section { margin: 0.9rem 0; }
 label { display: block; margin: 0.6rem 0 0.25rem; color: var(--muted); font-size: 0.88rem; }
@@ -84,7 +89,7 @@ button.danger { color: var(--danger); border-color: var(--danger); }
 .mlb { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mhint { color: var(--muted); font-size: 0.8rem; display: inline-flex; }
 .msep { height: 1px; background: var(--line); margin: 0.25rem 0.2rem; }
-.shade { position: fixed; inset: 0; z-index: 60; background: #0008; display: flex; align-items: flex-start; justify-content: center; padding-top: 18vh; }
+.shade { position: fixed; inset: 0; z-index: 60; background: var(--scrim); display: flex; align-items: flex-start; justify-content: center; padding-top: 18vh; }
 .dialog { background: var(--raised); border: 1px solid var(--line2); border-radius: 10px; padding: 1rem 1.2rem; width: min(24rem, 92vw); box-shadow: var(--shadow); }
 .dialog h2 { margin: 0 0 0.6rem; }
 .dialog input { max-width: none; }
@@ -165,14 +170,14 @@ input.sheet-title { width: min(28rem, 55vw); max-width: none; background: var(--
 .c.probe { visibility: hidden; left: -9999px; top: 0; height: auto; }
 .selrect { background: var(--accent-soft); border: 1px solid var(--accent); pointer-events: none; }
 .cursor { border: 2px solid var(--accent); pointer-events: none; }
+.fillh { position: absolute; width: 8px; height: 8px; background: var(--accent); border: 1px solid var(--bg); cursor: crosshair; z-index: 2; }
+.dragbox { position: absolute; box-sizing: border-box; border: 2px dashed var(--accent); pointer-events: none; z-index: 2; }
+.dragbox.copy { border-style: dotted; background: var(--accent-soft); }
 .editor { display: none; position: absolute; border: 2px solid var(--accent); border-radius: 0; padding: 0 6px; margin: 0; font: inherit; font-size: calc(0.9rem * var(--z, 1)); min-width: 4rem; z-index: 2; background: var(--bg); color: var(--text); }
 .colhead, .rowhead, .corner { background: var(--head); z-index: 3; }
 .hzone { position: absolute; overflow: hidden; }
 .corner { left: 0; top: 0; width: calc(52px * var(--z, 1)); height: calc(24px * var(--z, 1)); background: var(--head); border-right: 1px solid var(--line2); border-bottom: 1px solid var(--line2); }
 .ch, .rh { position: absolute; font-size: calc(0.78rem * var(--z, 1)); color: var(--muted); text-align: center; line-height: calc(24px * var(--z, 1)); height: calc(24px * var(--z, 1)); background: var(--head); border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); user-select: none; }
-.fillh { position: absolute; width: 8px; height: 8px; background: var(--accent); border: 1px solid var(--bg); cursor: crosshair; z-index: 2; }
-.dragbox { position: absolute; box-sizing: border-box; border: 2px dashed var(--accent); pointer-events: none; z-index: 2; }
-.dragbox.copy { border-style: dotted; background: var(--accent-soft); }
 .unh { position: absolute; margin: 0; padding: 0 1px; font-size: 0.6rem; line-height: 1; background: var(--accent-soft); color: var(--accent); border: 0; border-radius: 3px; cursor: pointer; }
 .unh.l { left: 0; top: 5px; }
 .unh.t { left: 14px; top: 0; height: 9px; }
@@ -197,7 +202,7 @@ input.sheet-title { width: min(28rem, 55vw); max-width: none; background: var(--
 .toolbar .chev { width: 10px; height: 10px; opacity: 0.6; }
 .toolbar select.fs { width: 3.6rem; }
 .colorbtn { position: relative; padding-bottom: 0.45rem; }
-.cbar { position: absolute; left: 0.4rem; right: 0.4rem; bottom: 0.15rem; height: 3px; border-radius: 1px; background: #000; }
+.cbar { position: absolute; left: 0.4rem; right: 0.4rem; bottom: 0.15rem; height: 3px; border-radius: 1px; background: var(--text); }
 .cbar.big { position: static; display: inline-block; width: 1.6rem; height: 0.8rem; border: 1px solid var(--line2); vertical-align: middle; border-radius: 2px; }
 .panel { position: fixed; z-index: 55; padding: 0.5rem; background: var(--raised); border: 1px solid var(--line2); border-radius: 8px; box-shadow: var(--shadow); outline: none; }
 .swrow { display: flex; gap: 3px; margin-bottom: 3px; }

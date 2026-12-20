@@ -6,13 +6,11 @@
   --fe-p0: #e6eaec; --fe-p1: #f0c674; --fe-p2: #7dcfe8; --fe-p3: #f4a3c4;
   --fe-r0: #ff8f8f; --fe-r1: #7fd48b; --fe-r2: #e5c07b; --fe-r3: #c39bff; --fe-r4: #5ad1d8; --fe-r5: #ffa266; --fe-r6: #f58fc3; --fe-r7: #b9cc6a;
 }
-@media (prefers-color-scheme: light) {
-  :root {
-    --fe-fn: #1d4ed8; --fe-unknown: #b3261e; --fe-name: #7b2cbf; --fe-num: #9a3412; --fe-str: #166534; --fe-bool: #6d28d9;
-    --fe-op: #4f5b62; --fe-sep: #4f5b62; --fe-err: #b3261e;
-    --fe-p0: #1c2327; --fe-p1: #8a5a00; --fe-p2: #0b6b78; --fe-p3: #a3205f;
-    --fe-r0: #b4232a; --fe-r1: #176b2c; --fe-r2: #8a5a00; --fe-r3: #6d28d9; --fe-r4: #0b6b78; --fe-r5: #a8480a; --fe-r6: #a3205f; --fe-r7: #556b00;
-  }
+:root[data-theme="light"] {
+  --fe-fn: #1d4ed8; --fe-unknown: #b3261e; --fe-name: #7b2cbf; --fe-num: #9a3412; --fe-str: #166534; --fe-bool: #6d28d9;
+  --fe-op: #4f5b62; --fe-sep: #4f5b62; --fe-err: #b3261e;
+  --fe-p0: #1c2327; --fe-p1: #8a5a00; --fe-p2: #0b6b78; --fe-p3: #a3205f;
+  --fe-r0: #b4232a; --fe-r1: #176b2c; --fe-r2: #8a5a00; --fe-r3: #6d28d9; --fe-r4: #0b6b78; --fe-r5: #a8480a; --fe-r6: #a3205f; --fe-r7: #556b00;
 }
 
 .fbar { align-items: flex-start; }
@@ -28,7 +26,7 @@
 }
 .fe-mirror { color: var(--text); pointer-events: none; user-select: none; }
 .fe-ta { resize: none; background: transparent; color: transparent; caret-color: var(--text); outline: none; max-width: none; }
-.fe-ta::selection { background: #14b8a666; color: transparent; }
+.fe-ta::selection { background: color-mix(in srgb, var(--accent) 40%, transparent); color: transparent; }
 .fe-ta::placeholder { color: transparent; }
 .fe.open .fe-ta, .fe.open .fe-mirror { white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-gutter: stable; }
 .fe.open .fe-ta { overflow-y: auto; }
@@ -79,8 +77,7 @@
 
 /* ranges named in the formula, outlined in the grid in the colour they have in the bar */
 .refbox { position: absolute; pointer-events: none; box-sizing: border-box; border: 2px solid currentColor; z-index: 1; }
-.refbox.fe-r0 { background: #ff8f8f1f; } .refbox.fe-r1 { background: #7fd48b1f; } .refbox.fe-r2 { background: #e5c07b1f; } .refbox.fe-r3 { background: #c39bff1f; }
-.refbox.fe-r4 { background: #5ad1d81f; } .refbox.fe-r5 { background: #ffa2661f; } .refbox.fe-r6 { background: #f58fc31f; } .refbox.fe-r7 { background: #b9cc6a1f; }
+.refbox { background: color-mix(in srgb, currentColor 12%, transparent); }
 
 @media (forced-colors: active) {
   .fe-ta { color: CanvasText; }

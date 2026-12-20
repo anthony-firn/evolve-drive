@@ -99,7 +99,7 @@ export function openSheet(ctx) {
   let editing = null; // { r, c, orig }
   let refList = [], refBoxes = []; // ranges named in the formula being edited, and their outlines in the grid
   let syncTimer = null, frame = 0, alive = true;
-  let bdStyle = 'thin', bdColor = matchMedia('(prefers-color-scheme: dark)').matches ? '#cccccc' : '#000000'; // what the Borders panel applies
+  let bdStyle = 'thin', bdColor = document.documentElement.dataset.theme === 'light' ? '#000000' : '#cccccc'; // what the Borders panel applies
   let textColor = '#000000', fillColor = '#ffff00'; // last colours picked, shown under the toolbar icons
   let painting = null; // { json, sticky } while the paint format brush is armed
 
@@ -1784,10 +1784,15 @@ export function openSheet(ctx) {
     window.removeEventListener('resize', onResize);
     gridSize.disconnect();
     FB.destroy();
+    if (condBox) condBox.close();
+    if ($theme && themeHome) themeHome.append($theme);
     ctx.sync().catch(() => {});
   }
 
   // ---- start ----
+  // the theme switch (index.html, web/theme.js) sits at the right of this screen's header while it is open
+  const $theme = document.getElementById('theme-pick'), themeHome = $theme && $theme.parentNode;
+  if ($theme) root.querySelector('.gbar').append($theme);
   document.body.classList.add('wide');
   document.title = `${ctx.name} - Evolve Grid`;
   ctx.mount(root);
