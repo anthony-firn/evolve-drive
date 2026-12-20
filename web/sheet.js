@@ -4,6 +4,7 @@
 import { createFormulaBar, attachCompletion } from './formula-editor.js';
 import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, isComposing, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
 import { scriptsMenu } from './scripts.js';
+import { GRID_TYPE, htmlFromBlock, readClipboard } from './clipboard.js';
 
 const RH = 24; // standard row height
 const HW0 = 52; // row header width at 100%
@@ -55,9 +56,14 @@ const EXTRA_MENUS = [];
 export function registerMenu(def) { EXTRA_MENUS.push(def); }
 
 // Keyboard shortcuts shown in Help (the menus show theirs next to each item).
+// What was copied last on this page ({ text, block }): a menu paste (which can only read text and HTML) uses the block
+// when the clipboard still holds that text, so formulas and formats come along between spreadsheets too.
+let lastCopy = null;
+
 const SHORTCUTS = [
   ['Move and select', [['Move the cursor', 'Arrow keys'], ['Jump to the edge of the data', mod + 'Arrow'], ['Extend the selection', 'Shift+Arrow'], ['Select all', mod + 'A'], ['Page up / down', 'PageUp / PageDown']]],
-  ['Edit', [['Edit the cell', 'F2 or Enter'], ['Cancel an edit', 'Esc'], ['Undo / redo', mod + 'Z / ' + mod + 'Y'], ['Cut / copy / paste', mod + 'X / C / V'], ['Clear the cells', 'Delete'], ['Fill down / right', mod + 'D / ' + mod + 'R'], ['Find / find and replace', mod + 'F / ' + mod + 'H']]],
+  ['Edit', [['Edit the cell', 'F2 or Enter'], ['Cancel an edit', 'Esc'], ['Undo / redo', mod + 'Z / ' + mod + 'Y'], ['Cut / copy / paste (with formats)', mod + 'X / C / V'], ['Paste values only', mod + 'Shift+V'], ['Clear the cells', 'Delete'], ['Fill down / right', mod + 'D / ' + mod + 'R'], ['Find / find and replace', mod + 'F / ' + mod + 'H']]],
+  ['Drag', [['Move the selection', 'Drag its border'], ['Copy the selection', (mod === '⌘' ? 'Option' : 'Ctrl') + '+drag its border'], ['Fill a series or formulas', 'Drag the square at the corner'], ['Fill down beside the data', 'Double-click the square'], ['Move rows or columns', 'Select them, drag the header']]],
   ['Format', [['Bold / italic / underline', mod + 'B / I / U'], ['Strikethrough', mod + 'Shift+X'], ['Align left / centre / right', mod + 'Shift+L / E / R'], ['Clear formatting', mod + '\\']]],
   ['View', [['Zoom', mod + 'mouse wheel'], ['Context menu', 'Right-click or Shift+F10'], ['This list', mod + '/']]],
 ];
@@ -92,7 +98,6 @@ export function openSheet(ctx) {
   let anchor = { r: 0, c: 0 }, focus = { r: 0, c: 0 };
   let editing = null; // { r, c, orig }
   let refList = [], refBoxes = []; // ranges named in the formula being edited, and their outlines in the grid
-  let lastCopy = null; // { text, r, c } of the last copy made here
   let syncTimer = null, frame = 0, alive = true;
   let bdStyle = 'thin', bdColor = matchMedia('(prefers-color-scheme: dark)').matches ? '#cccccc' : '#000000'; // what the Borders panel applies
   let textColor = '#000000', fillColor = '#ffff00'; // last colours picked, shown under the toolbar icons
@@ -131,10 +136,13 @@ export function openSheet(ctx) {
   const $rowhead = h('div', { class: 'rowhead' }, $rhS, $rhF);
   const $cells = h('div', { class: 'cells' });
   const $selrect = h('div', { class: 'selrect' });
+  const $fillh = h('div', { class: 'fillh', title: 'Drag to fill, double-click to fill down', 'aria-hidden': 'true' });
+  const $ghost = h('div', { class: 'dragbox', 'aria-hidden': 'true' });
+  $ghost.style.display = 'none';
   const $active = h('div', { class: 'cursor' });
   const $fzv = h('div', { class: 'fzline v' }), $fzh = h('div', { class: 'fzline h' });
   const $fbtns = h('div', { class: 'fbtns' });
-  const $body = h('div', { class: 'gbody' }, $cells, $selrect, $active, $fzv, $fzh, $fbtns, $editor);
+  const $body = h('div', { class: 'gbody' }, $cells, $selrect, $active, $fzv, $fzh, $fbtns, $ghost, $fillh, $editor);
   const $corner = h('div', { class: 'corner' });
   const $vp = h('div', { id: 'vp', class: 'vp' }, $body, $colhead, $rowhead, $corner);
   const $spacer = h('div', { class: 'spacer' });
@@ -341,6 +349,9 @@ export function openSheet(ctx) {
     $cells.replaceChildren(zf);
     $chF.replaceChildren(chf[0]); $chS.replaceChildren(chf[1]); $rhF.replaceChildren(rhf[0]); $rhS.replaceChildren(rhf[1]);
     place($selrect, s.r0, s.c0, s.r1, s.c1);
+    const sg = rectOf(s.r0, s.c0, s.r1, s.c1);
+    $fillh.style.display = sg.W > 0 && sg.H > 0 && !editing ? '' : 'none';
+    $fillh.style.left = sg.L + sg.W - 4 + 'px'; $fillh.style.top = sg.T + sg.H - 4 + 'px';
     const fm = mergeOf(focus.r, focus.c);
     if (fm) place($active, fm[0], fm[1], fm[2], fm[3]); else place($active, focus.r, focus.c, focus.r, focus.c);
     drawFilterButtons([...fCols, ...sCols], [...fRows, ...sRows]);
@@ -382,10 +393,10 @@ export function openSheet(ctx) {
       for (const c of cols) {
         if (zm.length && covered(r, c)) continue;
         const v = at(r, c);
-        if (!v || (!v.d && !v.f && !v.p)) continue;
+        if (!v || (!v.d && !v.f && !v.p && !v.cf)) continue;
         const x = bx(c) - zx, y = by(r) - zy, w = offs[c + 1] - offs[c], hh = rowH(r);
         const p = v.p || {};
-        if (v.d || v.f || p.bg) {
+        if (v.d || v.f || p.bg || (v.cf && v.cf.bg)) {
           let sw = w;
           // text runs on into the empty cells beside it (left aligned, not wrapped or clipped), as in other spreadsheets
           if (v.k === 's' && v.d && (!p.wr || p.wr === 'o') && (!p.ha || p.ha === 'l') && v.d.length * 7.5 * Z * ((p.fs || DEFAULT_FS) / DEFAULT_FS) + 12 > w) {
@@ -393,7 +404,7 @@ export function openSheet(ctx) {
             for (let cc = c + 1; cc <= cmax && sw < need; cc++) {
               if (hidC.has(cc)) continue;
               const nv = at(r, cc);
-              if (!nv || nv.d || nv.f || nv.p || covered(r, cc)) break;
+              if (!nv || nv.d || nv.f || nv.p || nv.cf || covered(r, cc)) break;
               sw += offs[cc + 1] - offs[cc];
             }
           }
@@ -422,12 +433,13 @@ export function openSheet(ctx) {
 
   function cellEl(v, r, c, x, y, w, hh, opaque) {
     const p = v.p || {};
+    const cf = v.cf || {}; // conditional formatting: drawn over the cell's own formats, which stay as they are
     const e = document.createElement('div');
     let cls = 'c' + (v.k === 'n' ? ' num' : v.k === 'e' ? ' err' : v.k === 'b' ? ' bool' : '');
-    if (toggled(v.f, 'b')) cls += ' bold';
-    if (toggled(v.f, 'i')) cls += ' ital';
+    if (toggled(v.f, 'b') || cf.b) cls += ' bold';
+    if (toggled(v.f, 'i') || cf.i) cls += ' ital';
     if (p.u) cls += ' ul';
-    if (p.x) cls += ' st';
+    if (p.x || cf.x) cls += ' st';
     if (p.ha === 'l' || p.ha === 'c' || p.ha === 'r') cls += ' ha-' + p.ha;
     if (p.va === 't' || p.va === 'm' || p.va === 'b') cls += ' va-' + p.va;
     if (p.wr === 'w' || p.wr === 'c') cls += ' wr-' + p.wr;
@@ -438,8 +450,9 @@ export function openSheet(ctx) {
     t.textContent = v.d;
     e.append(t);
     setBox(e, x, y, w, hh);
-    if (isColor(p.fc)) e.style.color = p.fc;
-    if (isColor(p.bg)) e.style.background = p.bg;
+    const fc = isColor(cf.fc) ? cf.fc : p.fc, bg = isColor(cf.bg) ? cf.bg : p.bg;
+    if (isColor(fc)) e.style.color = fc;
+    if (isColor(bg)) e.style.background = bg;
     if (okSize(p.fs)) e.style.fontSize = (p.fs * 4) / 3 * Z + 'px';
     e.dataset.r = r; e.dataset.c = c;
     return e;
@@ -812,18 +825,49 @@ export function openSheet(ctx) {
 
   // ---- context menus (one component, menu.js) ----
   const plural = (n, w) => (n === 1 ? `1 ${w}` : `${n} ${w}s`);
-  async function copySel(cut) {
+  /** What a copy puts on the clipboard: the text (formulas as typed, as before), an HTML table with the formats for
+   *  other apps, and Grid's own block (formulas, values and formats) for a paste in Grid. */
+  function copyData() {
     const s = sel();
     const text = E().sheetCopy(id, tab, s.r0, s.c0, s.r1, s.c1);
-    try { await navigator.clipboard.writeText(text); } catch { say(`The browser blocked the clipboard here: press ${mod}${cut ? 'X' : 'C'} instead.`, true); return; }
-    lastCopy = { text, r: s.r0, c: s.c0 };
+    try {
+      const grid = E().sheetCopyBlock(id, tab, s.r0, s.c0, s.r1, s.c1), b = JSON.parse(grid);
+      return { text, grid, html: htmlFromBlock(b), block: { f: true, src: b.src, cells: b.cells } };
+    } catch (e) {
+      say(`Copied as text only: ${e.message || e}`, true);
+      return { text, grid: '', html: '', block: null };
+    }
+  }
+  async function copySel(cut) {
+    const d = copyData();
+    try {
+      if (typeof ClipboardItem === 'function' && navigator.clipboard.write) {
+        const item = { 'text/plain': new Blob([d.text], { type: 'text/plain' }) };
+        if (d.html) item['text/html'] = new Blob([d.html], { type: 'text/html' });
+        await navigator.clipboard.write([new ClipboardItem(item)]);
+      } else await navigator.clipboard.writeText(d.text);
+    } catch { say(`The browser blocked the clipboard here: press ${mod}${cut ? 'X' : 'C'} instead.`, true); return; }
+    lastCopy = { text: d.text, block: d.block };
     if (cut) clearSel();
     say(cut ? 'Cut.' : 'Copied.');
   }
-  async function pasteMenu() {
-    let text = '';
-    try { text = await navigator.clipboard.readText(); } catch { say(`The browser blocks reading the clipboard from a menu: press ${mod}V to paste.`, true); return; }
-    doPaste(text);
+  /** Paste from a menu: `mode` all, values or formats; `transpose` swaps rows and columns. */
+  async function pasteMenu(mode = 'all', transpose = false) {
+    let src = null;
+    try {
+      if (navigator.clipboard.read) {
+        src = {};
+        for (const item of await navigator.clipboard.read()) {
+          if (!src.html && item.types.includes('text/html')) src.html = await (await item.getType('text/html')).text();
+          if (!src.text && item.types.includes('text/plain')) src.text = await (await item.getType('text/plain')).text();
+        }
+      } else src = { text: await navigator.clipboard.readText() };
+    } catch {
+      // reading was refused: what was copied on this page can still be pasted
+      if (!lastCopy) { say(`The browser blocks reading the clipboard from a menu: press ${mod}V to paste${mode === 'values' ? ` (${mod}Shift+V for values only)` : ''}.`, true); return; }
+      src = { text: lastCopy.text };
+    }
+    pasteFrom(src, mode, transpose);
   }
   /** Width that fits the text of a column (the first 2000 rows), by measuring it in a canvas. */
   function fitWidth(c) {
@@ -853,7 +897,11 @@ export function openSheet(ctx) {
   const editItems = () => [
     { id: 'mi-cut', label: 'Cut', icon: 'cut', hint: mod + 'X', run: () => copySel(true) },
     { id: 'mi-copy', label: 'Copy', icon: 'copy', hint: mod + 'C', run: () => copySel(false) },
-    { id: 'mi-paste', label: 'Paste', icon: 'paste', hint: mod + 'V', run: pasteMenu }];
+    { id: 'mi-paste', label: 'Paste', icon: 'paste', hint: mod + 'V', run: () => pasteMenu() },
+    { id: 'mi-paste-special', label: 'Paste special', icon: 'paste', sub: [
+      { id: 'mi-paste-values', label: 'Paste values only', hint: mod + 'Shift+V', run: () => pasteMenu('values') },
+      { id: 'mi-paste-formats', label: 'Paste format only', run: () => pasteMenu('formats') },
+      { id: 'mi-paste-transposed', label: 'Paste transposed', run: () => pasteMenu('all', true) }] }];
   const clearItem = () => ({ id: 'mi-clear', label: 'Clear contents', icon: 'clear', hint: 'Del', run: clearSel });
   const tick = (on, label) => (on ? '✓ ' : '') + label;
   const numberItems = () => { const code = (cell(focus.r, focus.c).f.match(/\bf:(\w+)/) || [])[1] || ''; return FORMATS.map(([v, l]) => ({ id: 'mi-num-' + (v || 'auto'), label: tick(v === code, l), run: () => applyFormat('num:' + v) })); };
@@ -972,6 +1020,7 @@ export function openSheet(ctx) {
     '-',
     { id: 'mi-f-merge', label: 'Merge cells', icon: 'merge', sub: mergeItems() },
     { id: 'mi-f-borders', label: 'Borders...', icon: 'borders', run: () => bordersPanel(document.getElementById('menu-format') || document.getElementById('btn-borders')) },
+    { id: 'mi-f-cond', label: 'Conditional formatting...', icon: 'fillcolor', run: () => openCond() },
     '-', clearFmtItem()];
   const dataMenu = () => {
     const x = colName(focus.c);
@@ -1158,6 +1207,7 @@ export function openSheet(ctx) {
   let findBox = null;
   function openFind(withReplace) {
     if (findBox) { (withReplace ? findBox.r : findBox.q).focus(); (withReplace ? findBox.r : findBox.q).select(); return; }
+    if (condBox) condBox.close();
     closePanel(); closeMenu();
     const q = h('input', { type: 'text', id: 'find-q', 'aria-label': 'Find', autocomplete: 'off', spellcheck: 'false' });
     const r = h('input', { type: 'text', id: 'find-r', 'aria-label': 'Replace with', autocomplete: 'off', spellcheck: 'false' });
@@ -1236,6 +1286,111 @@ export function openSheet(ctx) {
     if (withReplace) r.focus();
   }
 
+  // ---- conditional formatting: rules per range, in order; the first that matches a cell formats it ----
+  // [kind, label, values it takes, placeholder]
+  const CF_KINDS = [['em', 'Is empty', 0], ['ne', 'Is not empty', 0], ['tc', 'Text contains', 1, 'text'], ['tb', 'Text starts with', 1, 'text'],
+    ['te', 'Text ends with', 1, 'text'], ['tq', 'Text is exactly', 1, 'text'], ['gt', 'Greater than', 1, 'number'], ['lt', 'Less than', 1, 'number'],
+    ['bt', 'Between', 2, 'number'], ['eq', 'Equal to', 1, 'number'], ['db', 'Date is before', 1, 'YYYY-MM-DD'], ['da', 'Date is after', 1, 'YYYY-MM-DD'],
+    ['fx', 'Custom formula is', 1, 'e.g. =$B1>0 (written for the top left cell)'], ['cs', 'Colour scale', 0]];
+  let condBox = null;
+  function openCond() {
+    if (condBox) { condBox.el.querySelector('button')?.focus(); return; }
+    if (findBox) findBox.close();
+    closePanel(); closeMenu();
+    if (editing) commit();
+    const el = h('div', { id: 'condbox', class: 'findbox condbox', role: 'dialog', 'aria-label': 'Conditional formatting' });
+    const close = () => { el.remove(); condBox = null; document.removeEventListener('keydown', onEsc, true); if (alive) $grid.focus(); };
+    // Esc closes an open colour palette first (it is registered later, so this runs first and sees it)
+    const onEsc = (ev) => { if (ev.key === 'Escape' && el.contains(document.activeElement) && !document.querySelector('.panel')) { ev.preventDefault(); ev.stopPropagation(); close(); } };
+    const head = (title) => h('div', { class: 'ttl' }, h('span', {}, title), h('button', { type: 'button', id: 'cf-close', class: 'iconbtn', title: 'Close (Esc)', 'aria-label': 'Close', onclick: close }, icon('close')));
+    const b = (idv, label, fn, extra = {}) => h('button', { type: 'button', id: idv, onclick: guard(fn), ...extra }, label);
+    const kindOf = (k) => CF_KINDS.find((x) => x[0] === k) || CF_KINDS[0];
+    const describe = (r) => { const k = kindOf(r.k); return k[0] === 'bt' ? `${k[1]} ${r.a} and ${r.b}` : k[2] ? `${k[1]} ${r.a}` : k[1]; };
+    const preview = (r) => {
+      const e = h('span', { class: 'cfprev', 'aria-hidden': 'true' }, r.k === 'cs' ? '' : 'Aa');
+      const cs = (r.cs || []).filter(isColor);
+      if (r.k === 'cs' && cs.length >= 2) e.style.backgroundImage = `linear-gradient(90deg, ${cs.join(', ')})`;
+      if (isColor(r.bg)) e.style.background = r.bg;
+      if (isColor(r.fc)) e.style.color = r.fc;
+      if (r.fb) e.style.fontWeight = '700';
+      if (r.fi) e.style.fontStyle = 'italic';
+      if (r.st) e.style.textDecoration = 'line-through';
+      return e;
+    };
+    const after = () => { changed(); showList(); };
+    function showList() {
+      const rules = JSON.parse(E().sheetCondRules(id, tab));
+      const list = rules.map((r, i) => h('div', { class: 'cfrule', 'data-id': r.id },
+        preview(r),
+        h('button', { type: 'button', class: 'cfdesc', title: 'Edit this rule', onclick: guard(() => showForm(r)) }, h('b', {}, r.range), ' ', describe(r), r.off ? ' (not shown: too many cells)' : ''),
+        h('button', { type: 'button', class: 'iconbtn', title: 'Move up', 'aria-label': 'Move up', disabled: i === 0, onclick: guard(() => { E().sheetCondMove(id, tab, r.id, true); after(); }) }, icon('up')),
+        h('button', { type: 'button', class: 'iconbtn', title: 'Move down', 'aria-label': 'Move down', disabled: i === rules.length - 1, onclick: guard(() => { E().sheetCondMove(id, tab, r.id, false); after(); }) }, icon('down')),
+        h('button', { type: 'button', class: 'iconbtn', title: 'Delete this rule', 'aria-label': 'Delete this rule', onclick: guard(() => { E().sheetCondDelete(id, tab, r.id); after(); }) }, icon('trash'))));
+      el.replaceChildren(head('Conditional formatting'),
+        rules.length ? h('div', { class: 'cflist' }, list) : h('p', { class: 'muted' }, 'No rules on this tab yet.'),
+        rules.length > 1 ? h('p', { class: 'muted small' }, 'The first rule that matches a cell formats it.') : '',
+        h('div', { class: 'row' }, b('cf-add', 'Add a rule', () => showForm(null), { class: 'primary' })));
+      el.querySelector('#cf-add').focus();
+    }
+    function showForm(r) {
+      const s = sel(), a1 = (rr, cc) => colName(cc) + (rr + 1);
+      const rule = r ? { ...r, cs: [...(r.cs || [])] } : { range: s.r0 === s.r1 && s.c0 === s.c1 ? a1(s.r0, s.c0) : `${a1(s.r0, s.c0)}:${a1(s.r1, s.c1)}`, k: 'gt', a: '', b: '', fc: '', bg: '#fce8b2', fb: false, fi: false, st: false, cs: [] };
+      if (rule.cs.length < 2) rule.cs = ['#ffffff', '#57bb8a'];
+      const input = (idv, label, value) => h('input', { type: 'text', id: idv, 'aria-label': label, value: value || '', autocomplete: 'off', spellcheck: 'false' });
+      const range = input('cf-range', 'Apply to range', rule.range);
+      const kind = h('select', { id: 'cf-kind', 'aria-label': 'Condition' }, CF_KINDS.map(([k, l]) => h('option', { value: k }, l)));
+      kind.value = rule.k;
+      const va = input('cf-a', 'Value', rule.a), vb = input('cf-b', 'Second value', rule.b);
+      const colour = (idv, label, reset, get, set) => {
+        const sw = h('span', { class: 'swatch' });
+        const paint = () => { sw.style.background = get() || ''; sw.classList.toggle('none', !get()); };
+        const btn2 = h('button', { type: 'button', id: idv, class: 'palbtn', onclick: guard(() => openPalette(btn2, { title: label, current: get(), resetLabel: reset, onPick: (c) => { set(c); paint(); } })) }, label + ' ', sw);
+        paint();
+        return btn2;
+      };
+      const flag = (idv, label, on) => { const c = h('input', { type: 'checkbox', id: idv }); c.checked = !!on; return [c, h('label', {}, c, label)]; };
+      const [fb, fbL] = flag('cf-bold', 'Bold', rule.fb), [fi, fiL] = flag('cf-italic', 'Italic', rule.fi), [st, stL] = flag('cf-strike', 'Strikethrough', rule.st);
+      const [mid, midL] = flag('cf-mid', 'Middle colour', rule.cs.length === 3);
+      const lo = rule.cs[0], md = rule.cs.length === 3 ? rule.cs[1] : '#ffd666', hi = rule.cs[rule.cs.length - 1];
+      const scale = { lo, md, hi };
+      const fmtRow = h('div', { class: 'row' }, colour('cf-fc', 'Text', 'Automatic', () => rule.fc, (c) => { rule.fc = c; }), colour('cf-bg', 'Fill', 'No fill', () => rule.bg, (c) => { rule.bg = c; }));
+      const flagRow = h('div', { class: 'row' }, fbL, fiL, stL);
+      const scaleRow = h('div', { class: 'row' }, colour('cf-lo', 'Lowest', 'White', () => scale.lo, (c) => { scale.lo = c || '#ffffff'; }),
+        colour('cf-md', 'Middle', 'Yellow', () => scale.md, (c) => { scale.md = c || '#ffd666'; }), colour('cf-hi', 'Highest', 'Green', () => scale.hi, (c) => { scale.hi = c || '#57bb8a'; }), midL);
+      const sync = () => {
+        const k = kindOf(kind.value);
+        va.hidden = k[2] < 1; vb.hidden = k[2] < 2;
+        va.placeholder = k[3] || ''; vb.placeholder = k[3] || '';
+        const cs = k[0] === 'cs';
+        fmtRow.hidden = cs; flagRow.hidden = cs; scaleRow.hidden = !cs;
+        scaleRow.querySelector('#cf-md').hidden = !mid.checked;
+      };
+      kind.onchange = sync; mid.onchange = sync;
+      const save = guard(() => {
+        const k = kindOf(kind.value);
+        const out = { id: r ? r.id : '', range: range.value.trim(), k: k[0] };
+        if (k[2] >= 1) out.a = va.value.trim();
+        if (k[2] >= 2) out.b = vb.value.trim();
+        if (k[0] === 'cs') out.cs = mid.checked ? [scale.lo, scale.md, scale.hi] : [scale.lo, scale.hi];
+        else Object.assign(out, { fc: rule.fc || null, bg: rule.bg || null, fb: fb.checked, fi: fi.checked, st: st.checked });
+        E().sheetCondSet(id, tab, JSON.stringify(out));
+        after();
+      });
+      for (const i of [range, va, vb]) i.onkeydown = (ev) => { if (!isComposing(ev) && ev.key === 'Enter') { ev.preventDefault(); save(); } };
+      el.replaceChildren(head(r ? 'Edit rule' : 'New rule'),
+        h('label', { class: 'cflab', for: 'cf-range' }, 'Apply to range'), h('div', { class: 'row' }, range),
+        h('label', { class: 'cflab', for: 'cf-kind' }, 'Format cells if'), h('div', { class: 'row' }, kind), h('div', { class: 'row' }, va, vb),
+        h('label', { class: 'cflab' }, 'Formatting'), fmtRow, flagRow, scaleRow,
+        h('div', { class: 'row' }, b('cf-save', 'Save', save, { class: 'primary' }), b('cf-cancel', 'Cancel', showList)));
+      sync();
+      range.focus(); range.select();
+    }
+    document.addEventListener('keydown', onEsc, true);
+    condBox = { el, close };
+    root.append(el);
+    showList();
+  }
+
   // ---- Share, shortcuts, about ----
   function copyLink() {
     const url = ctx.link();
@@ -1300,19 +1455,106 @@ export function openSheet(ctx) {
     return { r: clampR(idxAt(roff, Math.max(0, cy))), c: clampC(idxAt(offs, Math.max(0, cx))) };
   }
   let dragging = false;
+  // dragging the selection by its border moves it (Ctrl, Alt or Option: copies it); the square at its corner fills
+  let drag = null; // { kind: 'move' | 'fill', s, x0, y0, moved, to, ... }
+  /** Is the pointer on the selection's border (4 pixels either side)? */
+  function onBorder(ev) {
+    if (editing || painting || ev.shiftKey) return false;
+    const s = sel(), g = rectOf(s.r0, s.c0, s.r1, s.c1);
+    if (!(g.W > 0 && g.H > 0)) return false;
+    const b = $body.getBoundingClientRect(), x = ev.clientX - b.left, y = ev.clientY - b.top, k = 3;
+    if (x < g.L - k || x > g.L + g.W + k || y < g.T - k || y > g.T + g.H + k) return false;
+    return Math.abs(x - g.L) <= k || Math.abs(x - g.L - g.W) <= k || Math.abs(y - g.T) <= k || Math.abs(y - g.T - g.H) <= k;
+  }
+  const showGhost = (t, copy = false) => {
+    $ghost.classList.toggle('copy', copy);
+    if (t) place($ghost, t.r0, t.c0, t.r1, t.c1); else $ghost.style.display = 'none';
+  };
+  function dragMove(ev) {
+    if (!drag.moved && Math.hypot(ev.clientX - drag.x0, ev.clientY - drag.y0) < 4) return;
+    drag.moved = true;
+    const p = cellAt(ev), s = drag.s;
+    if (drag.kind === 'move') {
+      const hh = s.r1 - s.r0, w = s.c1 - s.c0;
+      const r0 = Math.max(0, Math.min(size.rows - 1 - hh, p.r - drag.gr)), c0 = Math.max(0, Math.min(size.cols - 1 - w, p.c - drag.gc));
+      drag.to = { r0, c0, r1: r0 + hh, c1: c0 + w };
+      drag.copy = ev.ctrlKey || ev.altKey || ev.metaKey;
+      showGhost(drag.to, drag.copy);
+      return;
+    }
+    // fill: the way the pointer is furthest outside the selection
+    const g = rectOf(s.r0, s.c0, s.r1, s.c1), b = $body.getBoundingClientRect(), x = ev.clientX - b.left, y = ev.clientY - b.top;
+    const out = [[y - g.T - g.H, 'down'], [g.T - y, 'up'], [x - g.L - g.W, 'right'], [g.L - x, 'left']].sort((a1, a2) => a2[0] - a1[0])[0];
+    const t = out[0] <= 0 ? null : { down: { ...s, r1: Math.max(s.r1, p.r) }, up: { ...s, r0: Math.min(s.r0, p.r) }, right: { ...s, c1: Math.max(s.c1, p.c) }, left: { ...s, c0: Math.min(s.c0, p.c) } }[out[1]];
+    drag.to = t && (t.r0 !== s.r0 || t.r1 !== s.r1 || t.c0 !== s.c0 || t.c1 !== s.c1) ? t : null;
+    showGhost(drag.to);
+  }
+  function dragEnd(ev) {
+    const d = drag;
+    drag = null;
+    showGhost(null);
+    const s = d.s, t = d.to;
+    if (!d.moved) { if (d.kind === 'move') { const p = cellAt(ev); select(p.r, p.c); } return; } // a click on the border selects as usual
+    if (!t) return;
+    if (d.kind === 'move') {
+      if (t.r0 === s.r0 && t.c0 === s.c0) return;
+      if (ev.ctrlKey || ev.altKey || ev.metaKey) {
+        const b = JSON.parse(E().sheetCopyBlock(id, tab, s.r0, s.c0, s.r1, s.c1));
+        E().sheetPasteBlock(id, tab, t.r0, t.c0, JSON.stringify({ f: true, src: b.src, cells: b.cells }), 'all', false);
+      } else E().sheetMoveBlock(id, tab, s.r0, s.c0, s.r1, s.c1, t.r0, t.c0);
+    } else E().sheetFillTo(id, tab, s.r0, s.c0, s.r1, s.c1, t.r0, t.c0, t.r1, t.c1);
+    anchor = { r: t.r0, c: t.c0 }; focus = { r: t.r1, c: t.c1 };
+    changed();
+  }
+  /** Double-click on the fill square: fill down as far as the data in the column beside it goes. */
+  function fillDownToData() {
+    if (editing) commit();
+    const s = sel();
+    let last = s.r1;
+    for (const c of [s.c0 - 1, s.c1 + 1]) {
+      if (c < 0 || c >= size.cols || last > s.r1) continue;
+      const below = JSON.parse(E().sheetView(id, tab, s.r1 + 1, Math.min(size.rows, s.r1 + 1 + 10000), c, c + 1));
+      let r = s.r1;
+      for (const line of below) { if (!line[0] || line[0].i === '') break; r++; }
+      last = r;
+    }
+    if (last === s.r1) { say('There is no data beside it to fill down to.'); return; }
+    E().sheetFillTo(id, tab, s.r0, s.c0, s.r1, s.c1, s.r0, s.c0, last, s.c1);
+    anchor = { r: s.r0, c: s.c0 }; focus = { r: last, c: s.c1 };
+    changed();
+  }
+  $fillh.addEventListener('mousedown', guard((ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault(); ev.stopPropagation();
+    if (editing) commit();
+    drag = { kind: 'fill', s: sel(), x0: ev.clientX, y0: ev.clientY, moved: false, to: null };
+    $grid.focus();
+  }));
+  $fillh.addEventListener('dblclick', guard((ev) => { ev.stopPropagation(); fillDownToData(); }));
   $body.addEventListener('mousedown', guard((ev) => {
-    if (ev.target === $editor) return;
+    if (ev.target === $editor || ev.target === $fillh) return;
     if (ev.button !== 0) return;
     ev.preventDefault();
     if (editing) commit();
     const p = cellAt(ev);
+    if (onBorder(ev)) {
+      const s = sel();
+      drag = { kind: 'move', s, x0: ev.clientX, y0: ev.clientY, moved: false, to: null, gr: Math.max(0, Math.min(p.r, s.r1) - s.r0), gc: Math.max(0, Math.min(p.c, s.c1) - s.c0) };
+      $grid.focus();
+      return;
+    }
     select(p.r, p.c, ev.shiftKey);
     $grid.focus();
     dragging = true;
   }));
-  $body.addEventListener('dblclick', guard((ev) => { if (ev.target !== $editor) beginEdit(null); }));
-  const onMove = guard((ev) => { if (dragging) { const p = cellAt(ev); if (p.r !== focus.r || p.c !== focus.c) select(p.r, p.c, true); } });
-  const onUp = guard(() => {
+  $body.addEventListener('mousemove', (ev) => { if (!drag && !dragging) $body.style.cursor = onBorder(ev) ? 'move' : ''; });
+  $body.addEventListener('dblclick', guard((ev) => { if (ev.target !== $editor && ev.target !== $fillh) beginEdit(null); }));
+  const onMove = guard((ev) => {
+    if (drag) { dragMove(ev); return; }
+    if (dragging) { const p = cellAt(ev); if (p.r !== focus.r || p.c !== focus.c) select(p.r, p.c, true); }
+  });
+  const onUp = guard((ev) => {
+    if (drag) { dragEnd(ev); return; }
     const was = dragging;
     dragging = false;
     if (was && painting) {
@@ -1333,6 +1575,8 @@ export function openSheet(ctx) {
     ev.preventDefault(); if (editing) commit();
     const r = Number(t.dataset.row);
     if (t.getBoundingClientRect().bottom - ev.clientY <= 4) { startRowResize(r, ev.clientY); return; }
+    const s = sel();
+    if (!ev.shiftKey && s.c0 === 0 && s.c1 === size.cols - 1 && r >= s.r0 && r <= s.r1) { startLineDrag('row', s.r0, s.r1, r, ev); return; }
     anchor = ev.shiftKey ? anchor : { r, c: 0 }; focus = { r, c: size.cols - 1 }; if (!ev.shiftKey) anchor = { r, c: 0 };
     $grid.focus(); render(); updateBar();
   }));
@@ -1342,6 +1586,8 @@ export function openSheet(ctx) {
     const c = Number(t.dataset.col);
     const rect = t.getBoundingClientRect();
     if (rect.right - ev.clientX <= 5) { startResize(c, ev.clientX); return; }
+    const s = sel();
+    if (!ev.shiftKey && s.r0 === 0 && s.r1 === size.rows - 1 && c >= s.c0 && c <= s.c1) { startLineDrag('col', s.c0, s.c1, c, ev); return; }
     if (!ev.shiftKey) anchor = { r: 0, c };
     focus = { r: size.rows - 1, c };
     $grid.focus(); render(); updateBar();
@@ -1363,6 +1609,41 @@ export function openSheet(ctx) {
     for (let i = 0; i < size.cols; i++) offs.push(offs[i] + (hidC.has(i) ? 0 : size.widths[i] * Z));
     for (let i = 0; i < size.rows; i++) roff.push(roff[i] + (hidR.has(i) ? 0 : (custom.get(i) ?? RH) * Z));
     FW = offs[size.fc]; FH = roff[size.fr];
+  }
+  /** Dragging the header of selected whole rows (or columns) moves them; a line shows where they go. A click without a
+   *  drag selects just the line under the pointer, as before. */
+  function startLineDrag(axis, a, b, at, ev0) {
+    const row = axis === 'row', n = b - a + 1, total = row ? size.rows : size.cols;
+    let gap = -1, moved = false;
+    const move = guard((ev) => {
+      if (!moved && Math.abs(row ? ev.clientY - ev0.clientY : ev.clientX - ev0.clientX) < 4) return;
+      moved = true;
+      const p = cellAt(ev), k = row ? p.r : p.c, box = $body.getBoundingClientRect();
+      const start = row ? by(k) : bx(k), len = row ? rowH(k) : offs[k + 1] - offs[k], pos = row ? ev.clientY - box.top : ev.clientX - box.left;
+      const g = pos - start > len / 2 ? k + 1 : k;
+      gap = g >= a && g <= b + 1 ? -1 : g;
+      if (gap < 0) { showGhost(null); return; }
+      const edgeAt = gap < total ? (row ? by(gap) : bx(gap)) : (row ? by(total - 1) + rowH(total - 1) : bx(total - 1) + offs[total] - offs[total - 1]);
+      $ghost.classList.remove('copy');
+      if (row) setBox($ghost, 0, edgeAt - 1, $body.clientWidth, 3); else setBox($ghost, edgeAt - 1, 0, 3, $body.clientHeight);
+      $ghost.style.display = '';
+    });
+    const up = guard(() => {
+      document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up);
+      showGhost(null);
+      if (!moved) {
+        if (row) { anchor = { r: at, c: 0 }; focus = { r: at, c: size.cols - 1 }; } else { anchor = { r: 0, c: at }; focus = { r: size.rows - 1, c: at }; }
+        $grid.focus(); render(); updateBar();
+        return;
+      }
+      if (gap < 0) return;
+      const dest = gap > b ? gap - n : gap;
+      E().sheetMoveLines(id, tab, axis, a, n, dest);
+      if (row) { anchor = { r: dest, c: 0 }; focus = { r: dest + n - 1, c: size.cols - 1 }; } else { anchor = { r: 0, c: dest }; focus = { r: size.rows - 1, c: dest + n - 1 }; }
+      changed();
+    });
+    $grid.focus();
+    document.addEventListener('mousemove', move); document.addEventListener('mouseup', up);
   }
   function startResize(c, startX) {
     const w0 = size.widths[c];
@@ -1416,12 +1697,13 @@ export function openSheet(ctx) {
     else if (e.key === 'Enter') { e.preventDefault(); if (e.shiftKey) move(-1, 0); else beginEdit(null); }
     else if (e.key === 'F2') { e.preventDefault(); beginEdit(null); }
     else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); clearSel(); }
-    else if (e.key === 'Escape') { lastCopy = null; if (painting) endPaint(); }
+    else if (e.key === 'Escape') { lastCopy = null; if (painting) endPaint(); if (drag) { drag = null; showGhost(null); } }
     else if (e.key === 'PageDown') { e.preventDefault(); select(focus.r + page, focus.c, e.shiftKey); }
     else if (e.key === 'PageUp') { e.preventDefault(); select(focus.r - page, focus.c, e.shiftKey); }
     else if (e.key === 'Home') { e.preventDefault(); select(mod ? 0 : focus.r, 0, e.shiftKey); }
     else if (e.key === 'End') { e.preventDefault(); select(mod ? size.rows - 1 : focus.r, size.cols - 1, e.shiftKey); }
     else if (mod && key === '/') { e.preventDefault(); shortcutsDialog(); }
+    else if (mod && e.shiftKey && key === 'v') { valuesUntil = performance.now() + 1500; } // the browser's paste follows
     else if (mod && e.shiftKey && key === 'x') { e.preventDefault(); applyFormat('toggle:s'); }
     else if (mod && e.shiftKey && key === 'l') { e.preventDefault(); applyFormat('set:ha:l'); }
     else if (mod && e.shiftKey && key === 'e') { e.preventDefault(); applyFormat('set:ha:c'); }
@@ -1438,30 +1720,38 @@ export function openSheet(ctx) {
     else if (!mod && !e.altKey && e.key.length === 1) { e.preventDefault(); beginEdit(e.key); }
   }));
 
-  // ---- clipboard (TSV) ----
+  // ---- clipboard: text, an HTML table with formats, and Grid's own block (web/clipboard.js) ----
   const mine = () => alive && root.isConnected && (document.activeElement === $grid);
+  let valuesUntil = 0; // set by Ctrl+Shift+V: the paste event that follows pastes values only
   const onCopy = guard((e, cut = false) => {
     if (!mine()) return;
-    const s = sel();
-    const text = E().sheetCopy(id, tab, s.r0, s.c0, s.r1, s.c1);
-    e.clipboardData.setData('text/plain', text);
+    const d = copyData();
+    e.clipboardData.setData('text/plain', d.text);
+    if (d.html) e.clipboardData.setData('text/html', d.html);
+    if (d.grid) e.clipboardData.setData(GRID_TYPE, d.grid);
     e.preventDefault();
-    lastCopy = { text, r: s.r0, c: s.c0 };
+    lastCopy = { text: d.text, block: d.block };
     if (cut) clearSel();
   });
   const onCut = (e) => onCopy(e, true);
   const onPaste = guard((e) => {
     if (!mine()) return;
-    const text = e.clipboardData.getData('text/plain');
-    if (!text) return;
+    const dt = e.clipboardData;
+    const src = { grid: dt.getData(GRID_TYPE), html: dt.getData('text/html'), text: dt.getData('text/plain') };
+    if (!src.grid && !src.html && !src.text) return;
     e.preventDefault();
-    doPaste(text);
+    const values = performance.now() < valuesUntil;
+    valuesUntil = 0;
+    pasteFrom(src, values ? 'values' : 'all');
   });
-  function doPaste(text) {
-    if (!text) return;
+  /** Pastes at the selection's top left: Grid's own block, else another app's HTML table, else text. One undo step. */
+  function pasteFrom(src, mode = 'all', transpose = false) {
+    if (editing) commit();
+    const block = readClipboard(src, lastCopy);
+    if (!block) return;
     const s = sel();
-    const from = lastCopy && lastCopy.text === text ? lastCopy : { r: -1, c: -1 };
-    const res = JSON.parse(E().sheetPaste(id, tab, s.r0, s.c0, text.replace(/\n$/, ''), from.r, from.c));
+    const res = JSON.parse(E().sheetPasteBlock(id, tab, s.r0, s.c0, JSON.stringify(block), mode, transpose));
+    if (!res.rows) return;
     anchor = { r: s.r0, c: s.c0 };
     focus = { r: s.r0 + Math.max(0, res.rows - 1), c: s.c0 + Math.max(0, res.cols - 1) };
     changed();
