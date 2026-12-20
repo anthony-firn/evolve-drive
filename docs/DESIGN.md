@@ -373,7 +373,11 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
   stays readable in the dark theme. Cut works as before (the cells are cleared at once; the paste is a copy).
 - **Move** (`move_block`): dragging a range moves its inputs and formats as cut and paste does: formulas anywhere (all
   tabs) that point into the moved range follow it, and formulas inside it keep pointing where they did, moved along
-  when they pointed into the range. What the move leaves behind is cleared. One commit.
+  when they pointed into the range. A range reference follows only when all of it is inside the moved block; one
+  that is partly inside keeps its shape (`=SUM(A1:A10)` stays when A1:A2 moves), as in other spreadsheets.
+  Conditional formatting rules whose range is all inside move with it (a custom formula's references follow like a
+  cell's). What the move leaves behind is cleared. Formulas that pointed at the destination keep pointing there and
+  read the moved cells (other spreadsheets show `#REF!`); merged areas do not move (a follow-up). One commit.
 - **Fill handle** (`fill_to`): extends the selection down, up, right or left. A column (or row) of numbers continues
   its straight-line trend (one number repeats), ISO dates continue by their step (one date: a day), text ending in a
   number counts on with the same prefix and width (`Item 09`, `Item 10`); anything else, formulas included, repeats

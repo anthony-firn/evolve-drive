@@ -135,6 +135,24 @@ pub(super) fn active<'a>(f: &'a TabFmt, t: &TabLayout) -> Vec<(&'a String, &'a R
     out
 }
 
+/// The rules whose range is all inside `from` (r0, c0, r1, c1), moved so that block's top left is `to`: (layout key,
+/// the rule with its new range) for `move_block`.
+pub(super) fn moved(f: &TabFmt, t: &TabLayout, from: (usize, usize, usize, usize), to: (usize, usize)) -> Vec<(String, Rule)> {
+    let (r0, c0, r1, c1) = from;
+    f.cf.iter()
+        .filter_map(|(id, r)| {
+            let a = area(r, t)?;
+            if a.0 < r0 || a.2 > r1 || a.1 < c0 || a.3 > c1 {
+                return None;
+            }
+            let row = |x: usize| t.rows.get(x - r0 + to.0);
+            let col = |x: usize| t.cols.get(x - c0 + to.1);
+            let rg = format!("{}.{}.{}.{}", row(a.0)?, col(a.1)?, row(a.2)?, col(a.3)?);
+            Some((format!("cf.{id}"), Rule { rg, ..r.clone() }))
+        })
+        .collect()
+}
+
 fn a1_range(a: (usize, usize, usize, usize)) -> String {
     let one = |r: usize, c: usize| format!("{}{}", col_name(c), r + 1);
     if (a.0, a.1) == (a.2, a.3) {

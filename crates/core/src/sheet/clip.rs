@@ -330,7 +330,10 @@ impl SheetDoc {
 
     /// Moves `r0..=r1 x c0..=c1` so its top left is (tr, tc), as cut and paste does: inputs and formats move, what the
     /// range leaves behind is cleared, the moved formulas keep pointing at the same cells, and formulas in every tab
-    /// that point into the range follow it. One undo step.
+    /// that point into the range follow it (a range only when all of it is inside; one that is partly inside keeps
+    /// its shape). Conditional formatting rules whose range is all inside move too. Formulas that pointed at the
+    /// destination keep pointing there and now read the moved cells (other spreadsheets show `#REF!`); merged areas
+    /// do not move. One undo step.
     #[allow(clippy::too_many_arguments)]
     pub fn move_block(&mut self, tab: &str, r0: usize, c0: usize, r1: usize, c1: usize, tr: usize, tc: usize) -> Result<()> {
         if r0 > r1 || c0 > c1 || (tr, tc) == (r0, c0) {
@@ -348,17 +351,29 @@ impl SheetDoc {
         let t = &lay.tabs[ix];
         let rmap: HashMap<&str, &str> = (0..nr).map(|i| (t.rows[r0 + i].as_str(), t.rows[tr + i].as_str())).collect();
         let cmap: HashMap<&str, &str> = (0..nc).map(|j| (t.cols[c0 + j].as_str(), t.cols[tc + j].as_str())).collect();
+        // a reference into the block follows it; a range follows only when all of it is inside (both corners), so
+        // SUM(A1:A10) keeps its shape when A1:A2 moves, as in other spreadsheets
         let follow = |s: &str, cell_tab: &str| -> Option<String> {
             let mut p = scan_id(s);
+            let target = |x: &Id| match x {
+                Id::Ref { tab: rt, row, col, .. } if rt.as_deref().unwrap_or(cell_tab) == tab => Some((*rmap.get(row.as_str())?, *cmap.get(col.as_str())?)),
+                _ => None,
+            };
             let mut hit = false;
-            for x in p.iter_mut() {
-                if let Id::Ref { tab: rt, row, col, .. } = x {
-                    if rt.as_deref().unwrap_or(cell_tab) == tab {
-                        if let (Some(nr), Some(nc)) = (rmap.get(row.as_str()), cmap.get(col.as_str())) {
+            let mut i = 0;
+            while i < p.len() {
+                let range = matches!(p.get(i + 1), Some(Id::Lit(l)) if l == ":") && matches!(p.get(i + 2), Some(Id::Ref { .. })) && matches!(p[i], Id::Ref { .. });
+                let ends = if range { vec![i, i + 2] } else { vec![i] };
+                let to: Vec<_> = ends.iter().map(|&k| target(&p[k])).collect();
+                if to.iter().all(Option::is_some) {
+                    for (&k, t) in ends.iter().zip(to) {
+                        let (nr, nc) = t.unwrap();
+                        if let Id::Ref { row, col, .. } = &mut p[k] {
                             (*row, *col, hit) = (nr.to_string(), nc.to_string(), true);
                         }
                     }
                 }
+                i += if range { 3 } else { 1 };
             }
             hit.then(|| id_text(&p))
         };
@@ -386,8 +401,15 @@ impl SheetDoc {
                 h.cells.insert(&k, v.as_str())?;
             }
         }
-        // the range: read it all first (the two areas may overlap), then clear what it leaves and write it
+        // conditional formatting whose range is all inside the block moves with it
         let h = tab_handles(&self.doc, tab)?;
+        for (k, mut rule) in cond::moved(&self.fmts[tab].1, t, (r0, c0, r1, c1), (tr, tc)) {
+            if rule.k == "fx" {
+                rule.a = follow(&rule.a, tab).unwrap_or(rule.a);
+            }
+            h.lp.insert(&k, rule.to_json().as_str())?;
+        }
+        // the range: read it all first (the two areas may overlap), then clear what it leaves and write it
         let key = |r: usize, c: usize| format!("{}.{}", t.rows[r], t.cols[c]);
         let has_fmt = |k: &str| self.fmts[tab].1.cells.contains_key(k);
         let block: Vec<(Option<String>, Option<CellP>)> = (0..nr * nc)
@@ -641,6 +663,22 @@ mod tests {
         let p = v.p.unwrap();
         assert_eq!((v.i.as_str(), v.f.as_str(), p.fc, p.bg.as_deref(), p.fs), ("ok", "b", None, Some("#00ff00"), None));
         assert_eq!(s.paste_block(&tab, 0, 0, r#"{"cells":[]}"#, "all", false).unwrap(), (0, 0));
+        // few cells with something in them, but rows x columns over the limit: refused in every mode, transposed too
+        let mut rows = vec![serde_json::json!([{"i": "x"}]); 99_000];
+        rows.push(serde_json::json!(vec![serde_json::json!({"i": "y"}); 701]));
+        let wide = serde_json::json!({ "cells": rows }).to_string();
+        for mode in ["all", "values", "formats"] {
+            for transpose in [false, true] {
+                assert!(s.paste_block(&tab, 0, 0, &wide, mode, transpose).is_err(), "{mode} {transpose}");
+            }
+        }
+        let tsv = serde_json::json!({ "tsv": format!("{}{}", "x\n".repeat(99_000), "y\t".repeat(700)) }).to_string();
+        for transpose in [false, true] {
+            assert!(s.paste_block(&tab, 0, 0, &tsv, "all", transpose).is_err());
+        }
+        let many = serde_json::json!({ "tsv": "z\n".repeat(100_001) }).to_string();
+        assert!(s.paste_block(&tab, 0, 0, &many, "all", false).is_err(), "text has the same limit");
+        assert_eq!(s.lay().tabs[0].rows.len(), 1000, "nothing refused grew the sheet");
     }
 
     #[test]
@@ -663,22 +701,6 @@ mod tests {
         s.set_cell(&tab, 1, 0, "=A1+1").unwrap();
         s.format_range(&tab, 0, 0, 0, 0, "toggle:b").unwrap();
         let other = s.add_tab("Other").unwrap();
-        // few cells with something in them, but rows x columns over the limit: refused in every mode, transposed too
-        let mut rows = vec![serde_json::json!([{"i": "x"}]); 99_000];
-        rows.push(serde_json::json!(vec![serde_json::json!({"i": "y"}); 701]));
-        let wide = serde_json::json!({ "cells": rows }).to_string();
-        for mode in ["all", "values", "formats"] {
-            for transpose in [false, true] {
-                assert!(s.paste_block(&tab, 0, 0, &wide, mode, transpose).is_err(), "{mode} {transpose}");
-            }
-        }
-        let tsv = serde_json::json!({ "tsv": format!("{}{}", "x\n".repeat(99_000), "y\t".repeat(700)) }).to_string();
-        for transpose in [false, true] {
-            assert!(s.paste_block(&tab, 0, 0, &tsv, "all", transpose).is_err());
-        }
-        let many = serde_json::json!({ "tsv": "z\n".repeat(100_001) }).to_string();
-        assert!(s.paste_block(&tab, 0, 0, &many, "all", false).is_err(), "text has the same limit");
-        assert_eq!(s.lay().tabs[0].rows.len(), 1000, "nothing refused grew the sheet");
         s.set_cell(&other, 0, 0, "=Sheet1!A1").unwrap();
         s.move_block(&tab, 0, 0, 1, 0, 3, 3).unwrap();
         assert_eq!(inp(&mut s, &tab, 0, 0), "");
@@ -695,6 +717,27 @@ mod tests {
         // overlapping areas: one row down
         s.move_block(&tab, 0, 0, 1, 0, 1, 0).unwrap();
         assert_eq!((inp(&mut s, &tab, 0, 0), inp(&mut s, &tab, 1, 0), inp(&mut s, &tab, 2, 0)), ("".into(), "5".into(), "=A2+1".into()));
+    }
+
+    #[test]
+    fn a_range_partly_inside_a_move_keeps_its_shape() {
+        let (mut s, tab) = sheet();
+        for r in 0..10 {
+            s.set_cell(&tab, r, 0, &(r + 1).to_string()).unwrap();
+        }
+        s.set_cell(&tab, 0, 2, "=SUM(A1:A10)").unwrap();
+        s.set_cell(&tab, 1, 2, "=SUM(A1:A2)+A2").unwrap();
+        s.cond_set(&tab, r##"{"range":"A1:A2","k":"fx","a":"=A1>1","bg":"#ff0000"}"##).unwrap();
+        s.cond_set(&tab, r##"{"range":"A1:A5","k":"gt","a":"0","fc":"#00ff00"}"##).unwrap();
+        s.move_block(&tab, 0, 0, 1, 0, 0, 4).unwrap();
+        assert_eq!(inp(&mut s, &tab, 0, 2), "=SUM(A1:A10)", "partly inside: unchanged, as in other spreadsheets");
+        assert_eq!(inp(&mut s, &tab, 1, 2), "=SUM(E1:E2)+E2", "all inside: follows");
+        assert_eq!(shown(&mut s, &tab, 0, 2), "52");
+        let rules = s.cond_rules(&tab).unwrap();
+        assert_eq!((rules[0].range.as_str(), rules[0].rule.a.as_str()), ("E1:E2", "=E1>1"), "a rule all inside moves, its formula too");
+        assert_eq!(rules[1].range, "A1:A5", "a rule only partly inside stays");
+        assert!(s.undo().unwrap());
+        assert_eq!(s.cond_rules(&tab).unwrap()[0].range, "A1:A2");
     }
 
     #[test]
