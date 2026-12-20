@@ -778,13 +778,21 @@ fn with_roots_off_the_paths_answer_as_any_unknown_path() {
         for method in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
             for path in [format!("/v1/roots/{r}"), format!("/v1/roots/{r}/claim"), "/v1/roots".into(), "/v1/roots/".into(), format!("/v1/roots/{r}/x")] {
                 let unknown = path.replace("/v1/roots", "/v1/rooty");
+                // each on a connection of its own (`raw` makes a new agent for every request)
                 let (a, b) = (n.req(method, &path, &headers, body.as_bytes()), n.req(method, &unknown, &headers, body.as_bytes()));
+                // Compared without Date and the hop-by-hop headers. Neither route reads the body: when it has not fully
+                // arrived as the answer is written, the HTTP server closes that connection (`connection: close`). That
+                // depends on how the client's writes arrive, per connection, never on the path.
+                let hop = |k: &str| ["date", "connection", "keep-alive"].iter().any(|x| k.eq_ignore_ascii_case(x));
                 let keep = |r: &Reply| {
-                    let mut h: Vec<(String, String)> = r.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("date")).map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+                    let mut h: Vec<(String, String)> = r.headers.iter().filter(|(k, _)| !hop(k)).map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
                     h.sort();
                     (r.status, r.body.clone(), h)
                 };
                 assert_eq!(keep(&a), keep(&b), "{method} {path} (app folder: {with_web})");
+                for r in [&a, &b] {
+                    assert!(r.header("connection").is_none_or(|v| v.eq_ignore_ascii_case("close")) && r.header("keep-alive").is_none(), "{method} {path}: {:?}", r.headers);
+                }
             }
         }
         assert!(!n.dir.path().join("roots").exists(), "nothing was written");
