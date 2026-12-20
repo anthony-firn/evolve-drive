@@ -172,7 +172,8 @@ const TAG_START = /<[a-zA-Z/!?]/g;
 /** Splits HTML into text and tags (calls on(kind, name, attrs | text)); never builds a document. Every search moves
  *  forward, so the time grows with the length only (a tag ends at its first '>'); `spend` counts the steps. */
 function tokenize(html, on, spend) {
-  const n = html.length, lower = html.toLowerCase(), lastGt = html.lastIndexOf('>');
+  // ASCII case folding only: toLowerCase() can change the length (U+0130), and positions found in `lower` are used in `html`
+  const n = html.length, lower = html.replace(/[A-Z]+/g, (m) => m.toLowerCase()), lastGt = html.lastIndexOf('>');
   let i = 0, skip = null, depth = 0;
   while (i < n) {
     spend();

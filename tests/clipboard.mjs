@@ -57,6 +57,10 @@ test('hostile HTML: only text and allowed formats come out', () => {
   // tags that never close, broken attributes, nested tables
   assert.deepEqual(cells('<table><tr><td title="unclosed>x</td></tr></table>'), [[{ i: 'x', p: {} }]], 'a tag ends at its first >');
   assert.deepEqual(cells('<table><tr><td>a<table><tr><td>inner</td></tr></table>b</td><td>c</td></tr></table>')[0].map((c) => c.i), ['a inner b', 'c']);
+  // characters whose lower case is longer (U+0130) must not shift where a script or style is found to end
+  const dotted = '\u0130'.repeat(40);
+  assert.deepEqual(cells(`<table><tr><td>${dotted}</td><td><script>var s="</td><td>INJECTED</td>";</SCRIPT>after</td><td>next</td></tr></table>`)[0].map((c) => c.i), [dotted, 'after', 'next']);
+  assert.deepEqual(cells(`<table><tr><td>${dotted}<STYLE>x{}</style>A</td><td>B</td><td>C</td></tr></table>`)[0].map((c) => c.i), [dotted + 'A', 'B', 'C']);
   assert.equal(tableFromHtml('<p>no table</p>'), null);
   assert.equal(tableFromHtml('just text'), null);
   assert.equal(tableFromHtml(42), null);
