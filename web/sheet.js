@@ -1801,6 +1801,7 @@ export function openSheet(ctx) {
     gridSize.disconnect();
     FB.destroy();
     if (condBox) condBox.close();
+    lastCopy = null;
     if ($theme && themeHome) themeHome.append($theme);
     ctx.sync().catch(() => {});
   }
