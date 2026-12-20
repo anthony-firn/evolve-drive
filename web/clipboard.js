@@ -88,7 +88,7 @@ export function readClipboard({ grid = '', html = '', text = '' } = {}, last = n
 
 // ---- paste: reading another app's HTML ----
 
-const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ', ndash: '–', mdash: '—', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', hellip: '…', euro: '€', pound: '£', yen: '¥', copy: '©', reg: '®', deg: '°', times: '×', divide: '÷', middot: '·' };
+const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ensp: ' ', emsp: ' ', thinsp: ' ', ndash: '\u2013', mdash: '\u2014', lsquo: '\u2018', rsquo: '\u2019', ldquo: '\u201c', rdquo: '\u201d', hellip: '\u2026', euro: '\u20ac', pound: '\u00a3', yen: '\u00a5', copy: '\u00a9', reg: '\u00ae', deg: '\u00b0', times: '\u00d7', divide: '\u00f7', middot: '\u00b7' };
 /** Character references to text (unknown names stay as written; no code point outside Unicode or a control). */
 export function decodeEntities(s) {
   return s.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});?/gi, (m, e) => {
@@ -115,12 +115,12 @@ export function parseColor(v) {
 
 /** A number format pattern (Excel's mso-number-format, Google Sheets' data attribute) as one of Grid's codes. */
 export function numberFormat(pattern) {
-  const p = String(pattern || '').replace(/\\0022/g, '"').replace(/\\(.)/g, '$1').replace(/"[^"]*"/g, (q) => (/[$€£¥]/.test(q) ? '$' : '')).trim();
+  const p = String(pattern || '').replace(/\\0022/g, '"').replace(/\\(.)/g, '$1').replace(/"[^"]*"/g, (q) => (/[$\u20ac\u00a3\u00a5]/.test(q) ? '$' : '')).trim();
   const lower = p.toLowerCase();
   if (!p || lower === 'general') return '';
   if (p === '@' || lower === 'text') return 'txt';
   if (p.includes('%') || lower === 'percent') return 'pct';
-  if (/[$€£¥]/.test(p) || lower === 'currency') return 'cur';
+  if (/[$\u20ac\u00a3\u00a5]/.test(p) || lower === 'currency') return 'cur';
   const date = /short date|long date|medium date/.test(lower) || /(^|[^a-z])(y+|d+)([^a-z]|$)/.test(lower) || /m+[/-]d+|d+[/-]m+/.test(lower);
   const time = /time/.test(lower) || /h+:m+|m+:s+/.test(lower);
   if (/^\[h+\]/.test(lower)) return 'dur';

@@ -63,7 +63,7 @@ let lastCopy = null;
 const SHORTCUTS = [
   ['Move and select', [['Move the cursor', 'Arrow keys'], ['Jump to the edge of the data', mod + 'Arrow'], ['Extend the selection', 'Shift+Arrow'], ['Select all', mod + 'A'], ['Page up / down', 'PageUp / PageDown']]],
   ['Edit', [['Edit the cell', 'F2 or Enter'], ['Cancel an edit', 'Esc'], ['Undo / redo', mod + 'Z / ' + mod + 'Y'], ['Cut / copy / paste (with formats)', mod + 'X / C / V'], ['Paste values only', mod + 'Shift+V'], ['Clear the cells', 'Delete'], ['Fill down / right', mod + 'D / ' + mod + 'R'], ['Find / find and replace', mod + 'F / ' + mod + 'H']]],
-  ['Drag', [['Move the selection', 'Drag its border'], ['Copy the selection', (mod === '⌘' ? 'Option' : 'Ctrl') + '+drag its border'], ['Fill a series or formulas', 'Drag the square at the corner'], ['Fill down beside the data', 'Double-click the square'], ['Move rows or columns', 'Select them, drag the header']]],
+  ['Drag', [['Move the selection', 'Drag its border'], ['Copy the selection', (mod === 'Ctrl+' ? 'Ctrl' : 'Option') + '+drag its border'], ['Fill a series or formulas', 'Drag the square at the corner'], ['Fill down beside the data', 'Double-click the square'], ['Move rows or columns', 'Select them, drag the header']]],
   ['Format', [['Bold / italic / underline', mod + 'B / I / U'], ['Strikethrough', mod + 'Shift+X'], ['Align left / centre / right', mod + 'Shift+L / E / R'], ['Clear formatting', mod + '\\']]],
   ['View', [['Zoom', mod + 'mouse wheel'], ['Context menu', 'Right-click or Shift+F10'], ['This list', mod + '/']]],
 ];
