@@ -13,7 +13,8 @@
 use super::data::MAX_TEXT_CHARS;
 use super::*;
 
-/// Most cells one rich copy, paste (tab separated text: `MAX_FORMAT_CELLS`), move or fill handles.
+/// Most cells one copy, paste, move or fill handles. A paste counts the whole area it writes (rows x columns, the same
+/// for every mode, for tab separated text and transposed), not only the cells that have something in them.
 pub const MAX_CLIP_CELLS: usize = 100_000;
 
 /// One pasted cell: input, the value to type instead (values only, or a formula that cannot be transposed), formats.
@@ -248,8 +249,8 @@ impl SheetDoc {
         let grid: Vec<Vec<Clip>> = match v.get("tsv").and_then(|t| t.as_str()) {
             Some(t) => {
                 let data = csv::parse(t.strip_suffix("\r\n").or_else(|| t.strip_suffix('\n')).unwrap_or(t), '\t');
-                if data.iter().map(|r| r.len().max(1)).sum::<usize>() > MAX_FORMAT_CELLS {
-                    return err("that is too much to paste at once (300,000 cells)");
+                if data.iter().map(|r| r.len().max(1)).sum::<usize>() > MAX_CLIP_CELLS {
+                    return err("that is too much to paste at once (100,000 cells)");
                 }
                 data.into_iter().map(|r| r.into_iter().map(|i| Clip { i, v: None, p: None }).collect()).collect()
             }
@@ -260,6 +261,9 @@ impl SheetDoc {
         let (h0, w0) = (grid.len(), grid.iter().map(|r| r.len()).max().unwrap_or(0));
         if h0 == 0 || w0 == 0 {
             return Ok((0, 0));
+        }
+        if h0.saturating_mul(w0) > MAX_CLIP_CELLS {
+            return err("that is too much to paste at once (100,000 cells: rows times columns)");
         }
         let (rows, cols) = if transpose { (w0, h0) } else { (h0, w0) };
         if r0 + rows > MAX_ROWS || c0 + cols > MAX_COLS {
@@ -659,6 +663,22 @@ mod tests {
         s.set_cell(&tab, 1, 0, "=A1+1").unwrap();
         s.format_range(&tab, 0, 0, 0, 0, "toggle:b").unwrap();
         let other = s.add_tab("Other").unwrap();
+        // few cells with something in them, but rows x columns over the limit: refused in every mode, transposed too
+        let mut rows = vec![serde_json::json!([{"i": "x"}]); 99_000];
+        rows.push(serde_json::json!(vec![serde_json::json!({"i": "y"}); 701]));
+        let wide = serde_json::json!({ "cells": rows }).to_string();
+        for mode in ["all", "values", "formats"] {
+            for transpose in [false, true] {
+                assert!(s.paste_block(&tab, 0, 0, &wide, mode, transpose).is_err(), "{mode} {transpose}");
+            }
+        }
+        let tsv = serde_json::json!({ "tsv": format!("{}{}", "x\n".repeat(99_000), "y\t".repeat(700)) }).to_string();
+        for transpose in [false, true] {
+            assert!(s.paste_block(&tab, 0, 0, &tsv, "all", transpose).is_err());
+        }
+        let many = serde_json::json!({ "tsv": "z\n".repeat(100_001) }).to_string();
+        assert!(s.paste_block(&tab, 0, 0, &many, "all", false).is_err(), "text has the same limit");
+        assert_eq!(s.lay().tabs[0].rows.len(), 1000, "nothing refused grew the sheet");
         s.set_cell(&other, 0, 0, "=Sheet1!A1").unwrap();
         s.move_block(&tab, 0, 0, 1, 0, 3, 3).unwrap();
         assert_eq!(inp(&mut s, &tab, 0, 0), "");

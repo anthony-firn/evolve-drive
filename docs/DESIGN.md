@@ -362,7 +362,8 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
   dates), format only, and transposed. **Transposed formulas**: a relative reference swaps its row and column offsets,
   so it points at the same cell of the transposed block (`=A1+1` to the right of A1 becomes `=A1+1` below it); an
   absolute one (`$A$1`) stays; a mixed one (`$A1`, `A$1`) has no exact transposed form, so that cell's value is
-  pasted instead. Each paste is one commit (one undo step); at most 100,000 cells and 50,000 characters per cell.
+  pasted instead. Each paste is one commit (one undo step); at most 100,000 cells counted as rows times columns (the
+  same for text, every mode and transposed) and 50,000 characters per cell.
   **Pasted HTML is untrusted**: it is never given to the browser's HTML parser (no `innerHTML`, no `DOMParser`, which
   the Trusted Types policy would refuse anyway); a small tokenizer in `web/clipboard.js` only splits text and tags,
   keeps the text of the first table's cells and an allowlist of formats (bold, italic, underline, strikethrough,
