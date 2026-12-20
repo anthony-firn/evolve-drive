@@ -8,7 +8,8 @@
 //!   read, never written again) and `colw` maps a column id to a width;
 //! - `fp_<tab>`: root map of the cell formats, one key per property, `"<row id>.<col id>.<prop>"` (see format.rs);
 //! - `lp_<tab>`: root map of the layout properties: `rh.<row id>` height, `hr.<row id>` and `hc.<col id>` hidden,
-//!   `mg.<id>` a merged area `"<row>.<col>.<row>.<col>"` (corner ids), `fr` and `fc` frozen counts, `gl` gridlines.
+//!   `mg.<id>` a merged area `"<row>.<col>.<row>.<col>"` (corner ids), `fr` and `fc` frozen counts, `gl` gridlines,
+//!   `cf.<id>` a conditional formatting rule (JSON, see cond.rs).
 //!   Root containers have fixed names, so two devices that both write the first format of a sheet never replace
 //!   each other's container. Documents of the first versions have neither map and open unchanged.
 //!
@@ -506,6 +507,35 @@ pub fn shift_formula(input: &str, dr: i64, dc: i64) -> String {
     a1_text(&p)
 }
 
+/// The formula of the cell at (`sr`, `sc`) pasted transposed at (`dr`, `dc`): a relative reference keeps pointing at
+/// the same cell of the transposed block (its row and column offsets swap), an absolute one stays. `None` if a
+/// reference is mixed (`$A1`, `A$1`): it has no exact transposed form, so the caller pastes the value instead.
+pub fn transpose_formula(input: &str, sr: usize, sc: usize, dr: usize, dc: usize) -> Option<String> {
+    if !input.starts_with('=') {
+        return Some(input.to_string());
+    }
+    let mut p = scan_a1(input);
+    for x in p.iter_mut() {
+        if let A1::Ref { row, col, rabs, cabs, .. } = x {
+            match (*rabs, *cabs) {
+                (true, true) => {}
+                (false, false) => {
+                    let nr = dr as i64 + (*col as i64 - sc as i64);
+                    let nc = dc as i64 + (*row as i64 - sr as i64);
+                    if !(0..1_048_576).contains(&nr) || !(0..16384).contains(&nc) {
+                        *x = A1::Lit("#REF!".into());
+                    } else {
+                        *row = nr as usize;
+                        *col = nc as usize;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(a1_text(&p))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Axis {
     Row,
@@ -593,6 +623,9 @@ pub struct CellView {
     /// the other formats, only those that are set
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p: Option<PView>,
+    /// what conditional formatting adds on top of the cell's own formats (see cond.rs)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cf: Option<CfView>,
 }
 
 /// The formats of a cell besides bold, italic and the number format code.
@@ -717,6 +750,8 @@ struct TabFmt {
     /// the filter: `[header row id, first column id, last column id]`, and its conditions by column id (see data.rs)
     filter: Option<[String; 3]>,
     fconds: Vec<(String, String)>,
+    /// conditional formatting rules by id, in their order (see cond.rs)
+    cf: Vec<(String, cond::Rule)>,
 }
 
 fn read_fmt(h: &TabH) -> TabFmt {
@@ -768,16 +803,26 @@ fn read_fmt(h: &TabH) -> TabFmt {
             (None, LoroValue::I64(n)) if k == "fr" => f.fr = (n.max(0) as usize).min(MAX_FREEZE_ROWS),
             (None, LoroValue::I64(n)) if k == "fc" => f.fc = (n.max(0) as usize).min(MAX_FREEZE_COLS),
             (None, LoroValue::Bool(b)) if k == "gl" => f.grid = b,
+            (Some(("cf", id)), LoroValue::String(s)) => {
+                if let Some(r) = cond::Rule::parse(id, &s) {
+                    f.cf.push((id.to_string(), r));
+                }
+            }
             _ => {}
         }
     });
+    cond::order(&mut f.cf);
     f
 }
 
 pub const MIN_ROW_H: f64 = 8.0;
 pub const MAX_ROW_H: f64 = 400.0;
 
+mod clip;
+mod cond;
 mod data;
+pub use clip::MAX_CLIP_CELLS;
+pub use cond::{CfView, RuleView, MAX_RULES, MAX_RULE_CELLS};
 pub use data::{FilterInfo, FindOpts, FindResult, Hit, ReplaceResult};
 
 /// A merged area in positions, inclusive.
@@ -825,6 +870,23 @@ fn resolve_merges(f: &TabFmt, t: &TabLayout) -> Vec<(String, Merge)> {
         }
     }
     out
+}
+
+/// The ends of an area along an axis when the lines `a..b` are deleted: an end inside moves to the nearest surviving
+/// line. `None` if neither end is deleted, `Some(None)` if nothing of the area is left, else the new (low, high) ends.
+#[allow(clippy::type_complexity)]
+fn surviving_ends(order: &[String], e0: (usize, &String), e1: (usize, &String), a: usize, b: usize) -> Option<Option<((usize, String), (usize, String))>> {
+    let ((lo, lo_id), (hi, hi_id)) = if e0.0 <= e1.0 { (e0, e1) } else { (e1, e0) };
+    let (lo_del, hi_del) = ((a..b).contains(&lo), (a..b).contains(&hi));
+    if !lo_del && !hi_del {
+        return None;
+    }
+    let new_lo = if lo_del { order.get(b).map(|x| (b, x.clone())) } else { Some((lo, lo_id.clone())) };
+    let new_hi = if hi_del { a.checked_sub(1).and_then(|x| order.get(x)).map(|x| (a - 1, x.clone())) } else { Some((hi, hi_id.clone())) };
+    Some(match (new_lo, new_hi) {
+        (Some(l), Some(h)) if l.0 <= h.0 => Some((l, h)),
+        _ => None,
+    })
 }
 
 fn list_ids(l: &LoroMovableList) -> Vec<String> {
@@ -956,6 +1018,9 @@ fn build_model(doc: &LoroDoc, lay: &Layouts, full: bool, formats: bool) -> Resul
             let _ = model.set_frozen_columns(s, f.fc as i32);
             let _ = model.set_show_grid_lines(s, f.grid);
         }
+        if formats {
+            cond::add_to_model(&mut model, si as u32, &f, t, lay);
+        }
     }
     if full {
         // the file's default font is the size a cell has when none is set
@@ -964,6 +1029,7 @@ fn build_model(doc: &LoroDoc, lay: &Layouts, full: bool, formats: bool) -> Resul
         }
     }
     model.evaluate();
+    cond::evaluate(&mut model);
     Ok((model, dropped))
 }
 
@@ -1302,6 +1368,7 @@ impl SheetDoc {
         let model = &self.calc.as_ref().unwrap().1;
         let fm = &self.fmts[tab].1;
         let t = &lay.tabs[ix];
+        let areas: Vec<_> = cond::active(fm, t).into_iter().map(|x| x.2).collect();
         let mut out = Vec::new();
         for r in r0..r1.min(t.rows.len()) {
             let mut line = Vec::new();
@@ -1319,7 +1386,8 @@ impl SheetDoc {
                 } else {
                     display(model, ix as u32, r as i32 + 1, c as i32 + 1, nf, dp)
                 };
-                line.push(CellView { d, i, f: p.map(|p| p.tokens()).unwrap_or_default(), k, p: p.and_then(PView::of) });
+                let cf = if areas.iter().any(|a| r >= a.0 && r <= a.2 && c >= a.1 && c <= a.3) { cond::overlay(model, ix as u32, r as i32 + 1, c as i32 + 1) } else { None };
+                line.push(CellView { d, i, f: p.map(|p| p.tokens()).unwrap_or_default(), k, p: p.and_then(PView::of), cf });
             }
             out.push(line);
         }
@@ -1382,12 +1450,32 @@ impl SheetDoc {
 
     /// Writes a block of inputs at (r0, c0). Empty text clears. One undo step.
     pub fn set_cells(&mut self, tab: &str, r0: usize, c0: usize, data: &[Vec<String>]) -> Result<()> {
+        let fresh = self.model_is_fresh();
+        let Some((ix, model_edits)) = self.write_cells(tab, r0, c0, data)? else { return Ok(()) };
+        self.commit_same_layout();
+        if let (true, Some(model_edits)) = (fresh, model_edits) {
+            let vv = self.vv();
+            if let Some((cv, model)) = self.calc.as_mut() {
+                for (r, c, input) in model_edits {
+                    let _ = model.set_user_input(ix as u32, r as i32 + 1, c as i32 + 1, input);
+                }
+                model.evaluate();
+                cond::evaluate(model);
+                *cv = vv;
+            }
+        }
+        Ok(())
+    }
+
+    /// The writes of `set_cells`, not committed. Returns the tab's index and, for a small block, the inputs to give the
+    /// model in place (`None`: it is rebuilt), or nothing if the block is empty.
+    #[allow(clippy::type_complexity)]
+    fn write_cells(&mut self, tab: &str, r0: usize, c0: usize, data: &[Vec<String>]) -> Result<Option<(usize, Option<Vec<(usize, usize, String)>>)>> {
         let width = data.iter().map(|r| r.len()).max().unwrap_or(0);
         if data.is_empty() || width == 0 {
-            return Ok(());
+            return Ok(None);
         }
         self.tab_ix(tab)?;
-        let fresh = self.model_is_fresh();
         // Grow to hold the block and every reference the formulas make.
         let mut need: HashMap<String, (usize, usize)> = HashMap::new();
         need.insert(tab.to_string(), (r0 + data.len(), c0 + width));
@@ -1434,18 +1522,7 @@ impl SheetDoc {
                 }
             }
         }
-        self.commit_same_layout();
-        if fresh && small {
-            let vv = self.vv();
-            if let Some((cv, model)) = self.calc.as_mut() {
-                for (r, c, input) in model_edits {
-                    let _ = model.set_user_input(ix as u32, r as i32 + 1, c as i32 + 1, input);
-                }
-                model.evaluate();
-                *cv = vv;
-            }
-        }
-        Ok(())
+        Ok(Some((ix, small.then_some(model_edits))))
     }
 
     pub fn set_cell(&mut self, tab: &str, row: usize, col: usize, text: &str) -> Result<()> {
@@ -2007,21 +2084,30 @@ impl SheetDoc {
             let other = if axis == Axis::Row { &t.col_ix } else { &t.row_ix };
             for (id, c) in &f.merges {
                 let (Some(&p0), Some(&p1), Some(&q0), Some(&q1)) = (index.get(&c[ia]), index.get(&c[ib]), other.get(&c[oa]), other.get(&c[ob])) else { continue };
-                let ((lo, lo_id), (hi, hi_id)) = if p0 <= p1 { ((p0, &c[ia]), (p1, &c[ib])) } else { ((p1, &c[ib]), (p0, &c[ia])) };
-                let (lo_del, hi_del) = ((a..b).contains(&lo), (a..b).contains(&hi));
-                if !lo_del && !hi_del {
-                    continue;
-                }
-                let new_lo = if lo_del { order.get(b).map(|x| (b, x.clone())) } else { Some((lo, lo_id.clone())) };
-                let new_hi = if hi_del { a.checked_sub(1).and_then(|x| order.get(x)).map(|x| (a - 1, x.clone())) } else { Some((hi, hi_id.clone())) };
                 let key = format!("mg.{id}");
-                match (new_lo, new_hi) {
-                    (Some((pl, il)), Some((ph, ih))) if pl <= ph && !(pl == ph && q0 == q1) => {
+                match surviving_ends(order, (p0, &c[ia]), (p1, &c[ib]), a, b) {
+                    None => {}
+                    Some(Some(((pl, il), (ph, ih)))) if !(pl == ph && q0 == q1) => {
                         let (o0, o1) = (&c[oa], &c[ob]);
                         let v = if axis == Axis::Row { format!("{il}.{o0}.{ih}.{o1}") } else { format!("{o0}.{il}.{o1}.{ih}") };
                         h.lp.insert(&key, v.as_str())?;
                     }
                     _ => h.lp.delete(&key)?,
+                }
+            }
+            // conditional formatting ranges shrink the same way
+            for (id, rule) in &f.cf {
+                let Some(c) = cond::corners(&rule.rg) else { continue };
+                let (Some(&p0), Some(&p1)) = (index.get(&c[ia]), index.get(&c[ib])) else { continue };
+                let key = format!("cf.{id}");
+                match surviving_ends(order, (p0, &c[ia]), (p1, &c[ib]), a, b) {
+                    None => {}
+                    Some(Some(((_, il), (_, ih)))) => {
+                        let (o0, o1) = (&c[oa], &c[ob]);
+                        let rg = if axis == Axis::Row { format!("{il}.{o0}.{ih}.{o1}") } else { format!("{o0}.{il}.{o1}.{ih}") };
+                        h.lp.insert(&key, (cond::Rule { rg, ..rule.clone() }).to_json().as_str())?;
+                    }
+                    Some(None) => h.lp.delete(&key)?,
                 }
             }
         }
