@@ -10,7 +10,8 @@
 // small tokenizer below, which only splits text and tags. It keeps the text of the first table's cells and an
 // allowlist of formats (bold, italic, underline, strikethrough, text and fill colours as exact #rrggbb, font size,
 // alignment, a few number formats); URLs, images, scripts, styles, other attributes and event handlers never leave
-// it. Sizes are capped (MAX_HTML_BYTES, MAX_CELLS) so a huge paste cannot freeze the tab. The core checks every
+// it. Sizes are capped (MAX_HTML_BYTES, MAX_CELLS) and so is the work (MAX_WORK steps, nesting, spans), so no paste
+// can freeze the tab for more than about a second. The core checks every
 // value again (crates/core/src/sheet/clip.rs).
 
 export const GRID_TYPE = 'application/x-evolve-grid';
@@ -19,6 +20,8 @@ export const MAX_GRID_BYTES = 32 * 1024 * 1024;
 export const MAX_CELLS = 100000;
 const MAX_CELL_CHARS = 50000;
 const MAX_SPAN = 1000;
+const MAX_DEPTH = 64; // nested inline elements whose formats count (deeper ones still give their text)
+const MAX_WORK = 3e6; // steps one paste may take (tags, attributes, text pieces, classes, covered cells): about a second
 
 // ---- copy ----
 
@@ -164,13 +167,15 @@ const TAG = /<([a-zA-Z][a-zA-Z0-9:-]*)/y;
 // inside a tag cut at its first '>': a quoted value runs to its quote or the end, so no attempt rescans the tag
 const ATTR = /[\s/]*([^\s"'/=]+)(?:\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|(\S+)))?/y;
 const CLOSE = /<\/([a-zA-Z][a-zA-Z0-9:-]*)[^>]*>/y;
+const TAG_START = /<[a-zA-Z/!?]/g;
 
 /** Splits HTML into text and tags (calls on(kind, name, attrs | text)); never builds a document. Every search moves
- *  forward, so the time grows with the length only (a tag ends at its first '>'). */
-function tokenize(html, on) {
+ *  forward, so the time grows with the length only (a tag ends at its first '>'); `spend` counts the steps. */
+function tokenize(html, on, spend) {
   const n = html.length, lower = html.toLowerCase(), lastGt = html.lastIndexOf('>');
   let i = 0, skip = null, depth = 0;
   while (i < n) {
+    spend();
     const lt = html.indexOf('<', i);
     if (lt < 0 || lt > lastGt) { if (!skip) on('text', html.slice(i)); break; }
     if (lt > i && !skip) on('text', html.slice(i, lt));
@@ -187,12 +192,20 @@ function tokenize(html, on) {
     }
     TAG.lastIndex = lt;
     m = TAG.exec(html);
-    if (!m) { if (!skip) on('text', '<'); i = lt + 1; continue; }
+    if (!m) {
+      // a '<' that starts no tag: text up to the next one that could
+      TAG_START.lastIndex = lt + 1;
+      const next = TAG_START.exec(html)?.index ?? n;
+      if (!skip) on('text', html.slice(lt, next));
+      i = next;
+      continue;
+    }
     const name = m[1].toLowerCase();
     const gt = html.indexOf('>', TAG.lastIndex);
     const inner = html.slice(TAG.lastIndex, gt);
     const attrs = {};
     for (let j = 0, k = 0; j < inner.length && k < 64; k++) {
+      spend();
       ATTR.lastIndex = j;
       const a = ATTR.exec(inner);
       if (!a || a[0].length === 0) break;
@@ -232,7 +245,7 @@ function classRules(css, into) {
 function rawNumber(attrs) {
   let v = attrs['x:num'] ?? attrs.sdval;
   if (v === undefined && attrs['data-sheets-value']) {
-    try { const j = JSON.parse(decodeEntities(attrs['data-sheets-value']).slice(0, 1000)); if (j && j['1'] === 3) v = j['3']; } catch { /* not a value */ }
+    try { const j = JSON.parse(decodeEntities(attrs['data-sheets-value'].slice(0, 4000)).slice(0, 1000)); if (j && j['1'] === 3) v = j['3']; } catch { /* not a value */ }
   }
   if (v === undefined || v === '') return null;
   const n = Number(v);
@@ -240,7 +253,7 @@ function rawNumber(attrs) {
 }
 function sheetsFormat(attrs) {
   if (!attrs['data-sheets-numberformat']) return '';
-  try { const j = JSON.parse(decodeEntities(attrs['data-sheets-numberformat']).slice(0, 1000)); return typeof j?.['2'] === 'string' ? numberFormat(j['2']) : ''; } catch { return ''; }
+  try { const j = JSON.parse(decodeEntities(attrs['data-sheets-numberformat'].slice(0, 4000)).slice(0, 1000)); return typeof j?.['2'] === 'string' ? numberFormat(j['2']) : ''; } catch { return ''; }
 }
 
 /** The first table of another app's HTML as a block for the core: { f: true, cells: [[{ i, p }]] }, or null if there
@@ -251,20 +264,28 @@ export function tableFromHtml(html) {
   if (html.length > MAX_HTML_BYTES) throw new Error('That is too much to paste with formats (4 MB of HTML): use Paste values only.');
   const classes = new Map();
   const rows = [];
-  let depth = 0, row = null, cell = null, count = 0, seen = false, done = false;
-  const spans = []; // per column: rows still covered by a cell above
-  let stack = []; // formats of open inline elements inside a cell
+  let depth = 0, row = null, cell = null, count = 0, seen = false, done = false, work = 0;
+  const spend = (n = 1) => { if ((work += n) > MAX_WORK) throw new Error('That is too complicated to paste with formats: use Paste values only.'); };
+  // columns still covered by a cell above (only those with a span), and the spans the current row starts
+  const live = new Map();
+  let born = [];
+  // the formats of the open inline elements in a cell, each merged with the ones around it: text takes the last
+  let stack = [{}], over = 0;
+  const pushFmt = (f) => { if (stack.length > MAX_DEPTH) over++; else stack.push(Object.assign({}, stack[stack.length - 1], f)); };
+  const popFmt = () => { if (over) over--; else if (stack.length > 1) stack.pop(); };
   const fmtOf = (name, attrs) => {
-    let f = { ...(INLINE[name] || {}) };
-    for (const c of String(attrs.class || '').split(/\s+/)) if (classes.has(c)) f = { ...f, ...classes.get(c) };
+    const f = { ...(INLINE[name] || {}) };
+    if (attrs.class && classes.size) for (const c of new Set(String(attrs.class).split(/\s+/))) { spend(); const x = classes.get(c); if (x) Object.assign(f, x); }
     if (name === 'font' && attrs.color) { const c = parseColor(attrs.color); if (c) f.fc = c; }
     if (attrs.bgcolor) { const c = parseColor(attrs.bgcolor); if (c) f.bg = c; }
     if (attrs.align) { const a = { left: 'l', center: 'c', right: 'r' }[attrs.align.toLowerCase()]; if (a) f.ha = a; }
-    if (attrs.style) f = { ...f, ...styleOf(decodeEntities(attrs.style)) };
+    if (attrs.style) Object.assign(f, styleOf(decodeEntities(attrs.style.slice(0, 8000))));
     return f;
   };
+  // cell text; `last` is its last character that is not a space ('' while it has none)
+  const addText = (t) => { cell.text += t; for (let k = t.length - 1; k >= 0; k--) if (t[k] !== ' ') { cell.last = t[k]; break; } };
   const pad = () => { row.push({ i: '' }); if (++count > MAX_CELLS) throw new Error('That is too much to paste at once (100,000 cells).'); };
-  const skipSpans = () => { while (spans[row.length] > 0) { spans[row.length]--; pad(); } };
+  const skipSpans = () => { while (live.has(row.length)) pad(); };
   const finishCell = () => {
     if (!cell) return;
     let text = cell.text.replace(/ {2,}/g, ' ').replace(/ *\n */g, '\n').trim();
@@ -277,16 +298,23 @@ export function tableFromHtml(html) {
     const nf = p.nf || cell.nf;
     if (nf) p.nf = nf;
     const { colspan, rowspan } = cell;
-    cell = null; stack = [];
+    cell = null; stack = [{}]; over = 0;
     row.push({ i: raw ?? text, p });
     if (++count > MAX_CELLS) throw new Error('That is too much to paste at once (100,000 cells).');
     for (let k = 1; k < colspan; k++) pad();
-    if (rowspan > 1) for (let k = 0; k < colspan; k++) spans[row.length - colspan + k] = rowspan - 1;
+    if (rowspan > 1) for (let k = row.length - colspan; k < row.length; k++) born.push([k, rowspan - 1]);
   };
   const finishRow = () => {
     finishCell();
     if (!row) return;
-    for (let k = row.length; k < spans.length; k++) if (spans[k] > 0) { spans[k]--; while (row.length <= k) pad(); }
+    // every live span covers a cell of this row (padding the row out to it), then has one row fewer to go
+    if (live.size) {
+      const ks = [...live.keys()].sort((a, b) => a - b);
+      spend(ks.length);
+      for (const k of ks) { while (row.length <= k) pad(); const left = live.get(k) - 1; if (left > 0) live.set(k, left); else live.delete(k); }
+    }
+    for (const [k, left] of born) live.set(k, left);
+    born = [];
     if (!row.length && ++count > MAX_CELLS) throw new Error('That is too much to paste at once (100,000 cells).');
     rows.push(row); row = null;
   };
@@ -296,41 +324,42 @@ export function tableFromHtml(html) {
     if (kind === 'text') {
       if (!cell) return;
       const t = decodeEntities(name).replace(/[ \t\r\n\f]+/g, ' ');
-      cell.text += t;
+      addText(t);
       if (/\S/.test(t)) {
-        const f = Object.assign({}, ...stack);
-        if (!cell.common) cell.common = f;
+        const f = stack[stack.length - 1];
+        if (!cell.common) cell.common = { ...f };
         else for (const k of Object.keys(cell.common)) if (cell.common[k] !== f[k]) delete cell.common[k];
       }
       return;
     }
     if (kind === 'open') {
-      if (name === 'table') { depth++; seen = true; if (depth > 1 && cell) cell.text += ' '; return; }
-      if (depth !== 1) { if (cell && (name === 'td' || name === 'th' || name === 'br')) cell.text += ' '; return; }
+      if (name === 'table') { depth++; seen = true; if (depth > 1 && cell) addText(' '); return; }
+      if (depth !== 1) { if (cell && (name === 'td' || name === 'th' || name === 'br')) addText(' '); return; }
       if (name === 'tr') { finishRow(); row = []; return; }
       if (name === 'td' || name === 'th') {
         if (!row) row = [];
         finishCell();
         skipSpans();
         const span = (v) => Math.max(1, Math.min(MAX_SPAN, parseInt(v, 10) || 1));
-        cell = { text: '', fmt: fmtOf(name, a), common: null, raw: rawNumber(a), nf: sheetsFormat(a), colspan: span(a.colspan), rowspan: span(a.rowspan) };
+        cell = { text: '', last: '', fmt: fmtOf(name, a), common: null, raw: rawNumber(a), nf: sheetsFormat(a), colspan: span(a.colspan), rowspan: span(a.rowspan) };
         if (name === 'th' && cell.fmt.b === undefined) cell.fmt.b = '1';
         return;
       }
       if (!cell) return;
-      if (name === 'br') { cell.text += '\n'; return; }
-      if ((name === 'p' || name === 'div' || name === 'li') && cell.text.trim() && !/\n *$/.test(cell.text)) cell.text += '\n';
-      if (name !== 'img' && name !== 'input' && name !== 'hr' && name !== 'wbr' && name !== 'meta' && name !== 'link') stack.push(fmtOf(name, a));
+      if (name === 'br') { addText('\n'); return; }
+      if ((name === 'p' || name === 'div' || name === 'li') && cell.last && cell.last !== '\n') addText('\n');
+      if (name !== 'img' && name !== 'input' && name !== 'hr' && name !== 'wbr' && name !== 'meta' && name !== 'link') pushFmt(fmtOf(name, a));
       return;
     }
     // close
-    if (name === 'table') { if (depth === 1) { finishRow(); done = true; } else if (cell) cell.text += ' '; depth = Math.max(0, depth - 1); return; }
+    if (name === 'table') { if (depth === 1) { finishRow(); done = true; } else if (cell) addText(' '); depth = Math.max(0, depth - 1); return; }
     if (depth !== 1) return;
     if (name === 'td' || name === 'th') { finishCell(); return; }
     if (name === 'tr') { finishRow(); return; }
-    if (cell && stack.length && name !== 'p' && name !== 'div' && name !== 'li') stack.pop();
-    else if (cell && (name === 'p' || name === 'div' || name === 'li')) { stack.pop(); if (!/\n *$/.test(cell.text)) cell.text += '\n'; }
-  });
+    if (!cell) return;
+    popFmt();
+    if ((name === 'p' || name === 'div' || name === 'li') && cell.last !== '\n') addText('\n');
+  }, spend);
   if (!done) finishRow();
   if (!seen || !rows.length || !rows.some((r) => r.length)) return null;
   return { f: true, cells: rows };

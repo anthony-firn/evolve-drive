@@ -72,6 +72,17 @@ test('sizes are capped and odd input stays fast', () => {
   for (const bad of ['<'.repeat(500000), '<a ' + '"'.repeat(500000), '<table><tr><td ' + 'a='.repeat(200000), '<table><tr><td>' + '&'.repeat(500000), '<style>' + '{'.repeat(200000), '<table><tr><td>' + '<b>'.repeat(100000)]) tableFromHtml(bad);
   assert.ok(Date.now() - t0 < 3000, `took ${Date.now() - t0} ms`);
   assert.equal(cells('<table><tr><td>' + 'y'.repeat(60000) + '</td></tr></table>')[0][0].i.length, 50000);
+  // each of these took seconds to minutes before: deep inline nesting, a span far right over many empty rows
+  const timed = (name, ms, fn) => { const t = performance.now(); try { fn(); } catch (e) { if (!/too much|too complicated/.test(e.message)) throw e; } const took = performance.now() - t; if (process.env.VERBOSE) console.log(name, took.toFixed(0), "ms"); assert.ok(took < ms, `${name}: ${took.toFixed(0)} ms`); };
+  timed('40,000 nested <b>', 500, () => assert.equal(cells('<table><tr><td>' + '<b>x'.repeat(40000))[0][0].i.length, 40000));
+  timed('nested <b> to 4 MB', 2000, () => tableFromHtml('<table><tr><td>' + '<b>x'.repeat(Math.floor((MAX_HTML_BYTES - 20) / 4))));
+  timed('a span at column 30,000 over 39,000 rows', 500, () => assert.equal(cells('<table><tr>' + '<td colspan=1000></td>'.repeat(30) + '<td rowspan=2>x</td></tr>' + '<tr>'.repeat(39000) + '</table>').length, 39001));
+  timed('many spans', 2000, () => tableFromHtml('<table>' + '<tr><td rowspan=1000 colspan=50>x</td></tr>'.repeat(5000) + '</table>'));
+  timed('4 MB of <', 2000, () => tableFromHtml('<table><tr><td>' + '<'.repeat(MAX_HTML_BYTES - 30) + '>'));
+  timed('a tag with 64 attributes, many times', 2000, () => tableFromHtml('<table><tr>' + ('<td ' + 'a '.repeat(64) + '>').repeat(30000)));
+  timed('4 MB of classes', 2000, () => tableFromHtml('<style>.a{font-weight:bold}</style><table><tr><td class="' + 'a '.repeat((MAX_HTML_BYTES - 100) / 2) + '">x</td></tr></table>'));
+  const deep = cells('<table><tr><td>' + '<i>'.repeat(100) + '<b>deep</b>' + '</i>'.repeat(100) + '</td></tr></table>')[0][0];
+  assert.deepEqual(deep, { i: 'deep', p: { i: '1' } }, 'formats past 64 nested elements are left out, the text is kept');
 });
 
 test('helpers', () => {
