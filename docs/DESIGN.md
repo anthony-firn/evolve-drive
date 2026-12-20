@@ -388,7 +388,8 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
 - **Conditional formatting** (`core/src/sheet/cond.rs`, Format > Conditional formatting...): rules per range, in
   order, stored in the layout map as `cf.<id>` (JSON with the range as row and column ids, so it follows inserts,
   deletes and moves, and shrinks or goes with deleted lines) and therefore synced and encrypted like everything else;
-  a file without rules is unchanged. Conditions: empty, not empty, text contains, starts with, ends with, is exactly,
+  a file without rules is unchanged. A rule's range is cut to the sheet's current size (a rule never adds rows or
+  columns). Conditions: empty, not empty, text contains, starts with, ends with, is exactly,
   number greater than, less than, between, equal to, date before, after, or a custom formula written for the range's
   top left cell (relative references move across the range). Format: text colour, fill, bold, italic,
   strikethrough, or a 2 or 3 colour scale. The first rule that matches a cell formats it. IronCalc evaluates the

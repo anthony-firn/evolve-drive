@@ -332,6 +332,16 @@ impl SheetDoc {
         }
         let x: RuleIn = serde_json::from_str(json).map_err(|_| Error("that rule is not valid".into()))?;
         let (r0, c0, r1, c1) = parse_a1_range(&x.range).ok_or_else(|| Error("enter the range as A1 or A1:B20".into()))?;
+        // the range is cut to the sheet as it is (a rule never adds rows or columns)
+        let (rows, cols) = {
+            let ix = self.tab_ix(tab)?;
+            let t = &self.lay().tabs[ix];
+            (t.rows.len(), t.cols.len())
+        };
+        if r0 >= rows || c0 >= cols {
+            return err("that range is outside the sheet");
+        }
+        let (r1, c1) = (r1.min(rows - 1), c1.min(cols - 1));
         if (r1 - r0 + 1).saturating_mul(c1 - c0 + 1) > MAX_RULE_CELLS {
             return err("a rule can cover at most 200,000 cells");
         }
@@ -351,8 +361,6 @@ impl SheetDoc {
         };
         let (fc, bg) = (color(x.fc)?, color(x.bg)?);
         let cs = x.cs.iter().map(|c| fmt::color(c.trim())).collect::<Option<Vec<_>>>().ok_or_else(|| Error("colours are written #rrggbb".into()))?;
-        self.grow(tab, r1 + 1, c1 + 1)?;
-        self.ensure_layout();
         let ix = self.tab_ix(tab)?;
         self.ensure_fmt(tab)?;
         let (id, json) = {
@@ -574,6 +582,15 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_never_grows_the_sheet() {
+        let (mut s, tab) = sheet();
+        rule(&mut s, &tab, serde_json::json!({"range": "A990:A99999", "k": "em", "bg": "#000000"}));
+        assert_eq!(s.cond_rules(&tab).unwrap()[0].range, "A990:A1000", "cut to the sheet");
+        assert!(s.cond_set(&tab, &serde_json::json!({"range": "A5000:B6000", "k": "em", "bg": "#000000"}).to_string()).is_err());
+        assert_eq!(s.lay().tabs[0].rows.len(), 1000);
+    }
+
+    #[test]
     fn deleting_rows_shrinks_a_rule_and_limits_hold() {
         let (mut s, tab) = sheet();
         rule(&mut s, &tab, serde_json::json!({"range": "B2:B6", "k": "em", "bg": "#000000"}));
@@ -592,6 +609,7 @@ mod tests {
             assert!(s.cond_set(&tab, &bad.to_string()).is_err(), "{bad}");
         }
         // over the evaluated-cell limit: stored, but left out and marked
+        s.ensure_size(&tab, 100_000, 26).unwrap();
         rule(&mut s, &tab, serde_json::json!({"range": "A1:A100000", "k": "em", "bg": "#000000"}));
         rule(&mut s, &tab, serde_json::json!({"range": "B1:B100000", "k": "em", "bg": "#000000"}));
         rule(&mut s, &tab, serde_json::json!({"range": "C1:C2", "k": "em", "bg": "#000000"}));
