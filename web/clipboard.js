@@ -25,6 +25,8 @@ const MAX_WORK = 3e6; // steps one paste may take (tags, attributes, text pieces
 
 // ---- copy ----
 
+/** o[k] only for o's own keys: names from pasted HTML ("constructor", "__proto__") never reach Object.prototype. */
+const own = (o, k) => (typeof k === 'string' && Object.hasOwn(o, k) ? o[k] : undefined);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const HEX = /^#[0-9a-f]{6}$/;
 const BORDER_CSS = { thin: '1px solid', medium: '2px solid', thick: '3px solid', dashed: '1px dashed', dotted: '1px dotted', double: '3px double' };
@@ -41,15 +43,15 @@ export function cssOf(p = {}) {
   if (HEX.test(p.fc || '')) css.push('color:' + p.fc);
   if (HEX.test(p.bg || '')) css.push('background-color:' + p.bg);
   if (/^\d{1,2}$/.test(p.fs || '')) css.push(`font-size:${p.fs}pt`);
-  const ha = { l: 'left', c: 'center', r: 'right' }[p.ha], va = { t: 'top', m: 'middle', b: 'bottom' }[p.va];
+  const ha = own({ l: 'left', c: 'center', r: 'right' }, p.ha), va = own({ t: 'top', m: 'middle', b: 'bottom' }, p.va);
   if (ha) css.push('text-align:' + ha);
   if (va) css.push('vertical-align:' + va);
   if (p.wr === 'w') css.push('white-space:pre-wrap');
-  const nf = NF_OUT[p.nf] || (/^x:[\w #0,.%()@*?$"+\-/:[\];\\]{1,64}$/.test(p.nf || '') ? p.nf.slice(2) : '');
+  const nf = own(NF_OUT, p.nf) || (/^x:[\w #0,.%()@*?$"+\-/:[\];\\]{1,64}$/.test(p.nf || '') ? p.nf.slice(2) : '');
   if (nf) css.push(`mso-number-format:'${nf.replace(/'/g, '')}'`);
   for (const [k, side] of [['bt', 'top'], ['br', 'right'], ['bb', 'bottom'], ['bl', 'left']]) {
     const [st, c] = String(p[k] || '').split(':');
-    if (BORDER_CSS[st] && HEX.test(c || '')) css.push(`border-${side}:${BORDER_CSS[st]} ${c}`);
+    if (own(BORDER_CSS, st) && HEX.test(c || '')) css.push(`border-${side}:${BORDER_CSS[st]} ${c}`);
   }
   return css.join(';');
 }
@@ -95,7 +97,7 @@ const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', ens
 /** Character references to text (unknown names stay as written; no code point outside Unicode or a control). */
 export function decodeEntities(s) {
   return s.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});?/gi, (m, e) => {
-    if (e[0] !== '#') return NAMED[e.toLowerCase()] ?? m;
+    if (e[0] !== '#') return own(NAMED, e.toLowerCase()) ?? m;
     const n = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
     if (!(n > 0 && n <= 0x10ffff) || (n >= 0xd800 && n <= 0xdfff) || (n < 32 && n !== 9 && n !== 10) || (n >= 0x7f && n < 0xa0)) return '';
     return String.fromCodePoint(n);
@@ -107,7 +109,7 @@ const BASIC = { black: '#000000', white: '#ffffff', red: '#ff0000', green: '#008
  *  transparent, ...) gives null. */
 export function parseColor(v) {
   const s = String(v || '').trim().toLowerCase();
-  if (BASIC[s]) return BASIC[s];
+  if (own(BASIC, s)) return BASIC[s];
   let m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(s);
   if (m) return '#' + (m[1].length === 3 ? [...m[1]].map((c) => c + c).join('') : m[1]);
   m = /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*(?:[,/]\s*([\d.]+%?)\s*)?\)$/.exec(s);
@@ -152,8 +154,8 @@ export function styleOf(css) {
     else if (prop === 'font-size') {
       const m = /^([\d.]+)(pt|px)$/.exec(lv);
       if (m) { const pt = Math.round(m[2] === 'px' ? parseFloat(m[1]) * 0.75 : parseFloat(m[1])); if (pt >= 6 && pt <= 96) out.fs = String(pt); }
-    } else if (prop === 'text-align') { const a = { left: 'l', start: 'l', center: 'c', right: 'r', end: 'r' }[lv]; if (a) out.ha = a; }
-    else if (prop === 'vertical-align') { const a = { top: 't', middle: 'm', bottom: 'b' }[lv]; if (a) out.va = a; }
+    } else if (prop === 'text-align') { const a = own({ left: 'l', start: 'l', center: 'c', right: 'r', end: 'r' }, lv); if (a) out.ha = a; }
+    else if (prop === 'vertical-align') { const a = own({ top: 't', middle: 'm', bottom: 'b' }, lv); if (a) out.va = a; }
     else if (prop === 'mso-number-format') { const nf = numberFormat(v.replace(/^['"]|['"]$/g, '')); if (nf) out.nf = nf; }
   }
   return out;
@@ -275,11 +277,11 @@ export function tableFromHtml(html) {
   const pushFmt = (f) => { if (stack.length > MAX_DEPTH) over++; else stack.push(Object.assign({}, stack[stack.length - 1], f)); };
   const popFmt = () => { if (over) over--; else if (stack.length > 1) stack.pop(); };
   const fmtOf = (name, attrs) => {
-    const f = { ...(INLINE[name] || {}) };
+    const f = { ...(own(INLINE, name) || {}) };
     if (attrs.class && classes.size) for (const c of new Set(String(attrs.class).split(/\s+/))) { spend(); const x = classes.get(c); if (x) Object.assign(f, x); }
     if (name === 'font' && attrs.color) { const c = parseColor(attrs.color); if (c) f.fc = c; }
     if (attrs.bgcolor) { const c = parseColor(attrs.bgcolor); if (c) f.bg = c; }
-    if (attrs.align) { const a = { left: 'l', center: 'c', right: 'r' }[attrs.align.toLowerCase()]; if (a) f.ha = a; }
+    if (attrs.align) { const a = own({ left: 'l', center: 'c', right: 'r' }, attrs.align.toLowerCase()); if (a) f.ha = a; }
     if (attrs.style) Object.assign(f, styleOf(decodeEntities(attrs.style.slice(0, 8000))));
     return f;
   };

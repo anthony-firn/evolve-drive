@@ -90,6 +90,13 @@ test('sizes are capped and odd input stays fast', () => {
 });
 
 test('helpers', () => {
+  for (const k of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(parseColor(k), null, k);
+    assert.deepEqual(styleOf(`color:${k};text-align:${k};vertical-align:${k}`), {}, k);
+    assert.equal(cssOf({ ha: k, va: k, nf: k, bt: `${k}:#000000` }), '', k);
+  }
+  assert.deepEqual(cells('<table><tr><td bgcolor="constructor" align="__proto__" style="color:toString"><constructor>x</constructor></td></tr></table>')[0][0], { i: 'x', p: {} });
+  assert.equal(decodeEntities('&valueof;&tostring;'), '&valueof;&tostring;');
   assert.equal(parseColor('#ABC'), '#aabbcc');
   assert.equal(parseColor('rgb(255, 0, 10)'), '#ff000a');
   assert.equal(parseColor('rgba(1,2,3,0.5)'), '#010203');
