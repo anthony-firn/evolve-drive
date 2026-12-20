@@ -1457,14 +1457,17 @@ export function openSheet(ctx) {
   let dragging = false;
   // dragging the selection by its border moves it (Ctrl, Alt or Option: copies it); the square at its corner fills
   let drag = null; // { kind: 'move' | 'fill', s, x0, y0, moved, to, ... }
-  /** Is the pointer on the selection's border (4 pixels either side)? */
+  /** Is the pointer on the inner edge of the selection (3 pixels inside it)? Never outside it, so a drag that starts in
+   *  a neighbouring cell always selects. */
   function onBorder(ev) {
     if (editing || painting || ev.shiftKey) return false;
     const s = sel(), g = rectOf(s.r0, s.c0, s.r1, s.c1);
     if (!(g.W > 0 && g.H > 0)) return false;
     const b = $body.getBoundingClientRect(), x = ev.clientX - b.left, y = ev.clientY - b.top, k = 3;
-    if (x < g.L - k || x > g.L + g.W + k || y < g.T - k || y > g.T + g.H + k) return false;
-    return Math.abs(x - g.L) <= k || Math.abs(x - g.L - g.W) <= k || Math.abs(y - g.T) <= k || Math.abs(y - g.T - g.H) <= k;
+    if (x < g.L || x >= g.L + g.W || y < g.T || y >= g.T + g.H) return false;
+    const p = cellAt(ev);
+    if (p.r < s.r0 || p.r > s.r1 || p.c < s.c0 || p.c > s.c1) return false;
+    return x - g.L < k || g.L + g.W - x <= k || y - g.T < k || g.T + g.H - y <= k;
   }
   const showGhost = (t, copy = false) => {
     $ghost.classList.toggle('copy', copy);

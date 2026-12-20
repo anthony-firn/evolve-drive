@@ -1276,6 +1276,12 @@ try {
     await put(A, 0, 1, '=A2+1');
     await waitCell(A, 0, 1, '7');
     await clickCell(A, 0, 0); await clickCell(A, 1, 0, { modifiers: SHIFT });
+    // just outside the border (in the cell beside it) a drag selects, it never moves the data
+    { const e = await A.eval(`(() => { const b = document.querySelector('.selrect').getBoundingClientRect(), r0 = document.querySelector('.rh[data-row="0"]').getBoundingClientRect(); return { x: b.right + 1, y: r0.top + r0.height / 2 }; })()`);
+      await A.mouse('mouseMoved', e.x, e.y); await A.mouse('mousePressed', e.x, e.y); await A.mouse('mouseMoved', e.x + 30, e.y + 30); await A.mouse('mouseReleased', e.x + 30, e.y + 30);
+      assert.equal(await cellText(A, 0, 0), '2', 'nothing moved');
+      assert.equal(await A.text('#cellname'), 'B2', 'it selected from the cell beside'); }
+    await clickCell(A, 0, 0); await clickCell(A, 1, 0, { modifiers: SHIFT });
     { const e = await A.eval(`(() => { const b = document.querySelector('.selrect').getBoundingClientRect(), r0 = document.querySelector('.rh[data-row="0"]').getBoundingClientRect(); return { x: b.right - 1, y: r0.top + r0.height / 2 }; })()`);
       const to = await xy(A, 3, 3);
       await A.mouse('mouseMoved', e.x, e.y); await A.mouse('mousePressed', e.x, e.y);
