@@ -548,7 +548,11 @@ mod tests {
         rule(&mut s, &tab, serde_json::json!({"range": "A1:A5", "k": "gt", "a": "5", "bg": "#ff0000"}));
         rule(&mut s, &tab, serde_json::json!({"range": "B1:B5", "k": "fx", "a": "=A1>1", "fc": "#00ff00"}));
         let bytes = s.export_xlsx().unwrap();
-        assert!(bytes.len() > 100);
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut z.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
+        assert!(xml.contains(r#"<conditionalFormatting sqref="A1:A5">"#) && xml.contains(r#"operator="greaterThan""#), "{xml}");
+        assert!(xml.contains("<formula>A1&gt;1</formula>") || xml.contains("<formula>A1>1</formula>"), "{xml}");
     }
 
     #[test]

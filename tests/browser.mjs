@@ -370,7 +370,7 @@ try {
   assert.equal(tsv, 'Item\tQty\tPrice\tTotal\nTea\t3\t4.5\t=B2*C2\n');
   await clickCell(A, 7, 0);
   await A.eval(`(() => { const dt = new DataTransfer(); dt.setData('text/plain', ${JSON.stringify(tsv)}); document.getElementById('grid').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
-  await waitCell(A, 8, 3, '13.5');
+  await waitCell(A, 8, 3, '$13.50'); // the currency format comes along with the paste
   await clickCell(A, 8, 3);
   assert.equal(await formulaBar(A), '=B9*C9', 'relative references move with a paste inside the app');
   // text from outside is pasted as is
@@ -1213,6 +1213,125 @@ try {
   await B.waitFor('document.querySelector("#list .sheet-link")', 'back to the drive list');
 
   console.log('browser test: spreadsheet ok (create, type, formulas, undo, selection, bold and formats, TSV copy and paste, insert and delete rows and columns, column width, tabs, CSV round trip, 10,000 rows, two devices)');
+
+  // ================= theme, copy and paste with formats, paste special, drag, fill handle, conditional formatting =================
+  { await A.click('#btn-back');
+    await A.waitFor('document.getElementById("btn-new")', 'A back at the drive list');
+    // the theme: a classic script in <head> sets it before the first paint; the choice is kept on this device
+    assert.ok(await A.eval(`(() => { const s = document.querySelector('head script[src="theme.js"]'); return !!s && !s.type && !s.defer && !s.async && s.compareDocumentPosition(document.querySelector('link[href="style.css"]')) === Node.DOCUMENT_POSITION_FOLLOWING; })()`), 'theme.js runs before the styles apply');
+    const bodyBg = () => A.eval('getComputedStyle(document.body).backgroundColor');
+    await setSelectValue(A, '#theme-pick', 'light');
+    assert.deepEqual([await A.eval('document.documentElement.dataset.theme'), await A.eval('localStorage.getItem("evd.theme")'), await bodyBg()], ['light', 'light', 'rgb(255, 255, 255)']);
+    await setSelectValue(A, '#theme-pick', 'dark');
+    assert.deepEqual([await A.eval('document.documentElement.dataset.theme'), await bodyBg()], ['dark', 'rgb(20, 24, 27)']);
+    await A.click('#btn-new'); await pick(A, 'mi-newsheet'); await askName(A, 'Drag Test');
+    await A.waitFor('document.getElementById("vp") && document.getElementById("sheet-title").textContent === "Drag Test"', 'drag test sheet');
+    assert.ok(await A.eval(`!!document.querySelector('.gbar #theme-pick')`), 'the theme switch sits at the right of the sheet header');
+    await setSelectValue(A, '#theme-pick', 'system');
+    assert.equal(await A.eval('localStorage.getItem("evd.theme")'), null);
+
+    const cls = (r, c, k) => A.eval(`!!document.querySelector('${cellSel(r, c)}')?.classList.contains('${k}')`);
+    const bgOf = (r, c) => A.eval(`document.querySelector('${cellSel(r, c)}')?.style.background || ''`);
+    const sendPaste = (data) => A.eval(`(() => { const dt = new DataTransfer(); for (const [k, v] of Object.entries(${JSON.stringify(data)})) dt.setData(k, v); document.getElementById('grid').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); })()`);
+    const sendCopy = () => A.eval(`(() => { const dt = new DataTransfer(); document.getElementById('grid').dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true })); return Object.fromEntries(dt.types.map((t) => [t, dt.getData(t)])); })()`);
+    await put(A, 0, 0, '2'); await put(A, 1, 0, '=A1*3');
+    await clickCell(A, 1, 0); await A.key('b', CTRL);
+    await clickCell(A, 0, 0); await clickCell(A, 1, 0, { modifiers: SHIFT });
+    // a copy writes the text (as before), an HTML table with the formats, and Grid's own block
+    const copied = await sendCopy();
+    assert.equal(copied['text/plain'], '2\n=A1*3\n');
+    assert.match(copied['text/html'], /<td>2<\/td><\/tr><tr><td style="font-weight:bold">6<\/td>/);
+    assert.ok(JSON.parse(copied['application/x-evolve-grid']).cells[1][0].i === '=A1*3');
+    await clickCell(A, 0, 2);
+    await sendPaste(copied);
+    await waitCell(A, 1, 2, '6');
+    assert.ok(await cls(1, 2, 'bold'), 'the paste carries the formats');
+    await clickCell(A, 1, 2); assert.equal(await formulaBar(A), '=C1*3', 'and moves relative references');
+    await A.key('z', CTRL);
+    await A.waitFor(`!document.querySelector('${cellSel(0, 2)}') && !document.querySelector('${cellSel(1, 2)}')`, 'the paste undone in one step');
+    // HTML from another app: text and allowed formats only; nothing in it runs
+    await clickCell(A, 7, 0);
+    await sendPaste({ 'text/html': '<table onmouseover="window.__pwned=1"><tr><td style="color:#ff0000;background:url(javascript:window.__pwned=1)">red<img src=x onerror="window.__pwned=1"></td><td><b>bold</b><script>window.__pwned=1</script></td></tr></table>', 'text/plain': 'red\tbold' });
+    await waitCell(A, 7, 1, 'bold');
+    assert.equal(await A.eval(`document.querySelector('${cellSel(7, 0)}').style.color`), 'rgb(255, 0, 0)');
+    assert.ok(await cls(7, 1, 'bold'));
+    assert.equal(await A.eval('typeof window.__pwned'), 'undefined');
+    // Ctrl+Shift+V: values only
+    await clickCell(A, 0, 4);
+    await A.key('v', CTRL | SHIFT);
+    await sendPaste(copied);
+    await waitCell(A, 1, 4, '6');
+    await clickCell(A, 1, 4); assert.equal(await formulaBar(A), '6', 'values only');
+    assert.ok(!(await cls(1, 4, 'bold')), 'without the formats');
+    // Paste transposed from the Edit menu (the browser refuses to read the clipboard: what was copied here is used)
+    await A.eval(`navigator.clipboard.read = () => Promise.reject(new Error('blocked'))`);
+    await clickCell(A, 0, 0); await clickCell(A, 1, 0, { modifiers: SHIFT }); await sendCopy();
+    await clickCell(A, 9, 0);
+    await menuPick(A, '#menu-edit', 'mi-paste-special', 'mi-paste-transposed');
+    await waitCell(A, 9, 1, '6');
+    await clickCell(A, 9, 1); assert.equal(await formulaBar(A), '=A10*3', 'a transposed formula keeps pointing at the same cell of the block');
+    await A.eval('delete navigator.clipboard.read');
+
+    // drag the selection by its border: it moves, and a formula pointing into it follows
+    await put(A, 0, 1, '=A2+1');
+    await waitCell(A, 0, 1, '7');
+    await clickCell(A, 0, 0); await clickCell(A, 1, 0, { modifiers: SHIFT });
+    { const e = await A.eval(`(() => { const b = document.querySelector('.selrect').getBoundingClientRect(), r0 = document.querySelector('.rh[data-row="0"]').getBoundingClientRect(); return { x: b.right - 1, y: r0.top + r0.height / 2 }; })()`);
+      const to = await xy(A, 3, 3);
+      await A.mouse('mouseMoved', e.x, e.y); await A.mouse('mousePressed', e.x, e.y);
+      await A.mouse('mouseMoved', (e.x + to.x) / 2, (e.y + to.y) / 2); await A.mouse('mouseMoved', to.x, to.y);
+      assert.ok(await A.eval(`document.querySelector('.dragbox').style.display !== 'none'`), 'an outline shows where it goes');
+      await A.mouse('mouseReleased', to.x, to.y); }
+    await waitCell(A, 4, 3, '6');
+    assert.equal(await cellText(A, 0, 0), '');
+    await clickCell(A, 4, 3); assert.equal(await formulaBar(A), '=D4*3');
+    await clickCell(A, 0, 1); assert.equal(await formulaBar(A), '=D5+1', 'the formula pointing at the moved cells follows them');
+    assert.equal(await cellText(A, 0, 1), '7');
+    await A.key('z', CTRL); await waitCell(A, 1, 0, '6');
+    await A.key('y', CTRL); await waitCell(A, 4, 3, '6');
+
+    // the fill handle continues a series, in one undo step; a double-click fills down beside the data
+    await put(A, 0, 6, '1'); await put(A, 1, 6, '3');
+    await clickCell(A, 0, 6); await clickCell(A, 1, 6, { modifiers: SHIFT });
+    { const f = await A.eval(`(() => { const b = document.querySelector('.fillh').getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+      const to = await xy(A, 4, 6);
+      await A.mouse('mouseMoved', f.x, f.y); await A.mouse('mousePressed', f.x, f.y);
+      await A.mouse('mouseMoved', f.x, (f.y + to.y) / 2); await A.mouse('mouseMoved', to.x, to.y); await A.mouse('mouseReleased', to.x, to.y); }
+    await waitCell(A, 4, 6, '9');
+    assert.deepEqual(await Promise.all([2, 3].map((r) => cellText(A, r, 6))), ['5', '7']);
+    await A.key('z', CTRL); await A.waitFor(`!document.querySelector('${cellSel(2, 6)}')`, 'the fill undone in one step');
+    await A.key('y', CTRL); await waitCell(A, 4, 6, '9');
+    await put(A, 0, 7, '=G1*2'); await clickCell(A, 0, 7);
+    await A.eval(`document.querySelector('.fillh').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    await waitCell(A, 4, 7, '18');
+
+    // rows move by dragging the header of selected rows; formulas follow
+    await A.clickAt(...Object.values(await A.eval(`(() => { const b = document.querySelector('.rh[data-row="0"]').getBoundingClientRect(); return { x: b.left + 10, y: b.top + b.height / 2 }; })()`)));
+    { const a = await A.eval(`(() => { const b = document.querySelector('.rh[data-row="0"]').getBoundingClientRect(); return { x: b.left + 10, y: b.top + b.height / 2 }; })()`);
+      const to = await A.eval(`(() => { const b = document.querySelector('.rh[data-row="2"]').getBoundingClientRect(); return { x: b.left + 10, y: b.bottom - 3 }; })()`);
+      await A.mouse('mouseMoved', a.x, a.y); await A.mouse('mousePressed', a.x, a.y);
+      await A.mouse('mouseMoved', a.x, to.y - 10); await A.mouse('mouseMoved', to.x, to.y); await A.mouse('mouseReleased', to.x, to.y); }
+    await waitCell(A, 2, 6, '1');
+    assert.deepEqual(await Promise.all([0, 1, 2].map((r) => cellText(A, r, 7))), ['6', '10', '2'], 'each row keeps its own formula');
+    await A.key('z', CTRL); await waitCell(A, 0, 6, '1');
+
+    // conditional formatting: a rule on G1:G5, drawn over the cells' own formats, follows the values
+    await menuPick(A, '#menu-format', 'mi-f-cond');
+    await A.waitFor('document.getElementById("cf-add")', 'the rules box');
+    await A.click('#cf-add');
+    await A.fill('#cf-range', 'G1:G5'); await setSelectValue(A, '#cf-kind', 'gt'); await A.fill('#cf-a', '4');
+    await A.click('#cf-save');
+    await A.waitFor(`document.querySelectorAll('#condbox .cfrule').length === 1`, 'the rule listed');
+    await A.waitFor(`document.querySelector('${cellSel(2, 6)}').style.background.includes('252, 232, 178')`, 'G3 (5) filled');
+    assert.equal(await bgOf(1, 6), '', 'G2 (3) not');
+    await A.click('#cf-close');
+    await put(A, 2, 6, '1');
+    await A.waitFor(`!document.querySelector('${cellSel(2, 6)}').style.background`, 'the fill goes when the value no longer matches');
+    await clickCell(A, 3, 6);
+    const own = await sendCopy();
+    assert.ok(!own['text/html'].includes('#fce8b2'), 'a copy carries the cell\'s own format, not the rule\'s');
+    console.log('browser test: theme switch, copy and paste with formats, values only, transposed, hostile HTML, drag to move, fill handle, row moves, conditional formatting ok');
+  }
 
   // ================= Scripts (Google Apps Script compatible, own wasm in a Web Worker) =================
   { await A.click('#btn-back');
