@@ -287,8 +287,11 @@ Plain DOM, no framework. The grid is virtualised: a spacer gives the scrollbars 
 rows, per column widths) and only the cells on screen exist in the page (a few hundred at any size). Mouse and
 keys: click, drag and shift-click selection, whole row or column by its header, drag a header border to resize;
 arrows, Ctrl+arrows, Tab, Enter, F2, Esc, Delete, Page Up and Down, Ctrl+A, Z, Y, B, I, D (fill down) and R (fill
-right). A formula bar edits the same cell as the in-cell editor. Copy and paste use the clipboard as tab separated
-text (cell inputs, so formulas travel; pasting something copied in the same page shifts relative references).
+right). A formula bar edits the same cell as the in-cell editor. Copy and paste carry formats by default (see Data
+tools); Ctrl+Shift+V pastes values only. Dragging the selection by its border moves it (Ctrl, Alt or Option: copies
+it), the square at its corner is the fill handle, and the header of selected whole rows or columns drags them to
+another place. A click on the border or a header without a drag selects as before; Esc cancels a drag; touch
+scrolling and the keyboard are unchanged.
 CSV export writes the computed values of the tab; CSV import creates a new tab. Edits are sent a moment after they
 are made and other devices' edits arrive with the 5 second sync poll.
 
@@ -305,7 +308,12 @@ they have real items), then the formatting toolbar and the formula bar. Menus ar
 return (`menubar` in `web/menu.js`). The page itself never scrolls on a sheet: header, menus, toolbar and formula
 bar are fixed, the grid is the only scrolling area and fills the window edge to edge, and the sheet tabs are the
 last row. Share has "Download a copy" (xlsx and CSV), "Your devices" (the Devices screen; in this-browser mode an
-explanation) and "Copy link". The link opens on your own devices (it needs an unlocked device of the same drive);
+explanation) and "Copy link". Right of Share is the theme switch (System, Light, Dark; the same select sits at
+the top right of the drive screens): a setting of this device (`localStorage` `evd.theme`, never synced), applied by
+`web/theme.js`, a classic script in `<head>` that sets `data-theme` on `<html>` before the first paint (no inline
+script or style, so the CSP stays strict). Every colour of the page is a CSS variable with a dark and a light value;
+colours people give cells stay as they chose them, while default text, grid lines and the app's own colours follow
+the theme. The link opens on your own devices (it needs an unlocked device of the same drive);
 link sharing with other people is not built.
 
 The address bar holds ids, never names (a hash route, so nothing reaches a server): `#/` the drive, `#/d/<folder id>`
@@ -344,6 +352,46 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
   anything if it would. Searching as you type stops at 100,000 cells or 4 MB of text and asks for Enter, which
   searches everything (the search runs on the page's thread).
 - **Zoom**: 50 to 200 percent, a setting of this device (`localStorage`, never synced).
+- **Copy and paste** (`core/src/sheet/clip.rs`, `web/clipboard.js`): a copy puts three things on the clipboard: tab
+  separated text (inputs, as before), an HTML table with each cell's formats (other spreadsheets and documents keep
+  bold, colours, alignment and number formats), and the block as JSON under `application/x-evolve-grid`, so a paste
+  in Grid keeps formulas, formats and relative references exactly. A paste uses that block, else (from a menu, which
+  can only read text and HTML) the last copy made on the page if the clipboard still holds its text, else another
+  app's HTML table, else the text. Paste special (Edit menu and the cell menu): values only (typed values; text that
+  would read as a number or formula stays text; the target keeps its formats except a date format, so dates stay
+  dates), format only, and transposed. **Transposed formulas**: a relative reference swaps its row and column offsets,
+  so it points at the same cell of the transposed block (`=A1+1` to the right of A1 becomes `=A1+1` below it); an
+  absolute one (`$A$1`) stays; a mixed one (`$A1`, `A$1`) has no exact transposed form, so that cell's value is
+  pasted instead. Each paste is one commit (one undo step); at most 100,000 cells and 50,000 characters per cell.
+  **Pasted HTML is untrusted**: it is never given to the browser's HTML parser (no `innerHTML`, no `DOMParser`, which
+  the Trusted Types policy would refuse anyway); a small tokenizer in `web/clipboard.js` only splits text and tags,
+  keeps the text of the first table's cells and an allowlist of formats (bold, italic, underline, strikethrough,
+  `#rrggbb` text and fill colours, font size, alignment, number format), and drops everything else (URLs, images,
+  scripts, styles other than class rules, attributes, event handlers). It stops at 4 MB of HTML and 100,000 cells,
+  and the core checks every value again. A white fill, and black text on no fill, count as automatic so pasted text
+  stays readable in the dark theme. Cut works as before (the cells are cleared at once; the paste is a copy).
+- **Move** (`move_block`): dragging a range moves its inputs and formats as cut and paste does: formulas anywhere (all
+  tabs) that point into the moved range follow it, and formulas inside it keep pointing where they did, moved along
+  when they pointed into the range. What the move leaves behind is cleared. One commit.
+- **Fill handle** (`fill_to`): extends the selection down, up, right or left. A column (or row) of numbers continues
+  its straight-line trend (one number repeats), ISO dates continue by their step (one date: a day), text ending in a
+  number counts on with the same prefix and width (`Item 09`, `Item 10`); anything else, formulas included, repeats
+  the block, and formulas shift as when pasted. Formats repeat. Double-clicking the handle fills down as far as the
+  data in the column beside it goes. One commit.
+- **Moving rows and columns** (`move_lines`): moves the ids in the movable list, so formulas, formats, merges and
+  rules follow their cells. One commit.
+- **Conditional formatting** (`core/src/sheet/cond.rs`, Format > Conditional formatting...): rules per range, in
+  order, stored in the layout map as `cf.<id>` (JSON with the range as row and column ids, so it follows inserts,
+  deletes and moves, and shrinks or goes with deleted lines) and therefore synced and encrypted like everything else;
+  a file without rules is unchanged. Conditions: empty, not empty, text contains, starts with, ends with, is exactly,
+  number greater than, less than, between, equal to, date before, after, or a custom formula written for the range's
+  top left cell (relative references move across the range). Format: text colour, fill, bold, italic,
+  strikethrough, or a 2 or 3 colour scale. The first rule that matches a cell formats it. IronCalc evaluates the
+  rules once per recalculation (with the values, so results follow edits) and the screen reads the result per
+  visible cell as an overlay; the cell's own formats are never changed, and a copy carries them, not the rule's.
+  Rules are checked when read (kind, `#rrggbb` colours, 4 KB per rule, 1,000 characters per value, the formula must
+  parse) and anything else from another device is ignored. Limits: 100 rules per tab and 200,000 evaluated cells per
+  tab (a rule past that is kept but not shown, and the panel says so). xlsx export includes the rules.
 
 ### Limits (phase 2)
 
@@ -357,7 +405,7 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
 - Functions: whatever IronCalc implements (it covers most common Google Sheets functions; not all, and no
   `QUERY`, `IMPORTRANGE`, `ARRAYFORMULA` and similar). Number formats are the eleven in the toolbar's list besides
   Automatic (number, integer, percent, currency, accounting, scientific, date, time, date time, duration, plain text).
-  No charts, data validation or conditional formats.
+  No charts or data validation; conditional formatting has the conditions above (no data bars or icon sets).
 - Sizes: up to 100,000 rows and 702 columns (A to ZZ) per tab. A new tab has 1,000 rows and 26 columns; arrow-down
   at the end, a reference to a farther cell, a paste or an import make it grow.
 - Everything is held in memory in the page (all sheets of the account are applied at start, as the tree is).

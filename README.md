@@ -24,6 +24,24 @@ crates/mcp    evolve-drive-mcp: lets an AI assistant use your drive and spreadsh
 web/          static pages, no framework: app.js (drive), sheet.js (Evolve Grid spreadsheet screen)
 ```
 
+## Evolve Grid at a glance
+
+Formulas (IronCalc), formats (bold, italic, underline, strikethrough, colours, font size, alignment, wrapping,
+borders, merged cells, number formats), freeze, hide, sort, filter, find and replace, CSV and xlsx import and export,
+scripts, and edits merged between your devices. Also:
+
+- **Copy and paste with formats** by default, inside Grid and with other spreadsheets and documents (pasted HTML is
+  read as text plus a short list of formats, never run). **Paste special** in the Edit and cell menus: values only
+  (Ctrl/Cmd+Shift+V), format only, transposed.
+- **Drag**: drag the selection's border to move it (Ctrl or Alt/Option to copy); drag the square at its corner to fill
+  a series or formulas (double-click it to fill down beside the data); select whole rows or columns and drag their
+  header to move them. Formulas that point at moved cells follow them.
+- **Conditional formatting** (Format menu): rules per range, in order, for empty, text, number, date or custom
+  formula conditions, with text colour, fill, bold, italic, strikethrough or a colour scale.
+- **Theme**: System, Light or Dark at the top right, kept per device.
+
+Help > Keyboard shortcuts (Ctrl/Cmd+/) lists every shortcut.
+
 ## Run your own node
 
 The node is one small program. It stores ciphertext for one person (one account by default) and, with `--app`,
@@ -109,6 +127,7 @@ cargo test                       # core unit tests, node + two-device tests over
 cargo test -p evolve-drive-core --features xlsx              # the same plus the xlsx round trip
 cargo build -p evolve-drive-node && node tests/browser.mjs   # headless Chrome, needs web/pkg; SHOTS=docs/shots saves screenshots
                                  # runs under the production Content-Security-Policy and fails on any CSP or Trusted Types error
+node tests/clipboard.mjs && node tests/theme.mjs && node tests/formula-contrast.mjs   # page unit tests (no browser)
 python3 -I scripts/licenses.py   # checks every shipped crate's licence
 ```
 
