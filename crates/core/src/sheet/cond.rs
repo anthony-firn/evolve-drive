@@ -9,9 +9,13 @@
 //! own. The first rule in the panel's order that matches a cell decides its format; a colour scale sets only the fill.
 //!
 //! Rules come from other devices too, so each is parsed and checked like every other value: at most `MAX_RULE_BYTES`
-//! of JSON, a kind from `KINDS`, colours exactly `#rrggbb`, at most `MAX_RULES` per tab, and at most
-//! `MAX_RULE_CELLS` cells evaluated per tab (rules past that are left out and marked `off`). Older documents have no
-//! `cf.` keys and open unchanged; older versions of the app ignore them.
+//! of JSON, a known kind, colours exactly `#rrggbb`. Evaluation is bounded per tab: at most `MAX_RULES` rules, at most
+//! `MAX_RULE_CELLS` cells, and at most `MAX_RULE_COST` for all rules together, where a custom formula costs its cells
+//! times the cells it reads (`=COUNTIF($A$1:$A$100000,A1)>1` on A1:A100000 is 10^10, far over). A rule past a limit
+//! is kept but left out, and the panel says why; so is a rule whose range was deleted (by an older app), which stays
+//! listed so it can be deleted and does not count toward the limits. `SheetDoc::set_rules_off` leaves every rule out
+//! (the page's safe mode when a sheet did not finish opening). Older documents have no `cf.` keys and open
+//! unchanged; older versions of the app ignore them.
 
 use super::clip::iso_days;
 use super::*;
@@ -22,6 +26,10 @@ use serde::Deserialize;
 pub const MAX_RULES: usize = 100;
 /// Most cells of a tab that rules are evaluated on (the sum of their ranges).
 pub const MAX_RULE_CELLS: usize = 200_000;
+/// Most work for a tab's rules together: cells, and for a custom formula its cells times the cells it reads.
+pub const MAX_RULE_COST: usize = 2_000_000;
+/// Most rules read from a tab (rules with deleted ranges included).
+const MAX_STORED_RULES: usize = 1000;
 pub const MAX_RULE_BYTES: usize = 4096;
 const MAX_ARG_CHARS: usize = 1000;
 
@@ -104,10 +112,10 @@ impl Rule {
     }
 }
 
-/// Sorts rules into their order (ties by id, the same on every device) and keeps the first `MAX_RULES`.
+/// Sorts rules into their order (ties by id, the same on every device) and keeps the first `MAX_STORED_RULES`.
 pub(super) fn order(rules: &mut Vec<(String, Rule)>) {
     rules.sort_by(|a, b| a.1.o.total_cmp(&b.1.o).then_with(|| a.0.cmp(&b.0)));
-    rules.truncate(MAX_RULES);
+    rules.truncate(MAX_STORED_RULES);
 }
 
 /// The range of a rule as positions `(r0, c0, r1, c1)`, if its corners still exist.
@@ -118,21 +126,83 @@ fn area(r: &Rule, t: &TabLayout) -> Option<(usize, usize, usize, usize)> {
     Some((a.min(b), x.min(y), a.max(b), x.max(y)))
 }
 
-/// The rules that are evaluated, in order: those whose range exists, while the cells they cover stay within
-/// `MAX_RULE_CELLS`.
-pub(super) fn active<'a>(f: &'a TabFmt, t: &TabLayout) -> Vec<(&'a String, &'a Rule, (usize, usize, usize, usize))> {
-    let mut used = 0usize;
+/// How many cells a custom formula (A1 text) reads: its references and ranges, whole columns and rows at the tab's
+/// size. A formula whose reach cannot be told from its text (INDIRECT, OFFSET) counts as reading everything.
+fn formula_cells(f: &str, rows: usize, cols: usize) -> usize {
+    let up = f.to_ascii_uppercase();
+    if up.contains("INDIRECT") || up.contains("OFFSET") {
+        return usize::MAX;
+    }
+    let p = scan_a1(f);
+    let mut n = 0usize;
+    let mut i = 0;
+    while i < p.len() {
+        match (&p[i], p.get(i + 1), p.get(i + 2)) {
+            (A1::Ref { row, col, .. }, Some(A1::Lit(l)), Some(A1::Ref { row: r2, col: c2, .. })) if l == ":" => {
+                n = n.saturating_add((row.abs_diff(*r2) + 1).saturating_mul(col.abs_diff(*c2) + 1));
+                i += 3;
+                continue;
+            }
+            (A1::Ref { .. }, ..) => n = n.saturating_add(1),
+            (A1::Lit(l), ..) => {
+                // whole columns (A:C) and rows (2:5), outside quoted text
+                let mut plain = String::new();
+                for (k, part) in l.split('"').enumerate() {
+                    if k % 2 == 0 {
+                        plain.push_str(part);
+                        plain.push(' ');
+                    }
+                }
+                for tok in plain.split(|c: char| !(c.is_ascii_alphanumeric() || c == '$' || c == ':')) {
+                    let Some((a, b)) = tok.split_once(':') else { continue };
+                    let (a, b) = (a.trim_start_matches('$'), b.trim_start_matches('$'));
+                    let col = |s: &str| (1..=3).contains(&s.len()) && s.bytes().all(|x| x.is_ascii_alphabetic());
+                    let row = |s: &str| !s.is_empty() && s.len() <= 7 && s.bytes().all(|x| x.is_ascii_digit());
+                    if col(a) && col(b) {
+                        let ix = |s: &str| s.bytes().fold(0usize, |v, x| v * 26 + (x.to_ascii_uppercase() - b'A' + 1) as usize);
+                        n = n.saturating_add((ix(a).abs_diff(ix(b)) + 1).saturating_mul(rows));
+                    } else if row(a) && row(b) {
+                        n = n.saturating_add((a.parse::<usize>().unwrap_or(0).abs_diff(b.parse().unwrap_or(0)) + 1).saturating_mul(cols));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Every rule of a tab in order, with its range (if it still exists) and why it is left out: `""` (evaluated),
+/// `gone` (its range was deleted), `many` (past `MAX_RULES`), `cells` (past `MAX_RULE_CELLS`), `cost` (past
+/// `MAX_RULE_COST`).
+pub(super) fn plan<'a>(f: &'a TabFmt, t: &TabLayout, lay: &Layouts) -> Vec<(&'a String, &'a Rule, Option<(usize, usize, usize, usize)>, &'static str)> {
+    let (mut used, mut cost, mut count) = (0usize, 0usize, 0usize);
     let mut out = Vec::new();
     for (id, r) in &f.cf {
-        let Some(a) = area(r, t) else { continue };
-        let n = (a.2 - a.0 + 1).saturating_mul(a.3 - a.1 + 1);
-        if used.saturating_add(n) > MAX_RULE_CELLS {
+        let Some(a) = area(r, t) else {
+            out.push((id, r, None, "gone"));
             continue;
-        }
-        used += n;
-        out.push((id, r, a));
+        };
+        let n = (a.2 - a.0 + 1).saturating_mul(a.3 - a.1 + 1);
+        let c = if r.k == "fx" { n.saturating_mul(formula_cells(&id_to_a1(&r.a, &t.id, lay), t.rows.len(), t.cols.len()).saturating_add(1)) } else { n };
+        let why = if count >= MAX_RULES {
+            "many"
+        } else if used.saturating_add(n) > MAX_RULE_CELLS {
+            "cells"
+        } else if cost.saturating_add(c) > MAX_RULE_COST {
+            "cost"
+        } else {
+            (used, cost, count) = (used + n, cost + c, count + 1);
+            ""
+        };
+        out.push((id, r, Some(a), why));
     }
     out
+}
+
+/// The rules that are evaluated, in order, with their ranges.
+pub(super) fn active<'a>(f: &'a TabFmt, t: &TabLayout, lay: &Layouts) -> Vec<(&'a String, &'a Rule, (usize, usize, usize, usize))> {
+    plan(f, t, lay).into_iter().filter_map(|(id, r, a, why)| Some((id, r, a.filter(|_| why.is_empty())?))).collect()
 }
 
 /// The rules whose range is all inside `from` (r0, c0, r1, c1), moved so that block's top left is `to`: (layout key,
@@ -222,7 +292,7 @@ fn to_input(r: &Rule, tab: &str, lay: &Layouts) -> Option<CfRuleInput> {
 /// with `stop_if_true` replaces what came before, so the last one evaluated wins: the rules are added last first,
 /// which gives the first rule the highest number.
 pub(super) fn add_to_model(model: &mut Model<'static>, si: u32, f: &TabFmt, t: &TabLayout, lay: &Layouts) {
-    for (_, r, a) in active(f, t).into_iter().rev() {
+    for (_, r, a) in active(f, t, lay).into_iter().rev() {
         if let Some(input) = to_input(r, &t.id, lay) {
             let _ = model.add_conditional_formatting(si, &a1_range(a), input);
         }
@@ -272,7 +342,8 @@ pub(super) fn overlay(model: &Model<'static>, si: u32, r: i32, c: i32) -> Option
     (v != CfView::default()).then_some(v)
 }
 
-/// A rule as the page shows it: its range and a custom formula in A1 form; `off` if it is past `MAX_RULE_CELLS`.
+/// A rule as the page shows it: its range (empty if it was deleted) and a custom formula in A1 form; `off` if it is
+/// left out, and `why` (see `plan`, plus `paused` while rules are off).
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct RuleView {
     pub id: String,
@@ -280,6 +351,7 @@ pub struct RuleView {
     #[serde(flatten)]
     pub rule: Rule,
     pub off: bool,
+    pub why: &'static str,
 }
 
 /// A rule as the page sends it (`id` empty for a new one).
@@ -308,21 +380,31 @@ fn check_formula(f: &str) -> Result<()> {
 }
 
 impl SheetDoc {
-    /// The conditional formatting rules of a tab, in order (rules whose range was deleted are left out).
+    /// The conditional formatting rules of a tab, in order, each with why it is left out if it is (a rule whose range
+    /// was deleted is listed with an empty range, so it can be deleted).
     pub fn cond_rules(&mut self, tab: &str) -> Result<Vec<RuleView>> {
         let ix = self.tab_ix(tab)?;
         self.ensure_fmt(tab)?;
         let lay = &self.layout.as_ref().unwrap().1;
         let (t, f) = (&lay.tabs[ix], &self.fmts[tab].1);
-        let on: HashSet<&String> = active(f, t).into_iter().map(|x| x.0).collect();
-        Ok(f.cf
-            .iter()
-            .filter_map(|(id, r)| {
-                let a = area(r, t)?;
+        let paused = self.rules_off;
+        Ok(plan(f, t, lay)
+            .into_iter()
+            .map(|(id, r, a, why)| {
                 let rule = Rule { a: if r.k == "fx" { id_to_a1(&r.a, tab, lay) } else { r.a.clone() }, rg: String::new(), ..r.clone() };
-                Some(RuleView { id: id.clone(), range: a1_range(a), rule, off: !on.contains(id) })
+                let why = if why.is_empty() && paused { "paused" } else { why };
+                RuleView { id: id.clone(), range: a.map(a1_range).unwrap_or_default(), rule, off: !why.is_empty(), why }
             })
             .collect())
+    }
+
+    /// Leaves every rule out of the evaluation (`true`) or puts them back: the page's safe mode for a sheet that did
+    /// not finish opening. Not stored in the document.
+    pub fn set_rules_off(&mut self, off: bool) {
+        if self.rules_off != off {
+            self.rules_off = off;
+            self.calc = None;
+        }
     }
 
     /// Adds a rule (`id` empty; it goes last) or replaces one. Returns its id. One undo step.
@@ -367,7 +449,7 @@ impl SheetDoc {
             let lay = &self.layout.as_ref().unwrap().1;
             let (t, f) = (&lay.tabs[ix], &self.fmts[tab].1);
             let o = if x.id.is_empty() {
-                if f.cf.len() >= MAX_RULES {
+                if f.cf.iter().filter(|r| area(&r.1, t).is_some()).count() >= MAX_RULES {
                     return err("a tab can have at most 100 rules");
                 }
                 f.cf.iter().map(|r| r.1.o).fold(0.0, f64::max) + 1.0
@@ -579,6 +661,54 @@ mod tests {
         std::io::Read::read_to_string(&mut z.by_name("xl/worksheets/sheet1.xml").unwrap(), &mut xml).unwrap();
         assert!(xml.contains(r#"<conditionalFormatting sqref="A1:A5">"#) && xml.contains(r#"operator="greaterThan""#), "{xml}");
         assert!(xml.contains("<formula>A1&gt;1</formula>") || xml.contains("<formula>A1>1</formula>"), "{xml}");
+    }
+
+    #[test]
+    fn an_expensive_custom_formula_is_left_out_and_rules_can_be_paused() {
+        let (mut s, tab) = sheet();
+        s.ensure_size(&tab, 100_000, 26).unwrap();
+        s.set_cell(&tab, 0, 0, "1").unwrap();
+        s.set_cell(&tab, 1, 0, "1").unwrap();
+        let red = "#ff0000";
+        rule(&mut s, &tab, serde_json::json!({"range": "A1:A100000", "k": "fx", "a": "=COUNTIF($A$1:$A$100000,A1)>1", "bg": red}));
+        rule(&mut s, &tab, serde_json::json!({"range": "B1:B100000", "k": "fx", "a": "=COUNTIF(A:A,B1)>1", "bg": red}));
+        rule(&mut s, &tab, serde_json::json!({"range": "C1:C10", "k": "fx", "a": "=INDIRECT(\"A1\")>0", "bg": red}));
+        rule(&mut s, &tab, serde_json::json!({"range": "D1:D10", "k": "fx", "a": "=COUNTIF(\"A:A\",D1)>0", "bg": red}));
+        rule(&mut s, &tab, serde_json::json!({"range": "A1:A2", "k": "fx", "a": "=A1>0", "bg": "#00ff00"}));
+        let t0 = std::time::Instant::now();
+        let why = |s: &mut SheetDoc| s.cond_rules(&tab).unwrap().iter().map(|r| r.why).collect::<Vec<_>>();
+        assert_eq!(why(&mut s), ["cost", "cost", "cost", "", ""], "text in quotes is not a column");
+        assert_eq!(bg(&mut s, &tab, 0, 0).as_deref(), Some("#00ff00"));
+        assert!(t0.elapsed().as_secs() < 10, "{:?}", t0.elapsed());
+        // rules off (the page's safe mode): nothing is evaluated, every rule is listed and can be deleted
+        s.set_rules_off(true);
+        assert_eq!(bg(&mut s, &tab, 0, 0), None);
+        assert_eq!(why(&mut s), ["cost", "cost", "cost", "paused", "paused"]);
+        let first = s.cond_rules(&tab).unwrap()[0].id.clone();
+        s.cond_delete(&tab, &first).unwrap();
+        s.set_rules_off(false);
+        assert_eq!(bg(&mut s, &tab, 0, 0).as_deref(), Some("#00ff00"));
+        assert_eq!(why(&mut s).len(), 4);
+    }
+
+    #[test]
+    fn a_rule_whose_range_was_deleted_elsewhere_is_listed_and_does_not_count() {
+        let (mut s, tab) = sheet();
+        // what an older app leaves: a rule whose corner rows no longer exist
+        let h = tab_handles(&s.doc, &tab).unwrap();
+        h.lp.insert("cf.gone1", serde_json::json!({"o": 0, "rg": "x1.y1.x2.y2", "k": "em", "bg": "#000000"}).to_string().as_str()).unwrap();
+        s.doc.commit();
+        s.gen += 1;
+        for r in 0..MAX_RULES {
+            rule(&mut s, &tab, serde_json::json!({"range": format!("A{}", r + 1), "k": "em", "bg": "#000000"}));
+        }
+        assert!(s.cond_set(&tab, &serde_json::json!({"range": "B1", "k": "em", "bg": "#000000"}).to_string()).is_err(), "100 rules with a range");
+        let list = s.cond_rules(&tab).unwrap();
+        assert_eq!(list.len(), MAX_RULES + 1);
+        assert_eq!((list[0].id.as_str(), list[0].range.as_str(), list[0].why), ("gone1", "", "gone"));
+        assert!(list[1..].iter().all(|r| !r.off));
+        s.cond_delete(&tab, "gone1").unwrap();
+        assert_eq!(s.cond_rules(&tab).unwrap().len(), MAX_RULES);
     }
 
     #[test]

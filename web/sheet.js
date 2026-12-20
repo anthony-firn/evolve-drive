@@ -59,6 +59,9 @@ export function registerMenu(def) { EXTRA_MENUS.push(def); }
 // What was copied last on this page ({ text, block }): a menu paste (which can only read text and HTML) uses the block
 // when the clipboard still holds that text, so formulas and formats come along between spreadsheets too.
 let lastCopy = null;
+// set to a sheet's id while it is drawn (conditional formatting is evaluated then): if it is still there when the sheet
+// opens, the last drawing never finished (a rule hung the tab), so rules start paused and can be deleted or fixed
+const DRAWING_KEY = 'evd.cf.opening';
 
 const SHORTCUTS = [
   ['Move and select', [['Move the cursor', 'Arrow keys'], ['Jump to the edge of the data', mod + 'Arrow'], ['Extend the selection', 'Shift+Arrow'], ['Select all', mod + 'A'], ['Page up / down', 'PageUp / PageDown']]],
@@ -234,6 +237,11 @@ export function openSheet(ctx) {
     setSync('saving');
     syncTimer = setTimeout(() => { if (alive) ctx.sync().then(() => { if (alive && !syncTimer) setSync('ok'); }, (e) => { if (alive) { setSync('off'); say(String(e.message || e), true); } }); syncTimer = 0; }, 300);
   }
+  /** Runs fn (which draws, so evaluates conditional formatting) with this sheet marked as drawing. */
+  function drawing(fn) {
+    try { localStorage.setItem(DRAWING_KEY, id); } catch { /* storage off: no safe mode */ }
+    try { return fn(); } finally { try { if (localStorage.getItem(DRAWING_KEY) === id) localStorage.removeItem(DRAWING_KEY); } catch { /* as above */ } }
+  }
   /** After any change to the document: reload sizes and redraw. */
   function changed({ sync = true } = {}) {
     loadTabs(); loadSize();
@@ -244,7 +252,8 @@ export function openSheet(ctx) {
   }
 
   // ---- drawing ----
-  function renderAll() {
+  function renderAll() { drawing(renderAllNow); }
+  function renderAllNow() {
     $wait.hidden = !!tab;
     $grid.hidden = !tab;
     renderTabs();
@@ -1288,6 +1297,8 @@ export function openSheet(ctx) {
 
   // ---- conditional formatting: rules per range, in order; the first that matches a cell formats it ----
   // [kind, label, values it takes, placeholder]
+  // why a rule is not shown (cond.rs plan())
+  const CF_WHY = { cells: 'not shown: too many cells', cost: 'not shown: too expensive', many: 'not shown: over 100 rules', gone: 'its cells were deleted', paused: 'paused' };
   const CF_KINDS = [['em', 'Is empty', 0], ['ne', 'Is not empty', 0], ['tc', 'Text contains', 1, 'text'], ['tb', 'Text starts with', 1, 'text'],
     ['te', 'Text ends with', 1, 'text'], ['tq', 'Text is exactly', 1, 'text'], ['gt', 'Greater than', 1, 'number'], ['lt', 'Less than', 1, 'number'],
     ['bt', 'Between', 2, 'number'], ['eq', 'Equal to', 1, 'number'], ['db', 'Date is before', 1, 'YYYY-MM-DD'], ['da', 'Date is after', 1, 'YYYY-MM-DD'],
@@ -1322,11 +1333,13 @@ export function openSheet(ctx) {
       const rules = JSON.parse(E().sheetCondRules(id, tab));
       const list = rules.map((r, i) => h('div', { class: 'cfrule', 'data-id': r.id },
         preview(r),
-        h('button', { type: 'button', class: 'cfdesc', title: 'Edit this rule', onclick: guard(() => showForm(r)) }, h('b', {}, r.range), ' ', describe(r), r.off ? ' (not shown: too many cells)' : ''),
+        h('button', { type: 'button', class: 'cfdesc', title: r.range ? 'Edit this rule' : 'Its cells were deleted: give it a new range or delete it', onclick: guard(() => showForm(r)) }, h('b', {}, r.range || '(no cells)'), ' ', describe(r), CF_WHY[r.why] ? ` (${CF_WHY[r.why]})` : ''),
         h('button', { type: 'button', class: 'iconbtn', title: 'Move up', 'aria-label': 'Move up', disabled: i === 0, onclick: guard(() => { E().sheetCondMove(id, tab, r.id, true); after(); }) }, icon('up')),
         h('button', { type: 'button', class: 'iconbtn', title: 'Move down', 'aria-label': 'Move down', disabled: i === rules.length - 1, onclick: guard(() => { E().sheetCondMove(id, tab, r.id, false); after(); }) }, icon('down')),
         h('button', { type: 'button', class: 'iconbtn', title: 'Delete this rule', 'aria-label': 'Delete this rule', onclick: guard(() => { E().sheetCondDelete(id, tab, r.id); after(); }) }, icon('trash'))));
       el.replaceChildren(head('Conditional formatting'),
+        rulesPaused ? h('div', { class: 'cfpaused' }, h('p', {}, 'Rules are paused: this sheet did not finish opening last time. Delete or fix the rule that is too slow, then turn them back on.'),
+          b('cf-resume', 'Turn rules back on', () => { rulesPaused = false; E().sheetRulesOff(id, false); after(); })) : '',
         rules.length ? h('div', { class: 'cflist' }, list) : h('p', { class: 'muted' }, 'No rules on this tab yet.'),
         rules.length > 1 ? h('p', { class: 'muted small' }, 'The first rule that matches a cell formats it.') : '',
         h('div', { class: 'row' }, b('cf-add', 'Add a rule', () => showForm(null), { class: 'primary' })));
@@ -1799,7 +1812,11 @@ export function openSheet(ctx) {
   document.body.classList.add('wide');
   document.title = `${ctx.name} - Evolve Grid`;
   ctx.mount(root);
+  let rulesPaused = false;
+  try { rulesPaused = localStorage.getItem(DRAWING_KEY) === id; } catch { /* storage off */ }
   guard(() => {
+    E().sheetRulesOff(id, rulesPaused);
+    if (rulesPaused) say('This sheet did not finish opening last time, so its conditional formatting is paused. Format > Conditional formatting lists the rules.', true);
     loadTabs();
     // a link can name the tab and the selection (ids and cell names only, checked before use)
     const want = ctx.initial && ctx.initial.tab;

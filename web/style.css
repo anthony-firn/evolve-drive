@@ -309,6 +309,8 @@ label.palbtn { margin: 0; }
 .cfrule { display: flex; align-items: center; gap: 0.3rem; }
 .cfrule .cfdesc { flex: 1; min-width: 0; justify-content: flex-start; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: none; border-color: transparent; }
 .cfrule .iconbtn { padding: 0.2rem; }
+.cfpaused { display: grid; gap: 0.4rem; justify-items: start; }
+.cfpaused p { margin: 0; }
 .cfprev { flex: none; width: 2.4rem; text-align: center; padding: 0.15rem 0; border: 1px solid var(--line2); border-radius: 4px; font-size: 0.85rem; }
 .condbox .cflab { margin: 0.6rem 0 0.1rem; }
 .condbox select { flex: 1; }

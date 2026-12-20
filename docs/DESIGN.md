@@ -396,8 +396,14 @@ lock screen and onboarding (the hash is not touched until the drive is shown).
   rules once per recalculation (with the values, so results follow edits) and the screen reads the result per
   visible cell as an overlay; the cell's own formats are never changed, and a copy carries them, not the rule's.
   Rules are checked when read (kind, `#rrggbb` colours, 4 KB per rule, 1,000 characters per value, the formula must
-  parse) and anything else from another device is ignored. Limits: 100 rules per tab and 200,000 evaluated cells per
-  tab (a rule past that is kept but not shown, and the panel says so). xlsx export includes the rules.
+  parse) and anything else from another device is ignored. Limits per tab: 100 rules, 200,000 evaluated cells, and a
+  work budget of 2,000,000 where a custom formula costs its cells times the cells it reads (whole columns at the tab's
+  size, INDIRECT and OFFSET as everything), so `=COUNTIF($A$1:$A$100000,A1)>1` on A1:A100000 is left out. A rule past
+  a limit is kept but not shown, and the panel says why ("too many cells", "too expensive"). A rule whose cells were
+  deleted (an older app can leave one) is listed as "(no cells)" so it can be deleted, and does not count. Safe mode:
+  the page marks a sheet in localStorage while drawing it (rules are evaluated then); if the mark is still there when
+  the sheet opens, the last drawing never finished, so rules open paused (`sheetRulesOff`, not stored in the
+  document) and the panel offers "Turn rules back on" after a rule is deleted or fixed. xlsx export includes the rules.
 
 ### Limits (phase 2)
 

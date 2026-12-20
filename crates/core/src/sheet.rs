@@ -929,7 +929,7 @@ fn build_layouts(doc: &LoroDoc) -> Layouts {
 
 /// `formats` off: no styles at all (the values as they are, for CSV). `full`: also the formats, sizes, merges and panes (for xlsx export); otherwise only the number formats
 /// that IronCalc displays (dates, durations and the like).
-fn build_model(doc: &LoroDoc, lay: &Layouts, full: bool, formats: bool) -> Result<(Model<'static>, usize)> {
+fn build_model(doc: &LoroDoc, lay: &Layouts, full: bool, formats: bool, rules: bool) -> Result<(Model<'static>, usize)> {
     let mut dropped = 0;
     let mut model = Model::new_empty("evolve", "en", "UTC", "en").map_err(Error)?;
     if let Some(first) = lay.tabs.first() {
@@ -1018,7 +1018,7 @@ fn build_model(doc: &LoroDoc, lay: &Layouts, full: bool, formats: bool) -> Resul
             let _ = model.set_frozen_columns(s, f.fc as i32);
             let _ = model.set_show_grid_lines(s, f.grid);
         }
-        if formats {
+        if formats && rules {
             cond::add_to_model(&mut model, si as u32, &f, t, lay);
         }
     }
@@ -1068,6 +1068,8 @@ pub struct SheetDoc {
     gen: u64,
     /// notes about what the last import left out
     warnings: Vec<String>,
+    /// conditional formatting left out of the evaluation (`set_rules_off`)
+    rules_off: bool,
 }
 
 impl SheetDoc {
@@ -1076,7 +1078,7 @@ impl SheetDoc {
         undo.set_merge_interval(0);
         undo.set_max_undo_steps(200);
         undo.add_exclude_origin_prefix("script:");
-        SheetDoc { doc, undo, acked: 0, inflight: 0, layout: None, calc: None, changed: false, fmts: HashMap::new(), gen: 1, warnings: Vec::new() }
+        SheetDoc { doc, undo, acked: 0, inflight: 0, layout: None, calc: None, changed: false, fmts: HashMap::new(), gen: 1, warnings: Vec::new(), rules_off: false }
     }
 
     /// A document that has not received its contents yet (an update from another device will fill it).
@@ -1130,7 +1132,7 @@ impl SheetDoc {
         let vv = self.vv();
         if !matches!(&self.calc, Some((v, _)) if *v == vv) {
             self.ensure_layout();
-            let (m, _) = build_model(&self.doc, &self.layout.as_ref().unwrap().1, false, true)?;
+            let (m, _) = build_model(&self.doc, &self.layout.as_ref().unwrap().1, false, true, !self.rules_off)?;
             self.calc = Some((vv, m));
         }
         Ok(())
@@ -1368,7 +1370,7 @@ impl SheetDoc {
         let model = &self.calc.as_ref().unwrap().1;
         let fm = &self.fmts[tab].1;
         let t = &lay.tabs[ix];
-        let areas: Vec<_> = cond::active(fm, t).into_iter().map(|x| x.2).collect();
+        let areas: Vec<_> = if self.rules_off { Vec::new() } else { cond::active(fm, t, lay).into_iter().map(|x| x.2).collect() };
         let mut out = Vec::new();
         for r in r0..r1.min(t.rows.len()) {
             let mut line = Vec::new();
@@ -1419,7 +1421,7 @@ impl SheetDoc {
         let (nr, nc) = self.used(tab)?;
         let ix = self.tab_ix(tab)?;
         // values without any number format (as before formats existed): a model of its own, not the display one
-        let (model, _) = build_model(&self.doc, &self.layout.as_ref().unwrap().1, false, false)?;
+        let (model, _) = build_model(&self.doc, &self.layout.as_ref().unwrap().1, false, false, false)?;
         let mut rows = Vec::with_capacity(nr);
         for r in 0..nr {
             rows.push((0..nc).map(|c| csv::neutralize(&model.get_formatted_cell_value(ix as u32, r as i32 + 1, c as i32 + 1).unwrap_or_default())).collect());
@@ -2277,7 +2279,7 @@ impl SheetDoc {
     pub fn export_xlsx(&mut self) -> Result<Vec<u8>> {
         self.ensure_layout();
         self.warnings.clear();
-        let (model, dropped) = build_model(&self.doc, &self.layout.as_ref().unwrap().1, true, true)?;
+        let (model, dropped) = build_model(&self.doc, &self.layout.as_ref().unwrap().1, true, true, !self.rules_off)?;
         if dropped > 0 {
             self.warnings.push(format!("{dropped} cells with more than {MAX_EXPORT_STYLES} different formats lost their formatting in the file"));
         }
@@ -3337,11 +3339,11 @@ mod tests {
         a.ensure_layout();
         let lay = a.layout.as_ref().unwrap().1.clone();
         let t0 = std::time::Instant::now();
-        let (m, _) = build_model(&a.doc, &lay, false, true).unwrap();
+        let (m, _) = build_model(&a.doc, &lay, false, true, true).unwrap();
         let display = t0.elapsed();
         assert!(m.workbook.styles.cell_xfs.len() <= 3, "display model holds {} styles", m.workbook.styles.cell_xfs.len());
         let t1 = std::time::Instant::now();
-        let (m, dropped) = build_model(&a.doc, &lay, true, true).unwrap();
+        let (m, dropped) = build_model(&a.doc, &lay, true, true, true).unwrap();
         assert_eq!(dropped, 100);
         assert!(m.workbook.styles.cell_xfs.len() <= MAX_EXPORT_STYLES + 2);
         eprintln!("display model {display:?}, export model {:?} for {n} distinct styles", t1.elapsed());
@@ -3352,7 +3354,7 @@ mod tests {
         b.format_range(&t2, 0, 0, 4999, 0, "set:bg:#ffcc00").unwrap();
         b.ensure_layout();
         let lay = b.layout.as_ref().unwrap().1.clone();
-        let (m, dropped) = build_model(&b.doc, &lay, true, true).unwrap();
+        let (m, dropped) = build_model(&b.doc, &lay, true, true, true).unwrap();
         assert_eq!((dropped, m.workbook.styles.cell_xfs.len()), (0, 2));
     }
 

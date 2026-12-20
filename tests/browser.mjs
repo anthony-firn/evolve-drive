@@ -1336,7 +1336,25 @@ try {
     await clickCell(A, 3, 6);
     const own = await sendCopy();
     assert.ok(!own['text/html'].includes('#fce8b2'), 'a copy carries the cell\'s own format, not the rule\'s');
-    console.log('browser test: theme switch, copy and paste with formats, values only, transposed, hostile HTML, drag to move, fill handle, row moves, conditional formatting ok');
+    // a sheet whose last drawing never finished (a rule hung the tab) opens with its rules paused, to delete or fix one
+    await put(A, 2, 6, '5');
+    await A.waitFor(`document.querySelector('${cellSel(2, 6)}').style.background.includes('252, 232, 178')`, 'G3 filled again');
+    assert.equal(await A.eval(`localStorage.getItem('evd.cf.opening')`), null, 'no marker once a drawing finished');
+    const dragId = await A.eval(`decodeURIComponent(location.hash.match(/^#\\/f\\/([^?]+)/)[1])`);
+    await A.click('#btn-back'); await A.waitFor('document.getElementById("btn-new")', 'A back at the list');
+    await A.eval(`localStorage.setItem('evd.cf.opening', ${JSON.stringify(dragId)}); true`);
+    await A.eval(`[...document.querySelectorAll("#list .sheet-link")].find(e => e.textContent === "Drag Test").click()`);
+    await A.waitFor(`document.querySelector('${cellSel(2, 6)}')?.textContent === '5'`, 'the sheet reopened');
+    assert.match(await A.text('#status'), /paused/);
+    assert.equal(await bgOf(2, 6), '', 'rules paused');
+    await menuPick(A, '#menu-format', 'mi-f-cond');
+    await A.waitFor('document.getElementById("cf-resume")', 'the paused note');
+    assert.match(await A.text('#condbox .cfrule'), /\(paused\)/);
+    await A.click('#cf-resume');
+    await A.waitFor(`document.querySelector('${cellSel(2, 6)}').style.background.includes('252, 232, 178')`, 'rules back on');
+    assert.equal(await A.eval(`document.getElementById('cf-resume')`), null);
+    await A.click('#cf-close');
+    console.log('browser test: theme switch, copy and paste with formats, values only, transposed, hostile HTML, drag to move, fill handle, row moves, conditional formatting, paused rules ok');
   }
 
   // ================= Scripts (Google Apps Script compatible, own wasm in a Web Worker) =================

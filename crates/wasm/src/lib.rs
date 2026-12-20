@@ -312,6 +312,12 @@ impl Engine {
     pub fn sheet_cond_delete(&mut self, id: &str, tab: &str, rule: &str) -> Result<(), JsError> {
         js(js(self.d.sheet(id))?.cond_delete(tab, rule))
     }
+    /// Leaves conditional formatting out (`true`, the page's safe mode for a sheet that did not finish opening) or
+    /// puts it back.
+    #[wasm_bindgen(js_name = sheetRulesOff)]
+    pub fn sheet_rules_off(&mut self, id: &str, off: bool) -> Result<(), JsError> {
+        js(self.d.sheet(id)).map(|s| s.set_rules_off(off))
+    }
     #[wasm_bindgen(js_name = sheetCondMove)]
     pub fn sheet_cond_move(&mut self, id: &str, tab: &str, rule: &str, up: bool) -> Result<(), JsError> {
         js(js(self.d.sheet(id))?.cond_move(tab, rule, up))
