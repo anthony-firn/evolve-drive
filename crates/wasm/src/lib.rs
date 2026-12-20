@@ -266,20 +266,55 @@ impl Engine {
     pub fn sheet_set(&mut self, id: &str, tab: &str, row: u32, col: u32, text: &str) -> Result<(), JsError> {
         js(js(self.d.sheet(id))?.set_cell(tab, row as usize, col as usize, text))
     }
-    /// Pastes tab separated text with its top left corner at (row, col). Returns `{rows, cols}` pasted.
-    #[wasm_bindgen(js_name = sheetPaste)]
-    pub fn sheet_paste(&mut self, id: &str, tab: &str, row: u32, col: u32, tsv: &str, from_row: i32, from_col: i32) -> Result<String, JsError> {
-        let mut data = core::csv::parse(tsv, '\t');
-        if from_row >= 0 && from_col >= 0 {
-            // text copied inside this app: relative references move with the paste
-            let (dr, dc) = (row as i64 - from_row as i64, col as i64 - from_col as i64);
-            for t in data.iter_mut().flatten() {
-                *t = core::sheet::shift_formula(t, dr, dc);
-            }
-        }
-        let (rows, cols) = (data.len(), data.iter().map(|r| r.len()).max().unwrap_or(0));
-        js(js(self.d.sheet(id))?.set_cells(tab, row as usize, col as usize, &data))?;
+    /// Pastes a block at (row, col): JSON from `sheetCopyBlock` (plus `"f": true`), from the page's HTML parser, or
+    /// `{"tsv": text}`. `mode`: all, values or formats. Returns `{rows, cols}` pasted. One undo step.
+    #[wasm_bindgen(js_name = sheetPasteBlock)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sheet_paste_block(&mut self, id: &str, tab: &str, row: u32, col: u32, block: &str, mode: &str, transpose: bool) -> Result<String, JsError> {
+        let (rows, cols) = js(js(self.d.sheet(id))?.paste_block(tab, row as usize, col as usize, block, mode, transpose))?;
         Ok(json(&serde_json::json!({ "rows": rows, "cols": cols })))
+    }
+    /// A range with inputs, values and formats as JSON, for the clipboard.
+    #[wasm_bindgen(js_name = sheetCopyBlock)]
+    pub fn sheet_copy_block(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.copy_block(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize))
+    }
+    /// Moves a range so its top left is (row, col), as cut and paste does.
+    #[wasm_bindgen(js_name = sheetMoveBlock)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sheet_move_block(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, row: u32, col: u32) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.move_block(tab, r0 as usize, c0 as usize, r1 as usize, c1 as usize, row as usize, col as usize))
+    }
+    /// The fill handle: extends r0..=r1 x c0..=c1 to t_r0..=t_r1 x t_c0..=t_c1.
+    #[wasm_bindgen(js_name = sheetFillTo)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sheet_fill_to(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32, t_r0: u32, t_c0: u32, t_r1: u32, t_c1: u32) -> Result<(), JsError> {
+        let u = |x: u32| x as usize;
+        js(js(self.d.sheet(id))?.fill_to(tab, [u(r0), u(c0), u(r1), u(c1)], [u(t_r0), u(t_c0), u(t_r1), u(t_c1)]))
+    }
+    /// Moves `n` rows or columns (`axis` "row" or "col") from `at` so they start at `to`.
+    #[wasm_bindgen(js_name = sheetMoveLines)]
+    pub fn sheet_move_lines(&mut self, id: &str, tab: &str, axis: &str, at: u32, n: u32, to: u32) -> Result<(), JsError> {
+        let axis = js(core::sheet::Axis::parse(axis))?;
+        js(js(self.d.sheet(id))?.move_lines(tab, axis, at as usize, n as usize, to as usize))
+    }
+    /// The conditional formatting rules of a tab as JSON, in order.
+    #[wasm_bindgen(js_name = sheetCondRules)]
+    pub fn sheet_cond_rules(&mut self, id: &str, tab: &str) -> Result<String, JsError> {
+        Ok(json(&js(js(self.d.sheet(id))?.cond_rules(tab))?))
+    }
+    /// Adds (empty `id`) or replaces a conditional formatting rule. Returns its id.
+    #[wasm_bindgen(js_name = sheetCondSet)]
+    pub fn sheet_cond_set(&mut self, id: &str, tab: &str, rule: &str) -> Result<String, JsError> {
+        js(js(self.d.sheet(id))?.cond_set(tab, rule))
+    }
+    #[wasm_bindgen(js_name = sheetCondDelete)]
+    pub fn sheet_cond_delete(&mut self, id: &str, tab: &str, rule: &str) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.cond_delete(tab, rule))
+    }
+    #[wasm_bindgen(js_name = sheetCondMove)]
+    pub fn sheet_cond_move(&mut self, id: &str, tab: &str, rule: &str, up: bool) -> Result<(), JsError> {
+        js(js(self.d.sheet(id))?.cond_move(tab, rule, up))
     }
     #[wasm_bindgen(js_name = sheetCopy)]
     pub fn sheet_copy(&mut self, id: &str, tab: &str, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<String, JsError> {
