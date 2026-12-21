@@ -21,10 +21,11 @@ files="$(printf '%s\n' "$files" | sed '/^$/d')"
 [ -f pkg/evolve_drive_wasm_bg.wasm ] || { echo "web/pkg is not built (run scripts/build-web.sh)" >&2; exit 1; }
 "$repo/scripts/check-build-paths.sh" || { echo "the built files contain local paths: rebuild with scripts/build-web.sh" >&2; exit 1; }
 
-# Move aside anything published earlier that is no longer part of the app.
+# Move aside anything published earlier that is no longer part of the app (the site's own licence notice stays).
 stale="$site/../.stale-evolve-drive/$(date +%Y%m%d-%H%M%S)"
 (cd "$dest" && find . -type f ! -name BUILD.json -printf '%P\n') | while read -r old; do
   printf '%s\n' "$files" | grep -qxF -- "$old" && continue
+  [ "$old" = THIRD-PARTY-LICENSES.txt ] && continue # the site's own notice for the two wasm files; the app does not ship it
   mkdir -p "$stale/$(dirname "$old")"; mv "$dest/$old" "$stale/$old"; echo "moved aside: $old -> $stale"
 done
 
