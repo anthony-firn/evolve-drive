@@ -4,6 +4,7 @@
 import { createFormulaBar, attachCompletion } from './formula-editor.js';
 import { icon, borderIcon, openMenu, openMenuAt, onContext, isMenuKey, isComposing, openPanel, closePanel, closeMenu, openPalette, isColor, menubar, modal } from './menu.js';
 import { scriptsMenu } from './scripts.js';
+import { textOn } from './contrast.js';
 import { GRID_TYPE, htmlFromBlock, readClipboard } from './clipboard.js';
 
 const RH = 24; // standard row height
@@ -461,6 +462,7 @@ export function openSheet(ctx) {
     setBox(e, x, y, w, hh);
     const fc = isColor(cf.fc) ? cf.fc : p.fc, bg = isColor(cf.bg) ? cf.bg : p.bg;
     if (isColor(fc)) e.style.color = fc;
+    else if (isColor(bg)) e.style.color = textOn(bg); // automatic text on a fill: black or white, whichever reads better
     if (isColor(bg)) e.style.background = bg;
     if (okSize(p.fs)) e.style.fontSize = (p.fs * 4) / 3 * Z + 'px';
     e.dataset.r = r; e.dataset.c = c;
@@ -1323,6 +1325,7 @@ export function openSheet(ctx) {
       if (r.k === 'cs' && cs.length >= 2) e.style.backgroundImage = `linear-gradient(90deg, ${cs.join(', ')})`;
       if (isColor(r.bg)) e.style.background = r.bg;
       if (isColor(r.fc)) e.style.color = r.fc;
+      else if (isColor(r.bg)) e.style.color = textOn(r.bg);
       if (r.fb) e.style.fontWeight = '700';
       if (r.fi) e.style.fontStyle = 'italic';
       if (r.st) e.style.textDecoration = 'line-through';

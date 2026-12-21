@@ -127,7 +127,7 @@ cargo test                       # core unit tests, node + two-device tests over
 cargo test -p evolve-drive-core --features xlsx              # the same plus the xlsx round trip
 cargo build -p evolve-drive-node && node tests/browser.mjs   # headless Chrome, needs web/pkg; SHOTS=docs/shots saves screenshots
                                  # runs under the production Content-Security-Policy and fails on any CSP or Trusted Types error
-node tests/clipboard.mjs && node tests/theme.mjs && node tests/formula-contrast.mjs   # page unit tests (no browser)
+node tests/clipboard.mjs && node tests/contrast.mjs && node tests/theme.mjs && node tests/formula-contrast.mjs   # page unit tests (no browser)
 python3 -I scripts/licenses.py   # checks every shipped crate's licence
 ```
 
