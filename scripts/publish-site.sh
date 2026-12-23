@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Copy the web app into an evolvetech.dev checkout: scripts/publish-site.sh <site public dir>
-# Writes <dir>/play/evolve-drive/ (index.html, *.js, *.css, formula-help.json, pkg/ runtime files) and BUILD.json.
+# Writes <dir>/play/evolve-drive/ (index.html, *.js, *.css, formula-help.json, hosts.json, pkg/ runtime files) and BUILD.json.
+# hosts.json names the host where Drive has its address to itself (drive.evolvetech.dev): only there may it keep you
+# signed in after the tab closes (web/auth.js). The repo's own copy is empty; self-hosters add their host.
 # Never deletes: files already in the target that the app no longer has are moved to
 # <dir>/../.stale-evolve-drive/<timestamp>/ (outside public/). Afterwards, in the site checkout, run
 # tools/build_legal.py (app bar, legal links, status/builds.json) before committing.
@@ -12,7 +14,7 @@ dest="$site/play/evolve-drive"
 mkdir -p "$dest/pkg" "$dest/script-pkg"
 
 cd "$repo/web"
-files=$(find . -maxdepth 1 -type f \( -name index.html -o -name style.css -o -name formula.css -o -name formula-help.json -o -name '*.js' \) \
+files=$(find . -maxdepth 1 -type f \( -name index.html -o -name style.css -o -name formula.css -o -name formula-help.json -o -name hosts.json -o -name '*.js' \) \
           ! -name '*.test.js' ! -name '*.spec.js' -printf '%P\n' | sort)
 files="$files
 $(find pkg script-pkg -type f \( -name '*.wasm' -o -name '*.js' \) ! -name '*.test.js' | sort)"
@@ -32,6 +34,7 @@ done
 printf '%s\n' "$files" | while read -r f; do
   mkdir -p "$dest/$(dirname "$f")"; cp "$f" "$dest/$f"
 done
+printf '["drive.evolvetech.dev"]\n' > "$dest/hosts.json"
 
 # The site copy names its canonical address and has a search description (as Evolve Health's build does);
 # the repo's own index.html does not, so self-hosted copies stay unchanged.

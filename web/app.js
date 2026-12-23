@@ -2,16 +2,17 @@
 // The spreadsheet screen (Evolve Grid) is web/sheet.js.
 // Page text is only ever set with textContent: file names are user data.
 import { openSheet, fileName } from './sheet.js';
-import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask } from './menu.js';
+import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask, closeMenu } from './menu.js';
 import { LocalStore } from './localstore.js';
-import { devicesScreen } from './devices.js';
+import { devicesScreen, signInSection } from './devices.js';
+import * as auth from './auth.js';
 import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from './pkg/evolve_drive_wasm.js';
 
 const CHUNK = 256 * 1024;
 const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
 // device: this device's keys, device seal v2. secret and state: what earlier versions kept (the device state v1 with the
 // Secret Key in plain text beside it); read only to move a device to v2, see openDevice.
-const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase' };
+const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 
@@ -113,8 +114,8 @@ function saveDevice(passphrase) {
   localStorage.removeItem(LS.secret);
   localStorage.removeItem(LS.state);
 }
-// Only this app's own keys: the page may share an origin with other tools.
-const forgetDevice = () => { for (const k of Object.values(LS)) localStorage.removeItem(k); };
+// Only this app's own keys: the page may share an origin with other tools. Also ends a remembered sign-in.
+const forgetDevice = () => { for (const k of Object.values(LS)) localStorage.removeItem(k); auth.stopIdle(); return auth.wipe(); };
 
 // This device's keys for `pass`. A device set up by an earlier version holds the device state v1 with the Secret Key in
 // plain text beside it: its first unlock seals both as v2, reads that back and opens it, and only then deletes the plain
@@ -164,13 +165,121 @@ async function probeNode(url) {
 // Said next to every passphrase field that protects this device.
 const DEVICE_NOTE = 'This device keeps your Secret Key locked inside its keys, so on this device your passphrase alone protects your files: make it a strong one.';
 
-function start() {
+async function start() {
   node = localStorage.getItem(LS.node) || '';
   mode = localStorage.getItem(LS.mode) === 'local' ? 'local' : 'node';
   // A plain Secret Key from an earlier version goes when the seal holds it, or when nothing here uses it (no keys beside it).
   if (localStorage.getItem(LS.device) || !localStorage.getItem(LS.state)) localStorage.removeItem(LS.secret);
   if (!localStorage.getItem(LS.device) && !localStorage.getItem(LS.state)) return welcomeScreen();
+  if (auth.labsOn()) { listen(); if (await guarded(resumeSaved)) return; }
   unlockScreen();
+}
+
+// ---- Remember (Labs: ticked on the Devices screen; see web/auth.js) ----
+const rememberMode = async () => auth.effective(auth.settings(), await auth.originKind());
+
+/** Opens this device from a remembered sign-in, if a valid one is kept. True when it did. */
+async function resumeSaved() {
+  const sealed = localStorage.getItem(LS.device);
+  let account = '';
+  try { account = JSON.parse(sealed).account; } catch { return false; }
+  const key = await auth.recall(account, await rememberMode());
+  if (!key) return false;
+  try { engine = Engine.resume(sealed, key); }
+  catch { await auth.forget(); return false; }
+  finally { key.fill(0); }
+  await opened(false);
+  return true;
+}
+
+/** After the keys are open, with the passphrase or a remembered sign-in. */
+async function opened(withPassphrase) {
+  if (mode === 'local') local = await LocalStore.open(engine.accountId());
+  await restorePending();
+  if (auth.labsOn()) {
+    const e = await rememberMode();
+    if (withPassphrase) {
+      try { await keepSignIn(e); if (e.store === 'idb') auth.tell('unlocked'); }
+      catch { say('This browser could not keep you signed in, so Drive will ask for your passphrase next time.', true); }
+    }
+    auth.watchIdle(e.idleMs, idleLock, withPassphrase);
+  }
+  await driveScreen();
+}
+
+/** Keeps (or drops) the remembered sign-in for the current choice. D leaves the engine only as bytes, zeroed after. */
+async function keepSignIn(e) {
+  const key = engine.deviceKey();
+  try { await auth.remember(key, engine.accountId(), e); } finally { if (key) key.fill(0); }
+}
+
+// Unsent changes kept (sealed) when Drive locks: the next unlock carries them on. Read and deleted in one step, so only
+// one engine continues them (it takes over their CRDT peer). Not a Labs feature: data kept earlier is never left behind.
+async function restorePending() {
+  const kept = await auth.takePending(engine.accountId());
+  if (!kept) return;
+  try { engine.restoreCache(kept); }
+  catch {
+    await auth.keepPending(engine.accountId(), kept).catch(() => {}); // still sealed: kept for a later try, never dropped
+    say('Changes kept from before the last lock could not be restored this time. They are still kept on this device.', true);
+  }
+}
+async function keepUnsent(e) {
+  try { if (e.hasUnsent()) await auth.keepPending(e.accountId(), e.exportCache()); }
+  catch { say('Some changes had not been sent yet and could not be kept for the next unlock.', true); }
+}
+
+/**
+ * Lock with Remember on: this tab drops its keys and unsent changes are kept for the next unlock. `here`: this tab
+ * decided, so the record is deleted and the other tabs are told; otherwise another tab did that already.
+ */
+async function lockNow(here, why = '') {
+  clearInterval(pollTimer);
+  closeSheet();
+  closeMenu();
+  for (const d of document.querySelectorAll('.shade')) d.remove();
+  auth.stopIdle();
+  const old = engine;
+  engine = null;
+  if (old) { await keepUnsent(old); chain.then(() => old.free(), () => old.free()); }
+  if (here) { await auth.forget(); auth.tell('lock'); } else auth.forgetTab();
+  unlockScreen();
+  say(why);
+}
+const idleLock = () => guarded(() => lockNow(true, 'Locked after a time without use.'));
+async function logOut() {
+  await lockNow(true);
+  await auth.wipe();
+  say('Logged out. This browser no longer keeps you signed in.');
+}
+function listen() {
+  auth.hear((t) => guarded(async () => {
+    if (t === 'lock') { if (engine) await lockNow(false, 'Locked in another tab.'); else auth.forgetTab(); }
+    else if (t === 'unlocked') { if (!engine && auth.labsOn() && document.getElementById('btn-unlock')) await resumeSaved(); }
+    else if (engine) { if (auth.labsOn()) auth.watchIdle((await rememberMode()).idleMs, idleLock); else auth.stopIdle(); }
+  }));
+}
+/** The Labs switch. On: this sign-in is kept at once, as the current choice says. Off: it is forgotten everywhere. */
+async function setRemember(on) {
+  if (!on) { auth.stopIdle(); localStorage.removeItem(LS.labsRemember); await auth.wipe(); return; }
+  localStorage.setItem(LS.labsRemember, 'on');
+  listen();
+  const e = await rememberMode();
+  await keepSignIn(e);
+  auth.watchIdle(e.idleMs, idleLock, true);
+}
+/** A new choice in the Sign-in setting. */
+async function applySignIn(s) {
+  auth.saveSettings(s);
+  const e = await rememberMode();
+  await keepSignIn(e);
+  auth.watchIdle(e.idleMs, idleLock, true);
+}
+const rememberApi = () => ({ set: setRemember, apply: applySignIn });
+function signInScreen() {
+  clearInterval(pollTimer);
+  return guarded(async () => show(h('section', {}, await signInSection({ h, say, remember: rememberApi() }),
+    h('div', {}, h('button', { id: 'btn-signin-back', onclick: () => driveScreen() }, 'Back')))));
 }
 
 // The node address field. Starts empty unless a node answers on this page's own address.
@@ -298,22 +407,24 @@ function kitScreen() {
 }
 
 function unlockScreen() {
+  const note = h('p', { class: 'muted', id: 'remember-unlock' });
+  if (auth.labsOn()) rememberMode().then((e) => { note.textContent = auth.unlockNote(e); });
   show(h('section', {},
     h('p', {}, mode === 'local' ? 'Locked. Stored in this browser only.' : ['Locked. Node: ', h('code', {}, node)]),
     h('label', { for: 'pass' }, 'Passphrase'),
     h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),
+    auth.labsOn() ? note : '',
     h('div', {}, h('button', { id: 'btn-unlock', onclick: () => guarded(async () => {
       say('Unlocking...');
       engine = openDevice(document.getElementById('pass').value);
-      if (mode === 'local') local = await LocalStore.open(engine.accountId());
       say('');
-      await driveScreen();
+      await opened(true);
     }) }, 'Unlock'),
     h('button', { id: 'btn-forget', onclick: () => {
       const msg = mode === 'local'
         ? 'Remove this device\'s keys? The encrypted drive stays in this browser, but you will not be able to open it without the keys. Only do this if you have your Emergency Kit.'
         : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
-      if (confirm(msg)) { forgetDevice(); node = ''; welcomeScreen(); }
+      if (confirm(msg)) { forgetDevice().catch(() => {}); node = ''; welcomeScreen(); }
     } }, 'Remove this device'))));
 }
 
@@ -603,11 +714,13 @@ function render() {
       wrap),
     h('section', { class: 'foot' },
       mode === 'local'
-        ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.')]
+        ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.'),
+          auth.labsOn() ? h('button', { id: 'btn-signin', onclick: signInScreen }, 'Sign-in') : '']
         : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices'),
           labsPass() ? h('button', { id: 'btn-change-pass', onclick: changePassScreen }, 'Change passphrase') : ''],
       h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await sync(); render(); say('Synced.'); }) }, 'Sync now'),
-      h('button', { id: 'btn-lock', onclick: () => { clearInterval(pollTimer); closeSheet(); engine = null; unlockScreen(); } }, 'Lock')));
+      h('button', { id: 'btn-lock', onclick: () => { if (auth.labsOn()) return guarded(() => lockNow(true)); clearInterval(pollTimer); closeSheet(); engine = null; unlockScreen(); } }, 'Lock'),
+      auth.labsOn() ? h('button', { id: 'btn-logout', onclick: () => guarded(logOut) }, 'Log out') : ''));
 }
 
 async function upload(files) {
@@ -655,7 +768,7 @@ function showDevices() {
   closeSheet();
   pushRoute('#/'); // Back in the browser returns to where you were
   return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice,
-    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) } }));
+    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) }, remember: rememberApi() }));
 }
 
 // ---- change passphrase (Labs: shown only when ticked on the Devices screen; node mode only) ----
@@ -695,6 +808,8 @@ async function changePassphrase() {
   const already = await replaceKeyring(oldPass, newPass);
   try { localStorage.setItem(LS.device, engine.sealDevice(newPass)); localStorage.removeItem(LS.secret); }
   catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
+  // a kept sign-in holds the device key of the old seal: keep the new one instead
+  if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
   say(already
     ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
     : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');
@@ -846,4 +961,4 @@ async function moveToNode() {
 
 await init();
 say('');
-start();
+await start();

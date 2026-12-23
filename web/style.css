@@ -319,3 +319,6 @@ label.palbtn { margin: 0; }
 .condbox .small { font-size: 0.8rem; }
 .swatch { display: inline-block; width: 1rem; height: 0.8rem; border: 1px solid var(--line2); border-radius: 2px; }
 .swatch.none { background: linear-gradient(135deg, transparent 45%, var(--danger) 45%, var(--danger) 55%, transparent 55%); }
+/* the Sign-in setting (Labs "stay signed in", web/auth.js) */
+#signin { margin: 1rem 0; }
+#signin select { max-width: 100%; }

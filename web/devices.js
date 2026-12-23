@@ -8,6 +8,10 @@
 // checks only that the request is signed by a registered device). This screen never offers to revoke the device
 // you are using, so it cannot be done by accident; to retire this device, revoke it from another one and then
 // use "Remove this device". Revoking stops the device syncing; it keeps the keys it already held.
+//
+// With the Labs switch "stay signed in" on, the screen also has the Sign-in setting (signInSection, see web/auth.js).
+
+import { labsOn as rememberOn, settings, effective, describe, originKind, IDLE_MINUTES } from './auth.js';
 
 /** "A1B2-C3D4-E5F6": the first 12 hex characters of the device key, for telling devices apart. */
 export const fingerprint = (key) => (key.slice(0, 12).toUpperCase().match(/.{1,4}/g) || []).join('-');
@@ -28,9 +32,9 @@ export function ago(secs, now = Date.now() / 1000) {
 }
 
 /**
- * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename(), labs }.
+ * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename(), labs, remember }.
  * `rename(label)` asks for and stores this device's own label. `labs`: { on(), set(on) } for the "Change passphrase"
- * test feature, kept on this device only.
+ * test feature, kept on this device only. `remember`: { set(on), apply(settings) } for the "stay signed in" test feature.
  */
 export async function devicesScreen(api) {
   const { h, show, say } = api;
@@ -62,13 +66,18 @@ export async function devicesScreen(api) {
         h('td', { class: 'dev-times muted' }, `Added ${d.added ? day(d.added) : 'unknown'}`, h('br'), `Last used ${ago(d.last_seen)}`),
         h('td', { class: 'dev-actions' }, actions));
     });
+    const signIn = api.remember && rememberOn() ? await signInSection(api) : '';
     show(h('section', {},
       h('h2', {}, 'Devices'),
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),
       h('table', { id: 'devices' }, h('tbody', {}, rows)),
       h('p', { class: 'muted' }, 'Revoking a device stops it syncing. Anything it already holds, including the keys, stays with it, so revoke a lost or untrusted device and treat what it could open as exposed. An AI assistant added with evolve-drive-mcp shows up here as "AI assistant (computer name)".'),
+      signIn,
       api.labs ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-change-pass', checked: api.labs.on(), onchange: (ev) => api.labs.set(ev.target.checked) }),
         ' Labs: show "Change passphrase" under your drive (still being tested; this device only)')) : '',
+      api.remember ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-remember', checked: rememberOn(),
+        onchange: (ev) => api.remember.set(ev.target.checked).then(draw, (e) => say(String(e.message || e), true)) }),
+        ' Labs: stay signed in on this device, and show "Log out" (still being tested; this browser only)')) : '',
       h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => api.back() }, 'Back'))));
   };
   const doRevoke = async (key, name) => {
@@ -83,4 +92,34 @@ export async function devicesScreen(api) {
     await draw();
   };
   await draw();
+}
+
+/**
+ * The Sign-in setting: how long this browser keeps you signed in. `api`: { h, say, remember: { apply(settings) } }.
+ * Where another app shares the address, the choices that outlive the tab are shown greyed.
+ */
+export async function signInSection(api) {
+  const { h } = api;
+  const where = await originKind();
+  const shared = where !== 'dedicated';
+  const s = settings();
+  const cur = shared && (s.mode === 'never' || s.mode === 'close') ? 'auto' : s.mode === 'idle' ? `idle-${s.idle}` : s.mode;
+  const opt = (value, label, off = false) => h('option', { value, selected: value === cur, disabled: off }, label);
+  const note = h('p', { class: 'muted', id: 'remember-note' }, describe(effective(s, where)));
+  const sel = h('select', { id: 'remember-mode', onchange: () => {
+    const [mode, n] = sel.value.split('-');
+    const next = { mode, idle: n ? Number(n) : s.idle };
+    note.textContent = describe(effective(next, where));
+    api.remember.apply(next).then(() => api.say('Saved.'), (e) => api.say(String(e.message || e), true));
+  } },
+  opt('auto', 'Automatic (recommended)'),
+  opt('never', 'Until I log out', shared),
+  ...IDLE_MINUTES.map((m) => opt(`idle-${m}`, `Lock after ${m} minute${m === 1 ? '' : 's'} without use`)),
+  opt('close', 'Until I close the browser', shared),
+  opt('ask', 'Ask for my passphrase every time'));
+  return h('div', { id: 'signin' },
+    h('h3', {}, 'Signing in on this device'),
+    h('label', { for: 'remember-mode' }, 'Stay signed in'), sel, note,
+    shared ? h('p', { class: 'muted', id: 'remember-shared' }, '"Until I log out" and "Until I close the browser" are available at drive.evolvetech.dev, where no other app shares the address.') : '',
+    h('p', { class: 'muted' }, 'Lock closes Drive in every tab. Log out does that too, and makes this browser forget that you signed in.'));
 }

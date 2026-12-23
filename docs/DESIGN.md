@@ -34,7 +34,13 @@ beyond sizes and timing; a revoked device that already holds the drive key (see 
 - **Device keys** (one set per device, never shared): Ed25519 and X25519. The account key signs a certificate
   for each device key. The node keeps the certificates and accepts a request only if a certified device signed
   it (method, path, time, body hash). Requests expire after 5 minutes.
-- A device stores its keys sealed under a local passphrase plus the Secret Key. KDF settings read from the node or from
+- A device stores its keys and the Secret Key in one seal, **device seal v2** (localStorage `evd.device`, JSON
+  `{v: 2, account, kdf, salt, ct}`): Argon2id over the trimmed passphrase with a 16-byte salt, then BLAKE3
+  `derive("evolve-drive v2 device key", ...)`, gives the device key D, which seals `{keyring, device, secret_key}` with
+  XChaCha20-Poly1305 (AAD `evolve-drive/v2/device-state\n<account>`). The passphrase alone opens it: a copy of the
+  browser's storage can still be attacked by guessing the passphrase offline, which is why the page asks for a strong
+  one. Earlier versions kept the Secret Key in plain text (`evd.secretKey`) beside a v1 seal (`evd.sealedState`); see
+  Signing in for the move. KDF settings read from the node or from
   storage are clamped (at most 256 MiB, 10 passes, 4 lanes) before use, so a hostile node cannot make the page hang.
   A new seal outside that range is refused before any work, so no keyring is sealed that could not be opened again.
 
@@ -101,6 +107,59 @@ it would leave the node holding the copy under the old passphrase.
   address check, a plain `GET /v1/health`, follows one.
 - The Rust client (`crates/node/src/client.rs`) has the same calls (`fetch_keyring_versioned`, `replace_keyring`); no
   command uses them yet.
+
+## Signing in
+
+**The Secret Key leaves plain storage (always on).** A new device writes only the v2 seal. A device set up by an
+earlier version moves at its first unlock: the page seals the keys and the Secret Key as v2, reads that back and opens
+it, compares account, device key and recovery token, and only then deletes `evd.secretKey`. If any step fails, the device
+opens as before and tries again at the next unlock. At start, a plain Secret Key is deleted when a v2 seal exists (a
+copy from before) or when there are no keys beside it. The v1 seal stays for one release, but without the Secret Key it
+no longer opens: a version from before this one shows the lock screen and cannot unlock until it is updated again (or
+the device signs in again with the Emergency Kit or another device). A device that is never unlocked again keeps its
+plain copy, since the passphrase is needed to seal it.
+
+**Staying signed in** (Labs, off by default: "stay signed in" on the Devices screen, kept in that browser). With it off
+nothing below is stored and Lock works as before. With it on, the Devices screen shows **Signing in on this device**
+(a browser-only drive: a **Sign-in** button) and the drive shows **Log out** beside Lock. Choices, per browser, never
+synced (`evd.remember`):
+
+- **Automatic** (default): "Until I log out" where Drive has its address to itself, "this tab only" elsewhere.
+- **Until I log out**: signed in until Lock or Log out, also after the browser closes.
+- **Lock after 1, 5, 10, 30 or 60 minutes without use**, in every tab.
+- **Until I close the browser**.
+- **Ask for my passphrase every time** (as with Labs off).
+
+*Where.* Every app on one address can read Drive's storage and use its browser keys, so an address counts as Drive's own
+only if a node serves the page (same-origin `/v1/health` answers `evolve-drive-node`), its host is in `hosts.json` next to
+the page (`scripts/publish-site.sh` writes `["drive.evolvetech.dev"]`; self-hosters on a static host add theirs), or it is
+`localhost`. Anywhere else (www.evolvetech.dev) "Until I log out" and "Until I close the browser" are greyed, and every
+choice keeps the sign-in for this tab only (sessionStorage). Leaving Drive by a link on the page ends it; Back and the
+address bar do not.
+
+*How.* At unlock the page makes, once, a non-extractable AES-256-GCM key W in IndexedDB `evd-session` and keeps D wrapped
+under W (random 96-bit IV, AAD `evd-session/v1\n<account>\n<mode>\n<marker>`): in `evd-session` (key `rec`), or in
+sessionStorage `evd.session` for this tab only. "Until I close the browser" also sets a session cookie `evd_open`
+holding a random marker the record must match (SameSite=Strict, Secure on https; not secret). On load the record is
+refused and deleted if the idle time is past, the marker is missing or different, or the account or mode changed;
+otherwise D goes to the WASM engine as bytes (`Engine.resume`) and the page zeroes them.
+
+*Idle.* Tabs write use (keys, pointer, wheel, focus; not sync) to localStorage `evd.active`, at most every 15 s. Each tab
+checks every 30 s, when shown or hidden, at the first use after the limit, and on load before any resume.
+
+*Lock and Log out.* Lock: every Drive tab drops its keys (BroadcastChannel `evd-auth`, `{t: "lock"}`; no secrets) and
+the record and cookie are deleted; W, the seal and the settings stay. An unlock posts `{t: "unlocked"}` and the other
+tabs open from the new record (not for this tab only). Log out: Lock, plus deleting `evd-session` (W included),
+`evd.session`, the cookie and `evd.active`. It keeps the seal, node, mode, settings, Labs and browser-only drive data.
+With the switch on, changes not yet sent when Drive locks (by itself or by hand) are kept in IndexedDB `evd-pending`,
+sealed by the core's cache (`export_cache`), one entry per tab, and carried on by the next unlock (`restore_cache`); an
+entry is read and deleted in one step so only one engine continues it.
+
+*Limits.* Scripts on the same address can use W, hence the rule on where. W and the record are on disk in the browser
+profile (Chrome writes sessionStorage to disk too): a copy of the profile opens the drive under every choice except
+"Ask". After a browser closes while unlocked, an expired record stays on disk until Drive next opens. Browsers that
+restore the last session keep session cookies, so "Until I close the browser" may not lock; the idle limit is the hard
+bound. Log out does not tell the node yet (codes come later).
 
 ## Root slots (Evolve account records)
 
@@ -507,7 +566,8 @@ flat `row,col` map with the id based model above.
   new device and every later passphrase change fail (or the old passphrase works again), while devices already signed in
   keep working from their own sealed keys. Revoking that device does not undo it, and no repair action exists yet.
 - The update log is never compacted and the whole log is pulled at start. Fine for thousands of operations,
-  not for years of heavy use. Nothing is cached locally except the sealed keys.
+  not for years of heavy use. Nothing is cached locally except the sealed keys (and, with "stay signed in" on, sealed
+  changes not yet sent when Drive locked).
 - Whole files pass through browser memory on download (chunks are encrypted one at a time on upload).
 - No garbage collection of blobs, no history or undo UI, no search, no previews.
 - The node is for one person: **registration needs a setup code** (generated on first start into the data folder and
