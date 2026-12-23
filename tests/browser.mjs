@@ -185,7 +185,7 @@ try {
   {
     const baseR = await startNode('node-remember', ['--app', join(root, 'web')]); // serves the page: a dedicated address
     const baseS = await startNode('node-shared', ['--origin', hosted]); // the static page is a shared address
-    const PR = 'remember passphrase one', PS = 'shared tab passphrase', PL = 'remember local passphrase';
+    const PR = 'remember passphrase one', PS = 'shared tab passphrase', PL = 'remember local passphrase', PM = 'move passphrase one';
     const statusHas = (d, text, what) => d.waitFor(`document.getElementById("status").textContent.includes(${JSON.stringify(text)})`, what);
     const isUnlocked = 'document.getElementById("file-input") && !document.getElementById("btn-unlock")';
     const unlocked = (d, what, ms) => d.waitFor(isUnlocked, what, ms);
@@ -231,7 +231,8 @@ try {
     assert.equal(await R.eval('!!document.getElementById("btn-logout") || !!document.getElementById("btn-signin")'), false, 'no Log out or Sign-in with the switch off');
     const h0 = await held(R);
     assert.deepEqual(h0, { local: ['evd.device', 'evd.mode', 'evd.node'], session: [], dbs: [], cookies: [] }, 'flag off: only the device seal and the node, nothing for Remember');
-    const seal = JSON.parse(await R.eval('localStorage.getItem("evd.device")'));
+    const rSealStr = await R.eval('localStorage.getItem("evd.device")');
+    const seal = JSON.parse(rSealStr);
     assert.deepEqual([seal.v, seal.kdf, Object.keys(seal).sort()], [2, { m_kib: 65536, t: 3, p: 1 }, ['account', 'ct', 'kdf', 'salt', 'v']]);
     const R2 = await newDevice('R2', R.ctx);
     await R2.view(1000, 760);
@@ -277,6 +278,64 @@ try {
     await unlock(R, PR, 'the next unlock opens v2 with the passphrase alone');
     await R.click('#btn-sync'); await statusHas(R, 'Synced.', 'syncs after the v2 unlock');
     console.log('browser test: remember secret_key_not_in_clear_after_migration ok (old layout moved at the first unlock, read back, plain Secret Key gone from storage, page and console, same account, still syncs)');
+
+    // ---- the move to v2 never loses the only working key: a browser-only drive, switch off ----
+    const M = await newDevice('M');
+    await M.view(1000, 760);
+    await M.open(baseR + '/');
+    await M.waitFor('document.getElementById("btn-start-local")', 'welcome (move)');
+    await M.click('#btn-start-local');
+    await M.waitFor('document.getElementById("btn-create-local")', 'local screen (move)');
+    await M.fill('#pass', PM); await M.click('#btn-create-local');
+    await M.waitFor('document.getElementById("kit-secret")', 'kit (move)');
+    await M.click('#kit-saved'); await M.click('#btn-kit-continue');
+    await unlocked(M, 'browser-only drive (move)');
+    await M.click('#btn-new'); await pick(M, 'mi-newfolder'); await askName(M, 'Kept Folder');
+    const keptFolder = '[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Kept Folder")';
+    await M.waitFor(keptFolder, 'a folder in the browser-only drive');
+    const mAccount = JSON.parse(await M.eval('localStorage.getItem("evd.device")')).account;
+    // the layout an earlier version writes (v1 state and the plain key, made from this drive's own keys), with `device`
+    // as evd.device beside it (null: none)
+    const oldLayout = (device) => M.eval(`(async () => {
+      const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href);
+      const e = m.Engine.unlockV2(localStorage.getItem('evd.device'), ${JSON.stringify(PM)});
+      const sk = e.secretKey();
+      localStorage.setItem('evd.secretKey', sk); localStorage.setItem('evd.sealedState', e.sealState(${JSON.stringify(PM)})); e.free();
+      const dev = ${JSON.stringify(device)}; if (dev === null) localStorage.removeItem('evd.device'); else localStorage.setItem('evd.device', dev);
+      return sk; })()`);
+    const moved = async (d, what) => {
+      assert.equal(JSON.parse(await d.eval('localStorage.getItem("evd.device")')).account, mAccount, `${what}: evd.device is this drive's own seal`);
+      assert.equal(await d.eval('localStorage.getItem("evd.secretKey")'), null, `${what}: then the plain key goes`);
+      await d.waitFor(keptFolder, `${what}: the drive is intact`);
+    };
+    // an older version wrote v1 and the key after a v2 seal of something else (Remove this device left it behind)
+    let mKey = await oldLayout(rSealStr);
+    await M.reload();
+    await locked(M, 'a foreign seal beside v1: lock screen');
+    assert.equal(await M.eval('localStorage.getItem("evd.secretKey")'), mKey, 'the plain key survives the load while v1 is beside it');
+    await unlock(M, PM, 'v1 opens first and is moved again');
+    await moved(M, 'foreign seal');
+    // a move cut short: a seal of the same keys was stored, the key not yet deleted
+    mKey = await oldLayout(await M.eval('localStorage.getItem("evd.device")'));
+    await M.reload();
+    await locked(M, 'a move cut short: lock screen');
+    assert.equal(await M.eval('localStorage.getItem("evd.secretKey")'), mKey, 'the plain key survives the load');
+    await unlock(M, PM, 'the move is made again');
+    await moved(M, 'move cut short');
+    // two tabs unlock the old layout at once
+    await oldLayout(null);
+    const M2 = await newDevice('M2', M.ctx);
+    await M2.view(1000, 760);
+    await M2.open(baseR + '/'); await M.reload();
+    await locked(M, 'two tabs: first'); await locked(M2, 'two tabs: second');
+    await Promise.all([M, M2].map((d) => d.eval(`(() => { document.getElementById('pass').value = ${JSON.stringify(PM)}; document.getElementById('btn-unlock').click(); return true; })()`)));
+    await unlocked(M, 'two tabs: first unlocked'); await unlocked(M2, 'two tabs: second unlocked');
+    await moved(M, 'two tabs');
+    await M2.reload();
+    await unlock(M2, PM, 'the stored seal opens after two tabs moved at once');
+    await M2.waitFor(keptFolder, 'two tabs: the drive is intact');
+    await M2.close();
+    console.log('browser test: remember M1 ok (a foreign seal beside v1 and the plain key: the key survives the load, the unlock opens v1 and moves it again; a move cut short is made again; two tabs moving at once keep a working seal)');
 
     // ---- the Labs switch, on a dedicated address ----
     await openDevices(R);
@@ -498,9 +557,9 @@ try {
     console.log('browser test: remember browser-only drive ok (Sign-in button, refresh keeps the drive open with its data)');
 
     // no passphrase anywhere it could leak, and no policy errors
-    for (const d of [R, S, L2]) {
+    for (const d of [R, S, L2, M]) {
       const where = await d.eval(`JSON.stringify([document.documentElement.outerHTML, location.href, Object.values(localStorage), Object.values(sessionStorage), document.cookie])`);
-      for (const pw of [PR, PS, PL]) {
+      for (const pw of [PR, PS, PL, PM]) {
         assert.ok(!where.includes(pw), `${d.name}: a passphrase is in the page, address or storage`);
         assert.ok(![...d.logs, ...d.said].some((l) => l.includes(pw)), `${d.name}: a passphrase is in the console`);
       }

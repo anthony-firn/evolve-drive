@@ -110,14 +110,33 @@ it would leave the node holding the copy under the old passphrase.
 
 ## Signing in
 
-**The Secret Key leaves plain storage (always on).** A new device writes only the v2 seal. A device set up by an
-earlier version moves at its first unlock: the page seals the keys and the Secret Key as v2, reads that back and opens
-it, compares account, device key and recovery token, and only then deletes `evd.secretKey`. If any step fails, the device
-opens as before and tries again at the next unlock. At start, a plain Secret Key is deleted when a v2 seal exists (a
-copy from before) or when there are no keys beside it. The v1 seal stays for one release, but without the Secret Key it
-no longer opens: a version from before this one shows the lock screen and cannot unlock until it is updated again (or
-the device signs in again with the Emergency Kit or another device). A device that is never unlocked again keeps its
-plain copy, since the passphrase is needed to seal it.
+**The Secret Key leaves plain storage (always on).** A new device writes only the v2 seal (`evd.device`). A device set
+up by an earlier version holds the v1 state (`evd.sealedState`) with the Secret Key in plain text beside it
+(`evd.secretKey`), and moves at its next unlock. The order:
+
+1. At start, the plain Secret Key is deleted only when no v1 state is beside it (it opens nothing). Otherwise it stays
+   until an unlock has moved it, even if a v2 seal exists too: an older version may have written v1 after that seal (its
+   "Remove this device" left `evd.device` behind), or a move was cut short.
+2. At unlock, while v1 and the plain key are both here, v1 is opened first. If the passphrase does not open it, the v2
+   seal is tried, and the plain key goes only if that seal holds the same Secret Key (same recovery token).
+3. Having opened v1, the page seals v2 in memory and opens that seal again, checking account, device key and recovery
+   token, before storing anything.
+4. It stores the seal, reads it back and checks it is the same text.
+5. Only then is `evd.secretKey` deleted.
+6. On any failure the plain key stays (the next unlock tries again); a seal this unlock stored is taken back only if it
+   is still the one stored, so a second tab moving at the same time keeps its seal.
+
+Change passphrase writes v2 and deletes a plain key only if the new seal holds that same Secret Key. A device that is
+never unlocked again keeps its plain copy, since the passphrase is needed to seal it.
+
+**Rolling back below this version is one-way.** The v1 state stays, but once the plain Secret Key is gone it no longer
+opens: a version from before this one shows the lock screen and cannot unlock until it is updated again (or the device
+signs in again with the Emergency Kit or another device). Moving Drive's storage to another address (the
+www.evolvetech.dev to drive.evolvetech.dev move) must carry `evd.device`, `evd.sealedState` and `evd.secretKey`
+together (whichever exist), with `evd.node`, `evd.mode` and `evd.localAccount`; it may carry `evd.remember`,
+`evd.labs.remember`, `evd.labs.changePassphrase` and IndexedDB `evd-pending` (sealed unsent changes). It must never carry
+IndexedDB `evd-session` or sessionStorage `evd.session` (a remembered sign-in); `evd.active` and `evd.lockedAt` need not
+move.
 
 **Staying signed in** (Labs, off by default: "stay signed in" on the Devices screen, kept in that browser). With it off
 nothing below is stored and Lock works as before. With it on, the Devices screen shows **Signing in on this device**

@@ -117,28 +117,51 @@ function saveDevice(passphrase) {
 // Only this app's own keys: the page may share an origin with other tools. Also ends a remembered sign-in.
 const forgetDevice = () => { for (const k of Object.values(LS)) localStorage.removeItem(k); auth.stopIdle(); return auth.wipe(); };
 
-// This device's keys for `pass`. A device set up by an earlier version holds the device state v1 with the Secret Key in
-// plain text beside it: its first unlock seals both as v2, reads that back and opens it, and only then deletes the plain
-// Secret Key. The v1 state stays for one release (useless without that Secret Key), so an earlier version still finds a
-// locked device rather than an empty one. If the move fails, the device opens as before and tries again next time.
+// This device's keys for `pass`. An earlier version kept the device state v1 (evd.sealedState) with the Secret Key in
+// plain text beside it (evd.secretKey). While both are here they come first, even if a v2 seal exists too (an older
+// version may have written them after it, or a move to v2 was cut short): the unlock opens v1 and moves it to v2 (see
+// moveToV2). If the passphrase does not open v1, the v2 seal is tried. The plain key is deleted only once a stored,
+// checked v2 seal holds that same Secret Key.
 function openDevice(pass) {
-  const sealed = localStorage.getItem(LS.device);
+  const sealed = localStorage.getItem(LS.device), v1 = localStorage.getItem(LS.state), sk = localStorage.getItem(LS.secret);
+  if (v1 && sk) {
+    let e = null;
+    try { e = Engine.unlock(v1, pass, sk); }
+    catch (err) {
+      if (!sealed) throw err;
+      e = Engine.unlockV2(sealed, pass);
+      dropPlainKeyIfHeld(e, sk); // this seal already holds that Secret Key (its move to v2 was cut short)
+      return e;
+    }
+    moveToV2(e, pass);
+    return e;
+  }
   if (sealed) return Engine.unlockV2(sealed, pass);
-  const v1 = localStorage.getItem(LS.state), sk = localStorage.getItem(LS.secret);
-  if (!v1 || !sk) throw new Error('This device\'s keys are incomplete, so it cannot be unlocked. Remove this device, then sign in again (on a node: with a code from another device or your Emergency Kit).');
-  const e = Engine.unlock(v1, pass, sk);
+  throw new Error('This device\'s keys are incomplete, so it cannot be unlocked. Remove this device, then sign in again (on a node: with a code from another device or your Emergency Kit).');
+}
+// Seals `e` as v2 and checks, before storing it, that the seal opens to the same keys; stores it, reads it back, and only
+// then deletes the plain Secret Key. On any failure the plain key stays (the next unlock tries again) and a seal this call
+// stored is taken back, but only if it is still the one stored (another tab may have stored its own since).
+function moveToV2(e, pass) {
+  let wrote = null;
   try {
-    localStorage.setItem(LS.device, e.sealDevice(pass));
-    const back = Engine.unlockV2(localStorage.getItem(LS.device), pass);
+    const s = e.sealDevice(pass);
+    const back = Engine.unlockV2(s, pass);
     const same = back.accountId() === e.accountId() && back.devicePub() === e.devicePub() && back.recoveryToken() === e.recoveryToken();
     back.free();
-    if (!same) throw new Error('the stored keys are not this device\'s keys');
+    if (!same) throw new Error('the new seal does not hold this device\'s keys');
+    localStorage.setItem(LS.device, s);
+    wrote = s;
+    if (localStorage.getItem(LS.device) !== s) throw new Error('the browser did not keep the new seal');
     localStorage.removeItem(LS.secret);
   } catch (err) {
-    localStorage.removeItem(LS.device);
+    if (wrote && localStorage.getItem(LS.device) === wrote) localStorage.removeItem(LS.device);
     console.error('This device\'s keys could not be moved to the new format; it tries again at the next unlock:', String((err && err.message) || err));
   }
-  return e;
+}
+// The plain Secret Key goes once the open engine `e` (from the stored v2 seal) holds the same one: same recovery token.
+function dropPlainKeyIfHeld(e, sk) {
+  try { if (sk && recoveryTokenFor(sk) === e.recoveryToken()) localStorage.removeItem(LS.secret); } catch { /* not a key: left alone */ }
 }
 
 // ---- node address ----
@@ -168,9 +191,11 @@ const DEVICE_NOTE = 'This device keeps your Secret Key locked inside its keys, s
 async function start() {
   node = localStorage.getItem(LS.node) || '';
   mode = localStorage.getItem(LS.mode) === 'local' ? 'local' : 'node';
-  // A plain Secret Key from an earlier version goes when the seal holds it, or when nothing here uses it (no keys beside it).
-  if (localStorage.getItem(LS.device) || !localStorage.getItem(LS.state)) localStorage.removeItem(LS.secret);
-  if (!localStorage.getItem(LS.device) && !localStorage.getItem(LS.state)) return welcomeScreen();
+  // A plain Secret Key from an earlier version is deleted here only when no v1 state is beside it (nothing it opens);
+  // otherwise the next unlock moves it into a v2 seal first (openDevice).
+  const v1 = localStorage.getItem(LS.state);
+  if (!v1) localStorage.removeItem(LS.secret);
+  if (!localStorage.getItem(LS.device) && !v1) return welcomeScreen();
   if (auth.labsOn()) { listen(); if (await guarded(resumeSaved)) return; }
   unlockScreen();
 }
@@ -806,7 +831,7 @@ async function changePassphrase() {
   if (newPass === oldPass) throw new Error(`The new passphrase is the same as the current one. ${NOTHING}`);
   say('Changing the passphrase (this takes a moment)...');
   const already = await replaceKeyring(oldPass, newPass);
-  try { localStorage.setItem(LS.device, engine.sealDevice(newPass)); localStorage.removeItem(LS.secret); }
+  try { localStorage.setItem(LS.device, engine.sealDevice(newPass)); dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret)); }
   catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
   // a kept sign-in holds the device key of the old seal: keep the new one instead
   if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
