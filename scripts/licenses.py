@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Lists the licence of every third-party crate that ships in a normal (non-dev) build.
+"""Lists the licence of every third-party crate that ships in a normal (non-dev) build, for the web app and each
+release platform.
 Usage: python3 -I scripts/licenses.py [--all]   (prints a count per licence; --all lists crates)
 Fails (exit 1) if any shipped crate has a licence outside the allow-list below."""
 import json, subprocess, sys, collections
@@ -16,20 +17,27 @@ def ok(expr):
         return all(p.strip(" ()") in ALLOW for p in a.split(" AND "))
     return any(alt(a) for a in expr.replace("/", " OR ").split(" OR "))
 
-meta = json.loads(subprocess.check_output(
-    ["cargo", "metadata", "--format-version", "1", "--locked", "--all-features", "--filter-platform", "wasm32-unknown-unknown"]))
-nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-pk = {p["id"]: p for p in meta["packages"]}
-members = set(meta["workspace_members"])
-seen, stack = set(), list(members)
-while stack:
-    i = stack.pop()
-    if i in seen: continue
-    seen.add(i)
-    for d in nodes[i]["deps"]:
-        if any(k["kind"] in (None, "build") for k in d["dep_kinds"]):
-            stack.append(d["pkg"])
-rows = sorted((pk[i]["name"], pk[i]["version"], pk[i]["license"] or "UNKNOWN") for i in seen if i not in members)
+# The web app (wasm32) and the native programs on every platform the MCP server is released for (the TLS stack has
+# platform-specific crates: the certificate store differs per system).
+PLATFORMS = ["wasm32-unknown-unknown", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
+             "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
+found = set()
+for platform in PLATFORMS:
+    meta = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--all-features", "--filter-platform", platform]))
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    pk = {p["id"]: p for p in meta["packages"]}
+    members = set(meta["workspace_members"])
+    seen, stack = set(), list(members)
+    while stack:
+        i = stack.pop()
+        if i in seen: continue
+        seen.add(i)
+        for d in nodes[i]["deps"]:
+            if any(k["kind"] in (None, "build") for k in d["dep_kinds"]):
+                stack.append(d["pkg"])
+    found |= {(pk[i]["name"], pk[i]["version"], pk[i]["license"] or "UNKNOWN") for i in seen if i not in members}
+rows = sorted(found)
 bad = [r for r in rows if not ok(r[2]) and r[0] not in EXCEPTIONS]
 for r in rows:
     if r[0] in EXCEPTIONS: print("exception:", r[0], r[1], r[2], "-", EXCEPTIONS[r[0]])

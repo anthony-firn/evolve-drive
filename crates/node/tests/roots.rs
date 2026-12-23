@@ -181,7 +181,7 @@ impl Node {
     /// A new account on the node, with its first device (the Drive app's side of a leaf handoff).
     fn account(&self) -> Drive {
         let (d, reg) = Drive::create_account("first sample passphrase", KdfParams::FAST).unwrap();
-        Client::new(&self.url).register(&d, &reg, CODE).unwrap();
+        Client::new(&self.url).unwrap().register(&d, &reg, CODE).unwrap();
         d
     }
     /// A claim signed by device `d` at `time`.

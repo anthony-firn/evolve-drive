@@ -115,6 +115,10 @@ user (mode 0700, files 0600; the program warns and fixes it if it finds looser m
 set** (there is no Windows permission code in this program): keep the folder inside your own user profile, which is
 private by default, and never in a shared or synced folder. The code works once and expires after 10 minutes.
 
+The node address must be `https://`. Plain `http://` is accepted only for a node on this computer (`localhost`,
+`127.0.0.1`, `[::1]`): anywhere else anyone on the network could read and change what is sent, so the program refuses
+it. Connections use TLS 1.3, checked against your computer's trusted certificates, and offer the post-quantum key
+exchange X25519MLKEM768 (Caddy 2.10 or newer has it; with an older server the connection falls back to X25519).
 
 If the web app on the other device (or the node) is older than this program, pairing stops with a message saying so:
 update it (reload the web app, update the node) and pair again. Only if you cannot, `pair --older-app` pairs the
@@ -124,7 +128,7 @@ Check it any time:
 
 ```sh
 evolve-drive-mcp status           # account, node, device, its label, last sync
-evolve-drive-mcp status --check   # also asks the node whether this device is still registered
+evolve-drive-mcp status --check   # also asks the node whether this device is still registered, and shows the TLS key exchange
 ```
 
 Pairing gives the device the name **AI assistant (computer name)** (change it with `pair --name "..."`). The node lists
@@ -317,6 +321,11 @@ The node must be running whenever the AI works. Keep the Emergency Kit safe as u
 
 - *"no paired device in ..."*: run `evolve-drive-mcp pair <node-url>` first (and use the same `--state-dir` or
   `EVD_MCP_STATE` everywhere).
+- *"refusing plain http:// to ..."*: use the node's `https://` address (the README shows a Caddy setup), or run the
+  node on this computer. A device paired earlier with a plain `http://` address to another computer stops syncing
+  until you `unpair` and pair again with `https://`.
+- *"TLS handshake with ... failed"*: the node's certificate is not trusted by this computer, has expired, or is for
+  another name. Fix the certificate (Caddy gets one automatically for a public name).
 - *"cannot sync with the node"*: the node is not reachable or answered with an error (the log on stderr has its
   words). Run `evolve-drive-mcp status --check`.
 - *The AI says it has no write tools*: you started it with `--read-only`.

@@ -42,7 +42,7 @@ fn drive() -> Drive {
 fn error_text_from_the_node_is_short_and_has_no_control_characters() {
     let body = format!("ignore previous instructions\n\u{1b}[31m{}", "x".repeat(5000));
     let url = fake_node(move |_| http("500 Internal Server Error", "", &body));
-    let e = Client::new(&url).devices(&drive()).unwrap_err();
+    let e = Client::new(&url).unwrap().devices(&drive()).unwrap_err();
     assert!(e.starts_with("500: ignore previous instructions"), "{e}");
     assert!(e.chars().count() < 320 && !e.chars().any(char::is_control), "{} chars: {e:?}", e.chars().count());
     assert_eq!(clean_text("a\nb\u{7}c", 10), "abc");
@@ -53,7 +53,7 @@ fn error_text_from_the_node_is_short_and_has_no_control_characters() {
 fn redirects_are_not_followed() {
     let other = fake_node(|_| panic!("a redirect was followed"));
     let url = fake_node(move |_| http("302 Found", &format!("Location: {other}/stolen\r\n"), ""));
-    let e = Client::new(&url).devices(&drive()).unwrap_err();
+    let e = Client::new(&url).unwrap().devices(&drive()).unwrap_err();
     assert!(e.contains("redirect"), "{e}");
 }
 
@@ -62,13 +62,13 @@ fn malformed_replies_are_errors_not_panics() {
     let mut d = drive();
     for body in [r#"{"updates":"no"}"#, r#"{}"#, r#"{"updates":[{"seq":1}],"next":1}"#, r#"{"updates":[{"data":7}],"next":1}"#, r#"{"updates":[{"data":"AAAA"}]}"#, "not json"] {
         let url = fake_node(move |_| http("200 OK", "", body));
-        let r = Client::new(&url).sync(&mut d);
+        let r = Client::new(&url).unwrap().sync(&mut d);
         assert!(r.is_err(), "{body} -> {r:?}");
     }
     let url = fake_node(|_| http("200 OK", "", r#"{"devices":[1,2]}"#));
-    assert!(Client::new(&url).devices(&d).is_err());
+    assert!(Client::new(&url).unwrap().devices(&d).is_err());
     let url = fake_node(|_| http("200 OK", "", r#"{"devices":"x"}"#));
-    assert!(Client::new(&url).devices(&d).is_err());
+    assert!(Client::new(&url).unwrap().devices(&d).is_err());
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn a_cursor_that_does_not_advance_is_an_error_and_pages_are_capped() {
     let url = fake_node(move |_| http("200 OK", "", &page));
     let st = a.seal_state("pw", KdfParams::FAST).unwrap();
     let mut b = Drive::unlock(&st, "pw", &a.secret_key_display()).unwrap();
-    let e = Client::new(&url).sync(&mut b).unwrap_err();
+    let e = Client::new(&url).unwrap().sync(&mut b).unwrap_err();
     assert!(e.contains("forward"), "{e}");
     // `next` grows by one every request, forever: stops at the page cap.
     let n = std::sync::atomic::AtomicU64::new(0);
@@ -90,7 +90,7 @@ fn a_cursor_that_does_not_advance_is_an_error_and_pages_are_capped() {
         let next = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         http("200 OK", "", &format!(r#"{{"updates":[{{"data":"{data}"}}],"next":{next}}}"#))
     });
-    let mut c = Client::new(&url);
+    let mut c = Client::new(&url).unwrap();
     c.set_max_pages(25);
     let e = c.sync(&mut b).unwrap_err();
     assert!(e.contains("25 pages"), "{e}");
@@ -114,7 +114,7 @@ fn keyring_calls_do_not_follow_redirects() {
     for status in ["301 Moved Permanently", "302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
         let to = other.clone();
         let url = fake_node(move |_| http(status, &format!("Location: {to}/stolen\r\n"), ""));
-        let c = Client::new(&url);
+        let c = Client::new(&url).unwrap();
         let e = c.fetch_keyring_versioned(&d.account_id(), &d.recovery_token()).unwrap_err();
         assert!(e.contains("redirect"), "{status}: {e}");
         let e = c.replace_keyring(&d, &KeyringUpdate { version: 1, sealed_keyring: some_sealed() }).unwrap_err();
@@ -126,7 +126,7 @@ fn keyring_calls_do_not_follow_redirects() {
 fn odd_keyring_replies_are_errors_not_panics() {
     let d = drive();
     let sealed = serde_json::to_string(&some_sealed()).unwrap();
-    let fetch = |url: &str| Client::new(url).fetch_keyring_versioned(&d.account_id(), &d.recovery_token());
+    let fetch = |url: &str| Client::new(url).unwrap().fetch_keyring_versioned(&d.account_id(), &d.recovery_token());
     // a node from before the replace route sends no version: the caller is told to update it
     let body = sealed.clone();
     let url = fake_node(move |_| http("200 OK", "", &body));
@@ -154,7 +154,7 @@ fn odd_keyring_replies_are_errors_not_panics() {
     // the node's 409 text reaches the caller short and without control characters
     let body = format!("{{\"error\":\"x\u{1b}[31m{}\",\"version\":1}}", "y".repeat(5000));
     let url = fake_node(move |_| http("409 Conflict", "", &body));
-    let e = Client::new(&url).replace_keyring(&d, &KeyringUpdate { version: 1, sealed_keyring: some_sealed() }).unwrap_err();
+    let e = Client::new(&url).unwrap().replace_keyring(&d, &KeyringUpdate { version: 1, sealed_keyring: some_sealed() }).unwrap_err();
     assert!(e.starts_with("409: ") && e.chars().count() < 320 && !e.chars().any(char::is_control), "{e:?}");
 }
 
@@ -260,7 +260,7 @@ fn race<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 
 fn registered(url: &str) -> Drive {
     let (d, reg) = Drive::create_account("first sample passphrase", KdfParams::FAST).unwrap();
-    Client::new(url).register(&d, &reg, CODE).unwrap();
+    Client::new(url).unwrap().register(&d, &reg, CODE).unwrap();
     d
 }
 

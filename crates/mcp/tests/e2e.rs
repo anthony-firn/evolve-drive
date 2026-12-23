@@ -105,14 +105,14 @@ fn world() -> World {
     cfg.setup_code = Some(SETUP.into());
     cfg.max_accounts = 10;
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let client = Client::new(&node.url());
+    let client = Client::new(&node.url()).unwrap();
     let (mut a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     client.register(&a, &reg, SETUP).unwrap();
 
     // The new device (this program's pairing code) runs in a thread; this thread approves like the web app does.
     let (tx, rx) = std::sync::mpsc::channel();
     let url = node.url();
-    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(30), Duration::from_millis(50), false, |code| tx.send(code.to_string()).unwrap()));
+    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url).unwrap(), Duration::from_secs(30), Duration::from_millis(50), false, |code| tx.send(code.to_string()).unwrap()));
     let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let np = pair::nameplate(&code).unwrap();
     let req = client.get_pair_request(&np).unwrap();
@@ -363,12 +363,12 @@ fn wrong_code_is_rejected_and_nothing_is_stored() {
     let mut cfg = Config::new(node_dir.path().to_path_buf());
     cfg.setup_code = Some(SETUP.into());
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let client = Client::new(&node.url());
+    let client = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     client.register(&a, &reg, SETUP).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let url = node.url();
-    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(20), Duration::from_millis(50), false, |code| tx.send(code.to_string()).unwrap()));
+    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url).unwrap(), Duration::from_secs(20), Duration::from_millis(50), false, |code| tx.send(code.to_string()).unwrap()));
     let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let np = pair::nameplate(&code).unwrap();
     let req = client.get_pair_request(&np).unwrap();
@@ -389,13 +389,13 @@ fn an_older_approver_is_refused_unless_older_app_is_given() {
     let mut cfg = Config::new(node_dir.path().to_path_buf());
     cfg.setup_code = Some(SETUP.into());
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let client = Client::new(&node.url());
+    let client = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     client.register(&a, &reg, SETUP).unwrap();
     for allow_older in [false, true] {
         let (tx, rx) = std::sync::mpsc::channel();
         let url = node.url();
-        let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(20), Duration::from_millis(50), allow_older, |code| tx.send(code.to_string()).unwrap()));
+        let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url).unwrap(), Duration::from_secs(20), Duration::from_millis(50), allow_older, |code| tx.send(code.to_string()).unwrap()));
         let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let np = pair::nameplate(&code).unwrap();
         let mut req = client.get_pair_request(&np).unwrap();

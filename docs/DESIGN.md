@@ -108,6 +108,22 @@ show it only to the device you are adding. The nameplate alone (what the node se
 The earlier comparison-code scheme is gone. Pairing requests live in node memory for 10 minutes. Without any device,
 the Emergency Kit plus passphrase recovers the account and registers a new device.
 
+## The native client's connection (CLI, MCP server)
+
+The native client (`crates/node/src/client.rs`, used by `evolve-drive-mcp` and the tests) talks to a node over
+HTTPS with rustls: TLS 1.3 only, certificates checked against the computer's trust store (`rustls-native-certs`),
+no redirects. It offers the hybrid group **X25519MLKEM768** first (the post-quantum key exchange browsers and Caddy
+2.10+ use), built here from the vendored ML-KEM-768 and ring's X25519 (`crates/node/src/tls.rs`), with X25519, P-256
+and P-384 as fallbacks for older servers; `evolve-drive-mcp status --check` says which one the node agreed to.
+Plain `http://` is refused except to this computer (`localhost`, `127.0.0.1`, `[::1]`), with an error that says why.
+
+Before this, the client had no TLS at all: an `https://` node failed with "cannot make HTTPS request because no TLS
+backend is configured", and `http://` to any host was used as given, in clear.
+
+Why ring and not aws-lc-rs (rustls' default, which has X25519MLKEM768 built in): aws-lc-sys is a 67 MB C and
+assembly source tree (2,099 files, prebuilt Windows objects) built with a C toolchain, and cmake on some targets.
+ring is 7.7 MB, and ML-KEM is already vendored for pairing, so the hybrid costs about 200 lines of code (with its tests, 340).
+
 ## Changing the passphrase
 
 Labs, off by default: the web app shows **Change passphrase** under the drive only after "Labs" is ticked on the
@@ -694,7 +710,8 @@ flat `row,col` map with the id based model above.
 
 ## Licences
 
-Every crate that ships in a normal build of the workspace (241 with all features including `xlsx`, resolved for `wasm32-unknown-unknown`) was checked with
+Every crate that ships in a normal build of the workspace (348 with all features including `xlsx`, resolved for
+`wasm32-unknown-unknown` and each platform the MCP server is released for) was checked with
 `python3 -I scripts/licenses.py`, which fails on anything outside MIT, Apache-2.0, BSD, ISC, Zlib, CC0, Unlicense,
 Unicode-3.0 or BSL-1.0, except the two reviewed exceptions below.
 
@@ -707,11 +724,14 @@ Unicode-3.0 or BSL-1.0, except the two reviewed exceptions below.
 | ed25519-dalek, x25519-dalek | BSD-3-Clause |
 | argon2 | MIT OR Apache-2.0 |
 | spake2 (pairing, with hkdf, sha2, curve25519-dalek) | MIT OR Apache-2.0 |
-| libcrux-ml-kem and libcrux-sha3, -intrinsics, -platform, -secrets, -traits (ML-KEM for pairing v3; vendored in `vendor/`) | Apache-2.0 |
+| libcrux-ml-kem and libcrux-sha3, -intrinsics, -platform, -secrets, -traits (ML-KEM for pairing v3 and the TLS hybrid; vendored in `vendor/`) | Apache-2.0 |
 | getrandom, rand_core, zeroize, hex, base64, serde, serde_json | MIT OR Apache-2.0 |
 | wasm-bindgen | MIT OR Apache-2.0 |
 | axum, tokio, tower, tower-http (node) | MIT |
-| ureq (test client) | MIT OR Apache-2.0 |
+| ureq (native client: MCP server, tests) | MIT OR Apache-2.0 |
+| rustls (TLS for the native client), rustls-webpki, untrusted, rustls-pki-types | Apache-2.0 OR ISC OR MIT (webpki, untrusted: ISC; pki-types: MIT OR Apache-2.0) |
+| ring (X25519, AES-GCM, ChaCha20-Poly1305, signatures inside TLS) | Apache-2.0 AND ISC |
+| rustls-native-certs (the system's trust store), with openssl-probe, security-framework, core-foundation, schannel by platform | Apache-2.0 OR ISC OR MIT (the others MIT OR Apache-2.0; schannel: MIT) |
 | tempfile (tests) | MIT OR Apache-2.0 |
 | ironcalc, ironcalc_base (spreadsheet formulas, xlsx); their dependencies bitcode, chrono, regex-lite, zip, quick-xml, itertools, thiserror, flate2 | MIT OR Apache-2.0 (zip, quick-xml: MIT) |
 | zlib-rs (deflate for zip) | Zlib |

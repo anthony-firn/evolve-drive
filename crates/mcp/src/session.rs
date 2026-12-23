@@ -59,7 +59,7 @@ impl Session {
             policy.root = paths::parse_root(&r)?;
         }
         let (meta, drive) = state::load_cached(dir)?;
-        Ok(Session { drive, client: Client::new(&meta.node), policy, state_dir: Some(dir.to_path_buf()), label: meta.name.clone(), root_id: None, _lock: Some(lock) })
+        Ok(Session { drive, client: Client::new(&meta.node)?, policy, state_dir: Some(dir.to_path_buf()), label: meta.name.clone(), root_id: None, _lock: Some(lock) })
     }
 
     /// Saves the working state (unsent changes, sync position) to the state folder.

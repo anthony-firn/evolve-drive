@@ -107,7 +107,7 @@ fn signed_put(url: &str, d: &Drive, path: &str, body: &[u8], time: u64, client: 
 fn only_the_stored_version_plus_one_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let a = account(&c);
     assert_eq!(version(&c, &a), 0, "a new account's keyring is at version 0");
     let u = update(&c, &a, OLD, "second sample passphrase");
@@ -149,7 +149,7 @@ fn versions_stop_at_2_pow_53_minus_1() {
         st.create_account(&reg.account_id, &file, &reg.device_pub, &reg.cert, 1).unwrap();
     }
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     assert_eq!(version(&c, &a), MAX_KEYRING_VERSION - 1);
     let u = update(&c, &a, OLD, "second sample passphrase");
     assert_eq!(u.version, MAX_KEYRING_VERSION);
@@ -167,7 +167,7 @@ fn versions_stop_at_2_pow_53_minus_1() {
 fn a_revoked_device_cannot_replace_the_keyring() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let a = account(&c);
     let b = second_device(&c, &a, OLD);
     let u = update(&c, &b, OLD, "b sample passphrase");
@@ -190,7 +190,7 @@ fn a_replayed_request_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
     let url = node.url();
-    let c = Client::new(&url);
+    let c = Client::new(&url).unwrap();
     let a = account(&c);
     let b = second_device(&c, &a, OLD);
     let path = kpath(&a);
@@ -229,7 +229,7 @@ fn only_a_device_of_the_same_account_may_replace_it() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
     let url = node.url();
-    let c = Client::new(&url);
+    let c = Client::new(&url).unwrap();
     let a = account(&c);
     let x = account(&c); // another account on the same node
     let body = serde_json::to_vec(&update(&c, &a, OLD, "new sample passphrase")).unwrap();
@@ -261,7 +261,7 @@ fn the_body_is_checked_before_anything_is_stored() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
     let url = node.url();
-    let c = Client::new(&url);
+    let c = Client::new(&url).unwrap();
     let a = account(&c);
     let path = kpath(&a);
     let u = update(&c, &a, OLD, "new sample passphrase");
@@ -343,7 +343,7 @@ fn account_files_from_before_the_route_load_as_version_0() {
     let old = serde_json::json!({ "account_pub": reg.account_pub, "sealed_keyring": reg.sealed_keyring, "recovery_hash": reg.recovery_hash }).to_string();
     fs::write(acct.join("account.json"), &old).unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     // it loads: recovery and signed requests work, the version reads as 0, and reading changes nothing on disk
     assert_eq!(version(&c, &a), 0);
     assert!(opens(&c, &a, OLD));
@@ -363,7 +363,7 @@ fn account_files_from_before_the_route_load_as_version_0() {
     // and the node still starts on it afterwards
     drop(node);
     let node = start(dir.path());
-    assert_eq!(version(&Client::new(&node.url()), &a), 1);
+    assert_eq!(version(&Client::new(&node.url()).unwrap(), &a), 1);
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn of_racing_devices_exactly_one_wins() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
     let url = node.url();
-    let c = Client::new(&url);
+    let c = Client::new(&url).unwrap();
     let a = account(&c);
     let b = second_device(&c, &a, OLD);
     let path = kpath(&a);
@@ -429,7 +429,7 @@ fn keyring_writes_are_rate_limited_per_client() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
     let url = node.url();
-    let a = account(&Client::new(&url));
+    let a = account(&Client::new(&url).unwrap());
     let path = kpath(&a);
     // 20 writes a minute per client, counted before anything else. 41 requests reach the limit even if a minute
     // boundary falls among them.
@@ -450,7 +450,7 @@ fn an_oversized_body_is_refused_without_being_read_whole() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
     let url = node.url();
-    let a = account(&Client::new(&url));
+    let a = account(&Client::new(&url).unwrap());
     // declares 1 MiB (under the node-wide 2 MiB limit), sends 16 KiB of it, then nothing more. Only a node that stops
     // reading at the route's 8 KiB answers; one that reads on waits for the rest (10 s idle timeout here).
     let host = url.trim_start_matches("http://");
@@ -484,7 +484,7 @@ fn the_route_never_answers_with_a_redirect() {
     cfg.web_dir = Some(web.path().to_path_buf());
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let url = node.url();
-    Client::new(&url).register(&a, &reg, CODE).unwrap();
+    Client::new(&url).unwrap().register(&a, &reg, CODE).unwrap();
     let p = kpath(&a);
     let token = ("x-evd-recovery", a.recovery_token());
     // the route and every path below it (the clients send no other spelling: their node address is an origin)
@@ -503,7 +503,7 @@ fn pages_of_an_allowed_origin_can_read_the_keyring_version() {
     cfg.origins = vec!["http://page.example".into()];
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
     let url = node.url();
-    let a = account(&Client::new(&url));
+    let a = account(&Client::new(&url).unwrap());
     let r = raw(&url, "GET", &kpath(&a), &[("origin", "http://page.example".into()), ("x-evd-recovery", a.recovery_token())], b"");
     assert_eq!(r.status, 200);
     assert_eq!(r.header("x-evd-keyring-version"), Some("0"));

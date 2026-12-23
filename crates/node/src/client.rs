@@ -1,10 +1,13 @@
 //! Blocking HTTP client for the node, used by tests and native tools. The browser app does the
-//! same calls with `fetch` (web/app.js).
+//! same calls with `fetch` (web/app.js). HTTPS through rustls with a post-quantum key exchange (crate::tls); plain
+//! http only to a node on this computer.
 
 use base64::Engine as _;
 use evolve_drive_core::keys::Sealed;
 use evolve_drive_core::{Drive, FileReader, KeyringUpdate, PairGrant, PairRequest, PairResponse, Registration};
+use crate::tls::{check_node_url, Tls};
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
@@ -20,6 +23,7 @@ pub struct DeviceInfo {
 pub struct Client {
     base: String,
     agent: ureq::Agent,
+    tls: Arc<Tls>,
     max_pages: usize,
 }
 
@@ -84,8 +88,23 @@ fn now() -> u64 {
 }
 
 impl Client {
-    pub fn new(base: &str) -> Client {
-        Client { base: base.trim_end_matches('/').to_string(), agent: ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).redirects(0).build(), max_pages: MAX_SYNC_PAGES }
+    /// A client for the node at `base` (`https://...`, or `http://` to this computer only: `tls::check_node_url`).
+    pub fn new(base: &str) -> Res<Client> {
+        Client::with_tls(base, Tls::system())
+    }
+
+    /// As `new`, with its own TLS trust (tests, or a node with its own certificate authority).
+    pub fn with_tls(base: &str, tls: Tls) -> Res<Client> {
+        check_node_url(base)?;
+        let tls = Arc::new(tls);
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).redirects(0).tls_connector(tls.clone()).build();
+        Ok(Client { base: base.trim_end_matches('/').to_string(), agent, tls, max_pages: MAX_SYNC_PAGES })
+    }
+
+    /// The key exchange of the last TLS handshake with the node ("X25519MLKEM768" is post-quantum), or None (plain
+    /// http to this computer, or no request yet).
+    pub fn key_exchange(&self) -> Option<String> {
+        self.tls.last_group().map(|g| format!("{g:?}"))
     }
 
     /// Lowers the most pages one sync reads (tests).

@@ -9,5 +9,6 @@
 pub mod client;
 pub mod server;
 pub mod store;
+pub mod tls;
 
 pub use server::{spawn, Config, NodeHandle, CSP};

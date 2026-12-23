@@ -8,7 +8,8 @@ use std::time::Duration;
 const HELP: &str = "evolve-drive-mcp: lets an AI assistant read and edit your Evolve Drive files and Evolve Grid spreadsheets.
 
 USAGE
-  evolve-drive-mcp pair <node-url> [--name NAME]   become a paired device (you approve a code in the web app)
+  evolve-drive-mcp pair <node-url> [--name NAME]   become a paired device (you approve a code in the web app); the
+                                                   node URL is https://, or http:// only to this computer (localhost)
   evolve-drive-mcp status [--check]                show the paired account, node and last sync (--check asks the node)
   evolve-drive-mcp unpair [--local-only]           revoke this device on the node, then move the local state aside
   evolve-drive-mcp [serve] [options]               run the MCP server on stdin/stdout (what AI clients start)
@@ -85,15 +86,12 @@ fn when(secs: u64) -> String {
 
 fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
     let [node] = a.pos.as_slice() else { return Err("usage: evolve-drive-mcp pair <node-url>   e.g. https://drive.example.org or http://127.0.0.1:8787".into()) };
-    if !(node.starts_with("https://") || node.starts_with("http://")) {
-        return Err("the node address must start with https:// or http://".into());
-    }
+    let c = Client::new(node)?; // https://, or http:// to this computer only
     let lock = state::Lock::acquire(dir)?; // a second pair, or a running server, on this folder is refused
     if state::exists(dir) {
         return Err(format!("{} already holds a paired device (run `evolve-drive-mcp status`, or `unpair` first)", dir.display()));
     }
     let name = a.name.clone().unwrap_or_else(|| format!("AI assistant ({})", state::hostname()));
-    let c = Client::new(node);
     let d = pairing::pair_new_device(&c, Duration::from_secs(a.timeout), Duration::from_secs(1), a.older_app, |code| {
         println!("Pairing code:  {code}\n");
         println!("Approve it on a device that is already signed in to your drive:");
@@ -136,10 +134,17 @@ fn status(a: &Args, dir: &PathBuf) -> Result<(), String> {
     println!("Paired       : {}", when(m.paired_at));
     println!("Last sync    : {}", state::last_sync(dir).map(when).unwrap_or_else(|| "never".into()));
     if a.check {
-        match Client::new(&m.node).devices(&d) {
+        let c = Client::new(&m.node);
+        match c.as_ref().map_err(|e| e.clone()).and_then(|c| c.devices(&d)) {
             Ok(list) if list.contains(&m.device_pub) => println!("Node check   : ok, this device is registered ({} device(s) on the account)", list.len()),
             Ok(_) => println!("Node check   : the node no longer lists this device (revoked). Run `unpair`, then `pair` again."),
             Err(e) => println!("Node check   : failed: {e}"),
+        }
+        match c.ok().and_then(|c| c.key_exchange()) {
+            Some(g) if g == "X25519MLKEM768" => println!("Transport    : TLS 1.3, {g} (post-quantum key exchange)"),
+            Some(g) => println!("Transport    : TLS 1.3, {g} (classical only: the node's HTTPS server has no post-quantum key exchange; Caddy 2.10 or newer has it)"),
+            None if m.node.starts_with("http://") => println!("Transport    : plain http (this computer only)"),
+            None => {}
         }
     }
     Ok(())
@@ -156,10 +161,12 @@ fn unpair(a: &Args, dir: &PathBuf) -> Result<(), String> {
                 // Take this device's label out of the drive first (best effort), so the Devices screen does not keep a name for it.
                 // Pull first: removing a label that this copy has not seen yet would record nothing.
                 let c = Client::new(&m.node);
-                if c.sync(&mut d).is_ok() && d.set_device_label("").is_ok() {
-                    let _ = c.sync(&mut d);
+                if let Ok(c) = &c {
+                    if c.sync(&mut d).is_ok() && d.set_device_label("").is_ok() {
+                        let _ = c.sync(&mut d);
+                    }
                 }
-                match Client::new(&m.node).revoke_device(&d, &m.device_pub) {
+                match c.and_then(|c| c.revoke_device(&d, &m.device_pub)) {
                     Ok(()) => println!("Revoked this device on the node: it can no longer sync."),
                     Err(e) => println!("Could not revoke this device on the node ({e}). Continuing with the local part; try again later or see docs/mcp.md."),
                 }

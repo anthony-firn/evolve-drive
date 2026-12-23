@@ -53,7 +53,7 @@ fn pattern(n: usize, seed: u8) -> Vec<u8> {
 fn two_devices_converge_through_a_node() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, mut b) = two_devices(&c);
 
     // A uploads a multi-chunk file into a folder.
@@ -101,7 +101,7 @@ fn two_devices_converge_through_a_node() {
 fn recovery_with_emergency_kit() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     assert!(c.register(&a, &reg, CODE).is_err(), "account id is taken");
@@ -129,7 +129,7 @@ fn recovery_with_emergency_kit() {
 fn node_rejects_bad_requests() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     let (other, oreg) = Drive::create_account("another passphrase", KdfParams::FAST).unwrap();
@@ -171,7 +171,7 @@ fn quota_is_enforced() {
     let mut cfg = config(dir.path());
     cfg.quota_bytes = 10_000;
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     a.put_file(None, "big.bin", &pattern(20_000, 1), 0).unwrap();
@@ -183,7 +183,7 @@ fn quota_is_enforced() {
 fn node_storage_has_no_plaintext() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, mut b) = two_devices(&c);
 
     let marker = b"PLAINTEXT-MARKER-0123456789-sample-contents";
@@ -249,7 +249,7 @@ fn node_storage_has_no_plaintext() {
 fn spreadsheets_converge_through_a_node() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, mut b) = two_devices(&c);
 
     let sid = a.new_sheet(None, "Shared sheet").unwrap();
@@ -319,7 +319,7 @@ fn registration_needs_the_setup_code_and_the_cap() {
     let mut cfg = config(dir.path());
     cfg.max_accounts = 1;
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let health: serde_json::Value = serde_json::from_str(&ureq::get(&format!("{}/v1/health", node.url())).call().unwrap().into_string().unwrap()).unwrap();
     assert_eq!((health["app"].as_str(), health["registration"].as_str()), (Some("evolve-drive-node"), Some("setup-code")));
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
@@ -333,14 +333,14 @@ fn registration_needs_the_setup_code_and_the_cap() {
     // A node with no setup code configured refuses everyone.
     let dir2 = tempfile::tempdir().unwrap();
     let closed = spawn(Config::new(dir2.path().to_path_buf()), "127.0.0.1:0".parse().unwrap()).unwrap();
-    assert!(Client::new(&closed.url()).register(&a, &reg, CODE).unwrap_err().contains("403"));
+    assert!(Client::new(&closed.url()).unwrap().register(&a, &reg, CODE).unwrap_err().contains("403"));
 }
 
 #[test]
 fn pairing_failures_burn_the_slot_and_register_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     assert_eq!(c.devices(&a).unwrap().len(), 1);
@@ -391,7 +391,7 @@ fn pairing_failures_burn_the_slot_and_register_nothing() {
 fn replayed_writes_and_tiny_objects_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     let path = format!("/v1/accounts/{}/updates", reg.account_id);
@@ -412,7 +412,7 @@ fn replayed_writes_and_tiny_objects_are_refused() {
 fn a_replay_with_the_signature_in_other_letter_case_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     let path = format!("/v1/accounts/{}/updates", reg.account_id);
@@ -439,7 +439,7 @@ fn object_count_is_capped() {
     let mut cfg = config(dir.path());
     cfg.max_objects = 3; // the first device is one of them
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     let path = format!("/v1/accounts/{}/updates", reg.account_id);
@@ -533,7 +533,7 @@ fn an_interrupted_move_can_resume() {
     let mut cfg = config(dir.path());
     cfg.max_accounts = 1;
     let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     c.register(&a, &reg, CODE).unwrap();
     let path = format!("/v1/accounts/{}/updates", reg.account_id);
@@ -574,7 +574,7 @@ fn app_folder_must_not_contain_or_sit_inside_the_data_folder() {
 fn device_list_has_times_but_no_names_and_labels_stay_in_the_drive() {
     let dir = tempfile::tempdir().unwrap();
     let node = start(dir.path());
-    let c = Client::new(&node.url());
+    let c = Client::new(&node.url()).unwrap();
     let (mut a, mut b) = two_devices(&c);
     a.set_device_label("Anna's laptop").unwrap();
     b.set_device_label("AI assistant (workstation)").unwrap();
