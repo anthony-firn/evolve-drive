@@ -345,6 +345,7 @@ The node must be running whenever the AI works. Keep the Emergency Kit safe as u
   only in that file is lost.
 - *"the node asks this device for a code from your authenticator app"*: your drive has authenticator codes on (a node
   run with `--totp`). Run `evolve-drive-mcp code` in a terminal and type the code from your phone (or a recovery
-  code), or choose **Let in** beside the AI device on the web app's Devices screen. Then call the tool again.
+  code; what you type is not shown), or choose **Let in** beside the AI device on the web app's Devices screen. Then
+  call the tool again.
 - *"another evolve-drive-mcp is already using ..."*: a second server, `pair` or `unpair` is running on the same state
   folder. Stop the other one, or give each its own `--state-dir`.

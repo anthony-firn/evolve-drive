@@ -210,7 +210,8 @@ opens: a version from before this one shows the lock screen and cannot unlock un
 signs in again with the Emergency Kit or another device). Moving Drive's storage to another address (the
 www.evolvetech.dev to drive.evolvetech.dev move) must carry `evd.device`, `evd.sealedState` and `evd.secretKey`
 together (whichever exist), with `evd.node`, `evd.mode` and `evd.localAccount`; it may carry `evd.remember`,
-`evd.labs.remember`, `evd.labs.changePassphrase` and IndexedDB `evd-pending` (sealed unsent changes). It must never carry
+`evd.labs.remember`, `evd.labs.changePassphrase`, `evd.labs.codes`, `evd.endSession`, `evd.endToken` and IndexedDB
+`evd-pending` (sealed unsent changes). It must never carry
 IndexedDB `evd-session` or sessionStorage `evd.session` (a remembered sign-in); `evd.active` and `evd.lockedAt` need not
 move.
 
@@ -312,20 +313,41 @@ with `createElementNS`, so the strict CSP and Trusted Types stay clean) and the 
 
 *Storage on the node* (`accounts/<aid>/totp.json`, 0600, written whole under the account lock and `totp.lock`): the
 secret sealed with XChaCha20-Poly1305 under totp_key = derive("evolve-drive v2 totp seal", Secret Key) with the account
-in the AAD; the last step taken; the count of wrong codes and the time tries resume; the 10 recovery codes as
-derive("evolve-drive v2 recovery code", code) (128 random bits each need no slow hash); and how often to ask. Devices
-send totp_key with each code; the node opens the secret, checks, and drops both. A copy of the disk or a backup cannot
-make codes. The running node learns totp_key, but it could skip the check anyway.
+in the AAD; the last step taken; for each device, and apart for the Emergency Kit path, the count of wrong codes and
+the time its tries resume; the 10 recovery codes as derive("evolve-drive v2 recovery code", code) (128 random bits each
+need no slow hash); how often to ask; and which device turned codes on, and when. Devices send totp_key with each code;
+the node opens the secret, checks, and drops both. A copy of the node's disk alone cannot make codes. **But the Secret
+Key gives totp_key: whoever has the Emergency Kit and a copy of the node's disk (a backup) can open the secret and make
+codes, and with the passphrase too can then sign in without the phone.** Setting up a new phone makes a new secret but
+does not change totp_key, so a later copy of the disk opens with the same Kit. So codes stand between the Kit and
+passphrase and your drive, not between the Kit and a copy of the node's disk: keep backups of the node as safe as the
+Kit. (A key held by the node alone would not help: it sits on the same disk.) The running node learns totp_key, but it
+could skip the check anyway. Codes, keys and secrets in the node and the native programs are held in memory that is
+wiped when dropped, where Drive owns that memory: request bodies are wiped where nothing else shares their bytes, but
+the HTTP stack's and standard input's own buffers are not Drive's to wipe. In the page they are JS strings, which
+cannot be wiped at all; the page drops them after use.
 
 *Checking.* Steps T-1, T and T+1 are taken, each only above the last one taken (kept on disk), so a code works once and
 a second device within the same 30 seconds waits for the next one. Only a registered device's signature or the recovery
-token may try, 20 tries a minute per client. Per account, kept on disk: 5 wrong codes in a row block every try for 15
-minutes, doubling up to a day; a right code resets the count and tells the device "N failed code attempts since you last
-signed in". A wrong code, a right code with a wrong totp_key and a used code answer alike (403 `wrong code`), and a
-blocked account answers 429 with `retry_after`, without checking or counting.
+token may try, 20 tries a minute per client. Wrong codes are counted per device that signs its tries, and apart for
+tries with the recovery token (the Emergency Kit), kept on disk: 5 in a row block that device's (or the Kit's) tries for
+15 minutes, doubling up to a day. Someone with the Kit, or a stolen device that logged out, therefore cannot lock the
+owner's own devices out; a revoke drops the device's count. A right code resets only its own count and tells the device
+"N failed code attempts since you last signed in", and how many wrong codes were typed on other devices or with the Kit.
+A wrong code, a right code with a wrong totp_key and a used code answer alike (403 `wrong code`), and a blocked device
+or Kit path answers 429 with `retry_after`, without checking or counting. What is neither six digits nor a recovery code
+(26 base32 letters, spaces and dashes ignored, 0, 1 and 8 read as O, I and B) is a typing slip: 400 `not a code`, not
+counted; the page and `evolve-drive-mcp code` check the shape before sending.
 
-*Turning on, replacing, turning off.* Turning on needs one right code for the new secret and makes every other device
-type a code once (it may be one nobody remembers; the design said only new devices would ask). Replacing the phone
+*Turning on, replacing, turning off.* Before **Turn on codes** the Devices screen names the devices that will each ask
+for a code once, AI assistants included. Setup is three steps, in this order: the QR code (any authenticator app, for
+example Google Authenticator, Microsoft Authenticator or 2FAS); the 10 recovery codes, with "I saved them" ticked before
+going on, and the advice to keep them **apart from the Emergency Kit** (a password manager, or a printout kept
+elsewhere: Kit, passphrase and one recovery code together get in without the phone); then a code from the app, which
+sends the setup. Nothing reaches the node before that last step. Turning on needs one right code for the new secret and
+makes every other device type a code once (it may be one nobody remembers; the design said only new devices would ask);
+their prompts say which device turned codes on, and when (the status route answers a device without a mark with that
+only). Replacing the phone
 (new secret and 10 new recovery codes) and turning off need a current code or a recovery code, or that this device typed
 its own code in the last 10 minutes: after a recovery code ("Recovery code used, 9 left. Set up your new phone now.")
 the new phone is set up without spending a second one. Every change also needs the right totp_key. Phone and every
@@ -336,29 +358,45 @@ the node runs, takes the node's lock file and never makes one, like `roots remov
 `accounts/<aid>/verified/<device>` (`{at, until, own}`): no token to steal or keep, bound to the device. "Remember this
 device" (ticked by default) lasts until Log out, a revoke or **Sign out other devices**; unticked, 12 hours. The account
 choice "Ask for a code" (once on each device, every 30 days, every day) is checked against the time of the code. With
-codes on, every signed route answers 401 `{"error":"code required"}` to a device without a live mark, except
-`POST /v2/accounts/:aid/totp/verify` and `POST /v2/accounts/:aid/sessions/end`. The page then shows one prompt for every
-call waiting, sends the code and makes the calls again; **Lock** closes it.
+codes on, every signed route answers 401 `{"error":"code required"}` to a device without a live mark, except the code
+itself (`POST .../totp/verify`), Log out (`POST .../sessions/end`) and the status (`GET .../totp`, which tells a device
+without a mark only who turned codes on and when). One list of routes in `crates/node/src/server.rs` (`ROUTES`, with
+who may call each) builds the router, and `crates/node/tests/totp.rs` sends every signed route in it from a device
+without a mark, so a new signed route cannot miss the gate. The page then shows one prompt for every call waiting,
+sends the code and makes the calls again. **Lock** closes it and locks Drive on this device until a code is typed (the
+prompt says so). One prompt per browser: tabs tell each other (BroadcastChannel) when one asks and when the node took
+its code; another tab waits ("Type the code in the other Drive tab that asks for it.") and syncs once it is taken, and
+of two tabs that start asking at once the earlier keeps its prompt.
 - *Emergency Kit sign-in.* The keyring read and the device add with the recovery token answer 401 too; a code with the
-  recovery token returns a grant (32 random bytes, in node memory as their BLAKE3, 10 minutes, at most 256) for one
-  keyring read and one device add (`x-evd-grant`), and the new device starts marked. The page keeps the keyring it read,
-  so a mistyped passphrase costs no second code.
+  recovery token returns a grant (32 random bytes, in node memory as their BLAKE3, 10 minutes, at most 256 in all and 4
+  per account) for one keyring read and one device add (`x-evd-grant`), and the new device starts marked. The grant's
+  place is held before the code is tried, so a code is never spent when no grant can be given (429). A new phone,
+  turning codes off and **Sign out other devices** end the account's grants, and a grant only works under the codes it
+  was given under. The page keeps the keyring it read, so a mistyped passphrase costs no second code; Back drops it,
+  with the recovery token and the grant.
 - *Let in.* A marked device can mark another with a code it types (`device` in the verify body): the Devices screen
   shows "Needs a code" and **Let in** beside a device the node will ask, and `evolve-drive-mcp code` or **Let in**
   answers for the AI device. A device let in this way did not type the code, so it cannot replace codes without one.
 - *Pairing.* The mailbox is unchanged; answering and granting are signed routes, so the approving device must be marked,
   and the new device asks for a code at its first sync.
 - *Keyring reads* (Change passphrase) are signed as well as carrying the recovery token, so a marked device can read it.
-- *Log out* (shown with the codes switch on) sends `sessions/end`, which takes this device's mark away; if the node
-  cannot be reached, or Drive is locked, `evd.endSession` keeps it until the next unlock, which sends it first.
+- *Log out* (shown with the codes switch on) sends `sessions/end`, which takes this device's mark away. On the lock
+  screen the keys are closed, so it cannot be signed: at each unlock with codes on (and after a code) the page registers
+  a logout token with the node (`PUT .../sessions/token`, signed; the node keeps its BLAKE3 hash in the mark) and keeps
+  it in `evd.endToken`; Log out there sends `{device, token}` unsigned. The token can only end this device's session,
+  the same as a click on Log out at the device, so it is kept in plain storage on purpose; asking for the passphrase
+  instead would stop someone who does not have it from logging out. Only 404 and 405 mean a node without codes; no
+  answer, 408, 429, a 5xx or any other refusal leaves `evd.endSession`, and the next unlock sends it first (signed).
   `{"others": true}` (**Sign out other devices**, needs a marked device) takes every other mark away. A revoke takes the
   device's mark, turning codes off takes all of them.
 
 Routes (`--totp` only; bodies at most 4 KiB, JSON objects with no unknown fields): `GET /v2/accounts/:aid/totp` (status:
-`on`, `ask`, `codes_left`, `failed`, `blocked_until`, `fresh`, `remembered`); `PUT` the same path `{key, secret?, code?,
-recovery?, current?, ask?}` (turn on or replace: `secret`, `code` and the 10 `recovery` hashes together; or change
-`ask`); `DELETE` it `{key, current?}`; `POST .../totp/verify {key, code, remember?, device?}`; `POST .../sessions/end
-{others?}`. The native client has `totp_enable`, `totp_verify` and `end_session`.
+`on`, `marked`, `ask`, `codes_left`, `failed` (every device and the Kit), `blocked_until` (this device), `fresh`,
+`remembered`; without a mark only `on`, `marked`, `by`, `since`); `PUT` the same path `{key, secret?, code?, recovery?,
+current?, ask?}` (turn on or replace: `secret`, `code` and the 10 `recovery` hashes together; or change `ask`); `DELETE`
+it `{key, current?}`; `POST .../totp/verify {key, code, remember?, device?}` (reply `failed`, `elsewhere`, `codes_left`,
+and `grant` for the Kit); `POST .../sessions/end {others?}` signed, or `{device, token}` unsigned; `PUT
+.../sessions/token {token}`. The native client has `totp_enable`, `totp_verify` and `end_session`.
 
 ## Root slots (Evolve account records)
 
@@ -830,7 +868,7 @@ Unicode-3.0 or BSL-1.0, except the two reviewed exceptions below.
 | ring (X25519, AES-GCM, ChaCha20-Poly1305, signatures inside TLS) | Apache-2.0 AND ISC |
 | rustls-native-certs (the system's trust store), with openssl-probe, security-framework, core-foundation, schannel by platform | Apache-2.0 OR ISC OR MIT (the others MIT OR Apache-2.0; schannel: MIT) |
 | tempfile (tests) | MIT OR Apache-2.0 |
-| web/qr.js (QR code of the authenticator setup; Evolve Health's copy of Project Nayuki's QR Code generator, unchanged, recorded in `THIRD_PARTY.json`) | MIT |
+| web/qr.js (QR code of the authenticator setup; ported from Project Nayuki's QR Code generator library, an older release, by way of Evolve Health; Nayuki's copyright and MIT notice at its top, and added to the site's THIRD-PARTY-LICENSES.txt by scripts/publish-site.sh; recorded in `THIRD_PARTY.json`) | MIT |
 | ironcalc, ironcalc_base (spreadsheet formulas, xlsx); their dependencies bitcode, chrono, regex-lite, zip, quick-xml, itertools, thiserror, flate2 | MIT OR Apache-2.0 (zip, quick-xml: MIT) |
 | zlib-rs (deflate for zip) | Zlib |
 | statrs (statistics functions, via ironcalc_base) | MIT |
