@@ -805,7 +805,8 @@ impl Store {
     }
 
     /// Runs `f` on the account's codes under the account lock and `totp.lock`, then stores what it left if that changed:
-    /// written in one piece, or (`None`) removed with every device mark.
+    /// written in one piece, or (`None`) removed with every device mark. The lock file is made only when codes are on or
+    /// turned on, so an account without codes gets no new file.
     pub fn totp_update<T>(&self, aid: &str, f: impl FnOnce(&mut Option<TotpFile>) -> T) -> Res<T> {
         let l = self.lock_of(aid);
         let _g = l.lock().unwrap();
@@ -813,11 +814,16 @@ impl Store {
         if !d.join("account.json").exists() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
-        let _lock = lock_file(&d.join("totp.lock"), true)?;
+        // only the node makes totp.json, under the account lock: while it is absent `totp off` has nothing to race with
+        let mut lock = if d.join("totp.json").exists() { Some(lock_file(&d.join("totp.lock"), true)?) } else { None };
         let before = self.totp(aid)?;
         let mut t = before.clone();
         let r = f(&mut t);
         if t != before {
+            if lock.is_none() {
+                lock = Some(lock_file(&d.join("totp.lock"), true)?);
+            }
+            let _lock = lock;
             match &t {
                 Some(t) => Self::write_atomic(&d.join("totp.json"), &serde_json::to_vec(t)?)?,
                 None => {

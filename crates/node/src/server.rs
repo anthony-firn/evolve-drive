@@ -1387,14 +1387,17 @@ async fn totp_delete(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, 
 }
 
 /// `GET /v2/accounts/:aid/totp`, signed by a marked device: `{on}`, and with codes on `ask`, `codes_left`, `failed` (wrong
-/// codes since the last right one), `blocked_until` (0 when not blocked) and `fresh` (this device may change codes
-/// without typing another).
+/// codes since the last right one), `blocked_until` (0 when not blocked), `fresh` (this device may change codes without
+/// typing another) and `remembered` (its mark lasts until Log out, not 12 hours).
 async fn totp_status(State(app): S, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri) -> R<Json<serde_json::Value>> {
     let a = app.authenticate(&aid, &h, &m, &uri, b"")?;
     let now = (app.cfg.totp_clock)();
     Ok(Json(match app.store.totp(&aid)? {
         None => json!({ "on": false }),
-        Some(t) => json!({ "on": true, "ask": t.ask, "codes_left": t.codes.len(), "failed": t.fails, "blocked_until": if now < t.until { t.until } else { 0 }, "fresh": fresh_mark(&app, &aid, &a.device, now) }),
+        Some(t) => {
+            let remembered = app.store.mark_of(&aid, &a.device).is_some_and(|m| m.until == 0);
+            json!({ "on": true, "ask": t.ask, "codes_left": t.codes.len(), "failed": t.fails, "blocked_until": if now < t.until { t.until } else { 0 }, "fresh": fresh_mark(&app, &aid, &a.device, now), "remembered": remembered })
+        }
     }))
 }
 

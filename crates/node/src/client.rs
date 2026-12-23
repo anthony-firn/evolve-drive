@@ -231,6 +231,14 @@ impl Client {
         Ok((j["failed"].as_u64().ok_or_else(bad_reply)?, j["codes_left"].as_u64().ok_or_else(bad_reply)?))
     }
 
+    /// Turns authenticator codes on (they were off): `secret` is the new phone's secret, `code` its current code and
+    /// `recovery_hashes` what the node keeps of the 10 recovery codes (core `totp::recovery_codes`).
+    pub fn totp_enable(&self, d: &Drive, secret: &[u8; 32], code: &str, recovery_hashes: &[String]) -> Res<()> {
+        let body = serde_json::json!({ "key": d.totp_key().as_str(), "secret": hex::encode(secret), "code": code, "recovery": recovery_hashes });
+        let body = zeroize::Zeroizing::new(body.to_string());
+        self.signed(d, "PUT", &format!("/v2/accounts/{}/totp", d.account_id()), body.as_bytes()).map(|_| ())
+    }
+
     /// Log out on the node: it asks this device for a code next time. `others`: every other device instead.
     pub fn end_session(&self, d: &Drive, others: bool) -> Res<()> {
         let body = serde_json::json!({ "others": others }).to_string();

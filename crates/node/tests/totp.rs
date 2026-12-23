@@ -246,6 +246,8 @@ fn off_by_default_routes_unknown() {
     assert_eq!(n.raw("GET", "/v1/health", &[], b"").json()["auth"], serde_json::json!(["totp-1"]));
     let c = kit_device(&n, &a);
     assert_eq!(n.sync_status(&c).status, 200);
+    // a device that sends a code to an account without codes is told so, and still nothing is stored
+    assert!(n.verify(&c, "123456").is(409, "codes are off for this account"));
     let mut names2: Vec<String> = fs::read_dir(n.account_dir(&a)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names2.sort();
     assert_eq!(names2, names);
@@ -670,7 +672,7 @@ fn ask_choice_limits_marks_and_status() {
     let p = enrol(&n, &a);
     let status = |d: &Drive| n.signed(d, "GET", &format!("/v2/accounts/{}/totp", d.account_id()), b"").json();
     let s = status(&a);
-    assert_eq!((s["on"].as_bool(), s["ask"].as_str(), s["codes_left"].as_u64(), s["failed"].as_u64(), s["fresh"].as_bool()), (Some(true), Some("once"), Some(10), Some(0), Some(true)));
+    assert_eq!((s["on"].as_bool(), s["ask"].as_str(), s["codes_left"].as_u64(), s["failed"].as_u64(), s["fresh"].as_bool(), s["remembered"].as_bool()), (Some(true), Some("once"), Some(10), Some(0), Some(true), Some(true)));
     assert!(n.verify(&b, &p.wrong(n.step())).is(403, "wrong code"));
     assert_eq!(status(&a)["failed"].as_u64(), Some(1), "failed attempts are shown to signed-in devices");
     // a bad choice, then "every day" (the enrolling device is still fresh)
