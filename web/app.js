@@ -9,7 +9,9 @@ import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from '
 
 const CHUNK = 256 * 1024;
 const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
-const LS = { node: 'evd.node', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase' };
+// device: this device's keys, device seal v2. secret and state: what earlier versions kept (the device state v1 with the
+// Secret Key in plain text beside it); read only to move a device to v2, see openDevice.
+const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase' };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 
@@ -103,14 +105,40 @@ async function doSync() {
 }
 
 // ---- storage ----
+// The Secret Key is never stored in the clear: it is inside the device seal, which the passphrase opens.
 function saveDevice(passphrase) {
   localStorage.setItem(LS.node, node);
   localStorage.setItem(LS.mode, mode);
-  localStorage.setItem(LS.secret, engine.secretKey());
-  localStorage.setItem(LS.state, engine.sealState(passphrase));
+  localStorage.setItem(LS.device, engine.sealDevice(passphrase));
+  localStorage.removeItem(LS.secret);
+  localStorage.removeItem(LS.state);
 }
 // Only this app's own keys: the page may share an origin with other tools.
 const forgetDevice = () => { for (const k of Object.values(LS)) localStorage.removeItem(k); };
+
+// This device's keys for `pass`. A device set up by an earlier version holds the device state v1 with the Secret Key in
+// plain text beside it: its first unlock seals both as v2, reads that back and opens it, and only then deletes the plain
+// Secret Key. The v1 state stays for one release (useless without that Secret Key), so an earlier version still finds a
+// locked device rather than an empty one. If the move fails, the device opens as before and tries again next time.
+function openDevice(pass) {
+  const sealed = localStorage.getItem(LS.device);
+  if (sealed) return Engine.unlockV2(sealed, pass);
+  const v1 = localStorage.getItem(LS.state), sk = localStorage.getItem(LS.secret);
+  if (!v1 || !sk) throw new Error('This device\'s keys are incomplete, so it cannot be unlocked. Remove this device, then sign in again (on a node: with a code from another device or your Emergency Kit).');
+  const e = Engine.unlock(v1, pass, sk);
+  try {
+    localStorage.setItem(LS.device, e.sealDevice(pass));
+    const back = Engine.unlockV2(localStorage.getItem(LS.device), pass);
+    const same = back.accountId() === e.accountId() && back.devicePub() === e.devicePub() && back.recoveryToken() === e.recoveryToken();
+    back.free();
+    if (!same) throw new Error('the stored keys are not this device\'s keys');
+    localStorage.removeItem(LS.secret);
+  } catch (err) {
+    localStorage.removeItem(LS.device);
+    console.error('This device\'s keys could not be moved to the new format; it tries again at the next unlock:', String((err && err.message) || err));
+  }
+  return e;
+}
 
 // ---- node address ----
 // https:// anywhere, or http:// on this computer only (an https page may not call plain http elsewhere).
@@ -134,13 +162,15 @@ async function probeNode(url) {
 
 // ---- screens ----
 // Said next to every passphrase field that protects this device.
-const DEVICE_NOTE = 'This device keeps your Secret Key next to your encrypted data, so on this device your passphrase is what protects your files: make it a strong one.';
+const DEVICE_NOTE = 'This device keeps your Secret Key locked inside its keys, so on this device your passphrase alone protects your files: make it a strong one.';
 
 function start() {
   node = localStorage.getItem(LS.node) || '';
   mode = localStorage.getItem(LS.mode) === 'local' ? 'local' : 'node';
-  if (localStorage.getItem(LS.state)) return unlockScreen();
-  welcomeScreen();
+  // A plain Secret Key from an earlier version goes when the seal holds it, or when nothing here uses it (no keys beside it).
+  if (localStorage.getItem(LS.device) || !localStorage.getItem(LS.state)) localStorage.removeItem(LS.secret);
+  if (!localStorage.getItem(LS.device) && !localStorage.getItem(LS.state)) return welcomeScreen();
+  unlockScreen();
 }
 
 // The node address field. Starts empty unless a node answers on this page's own address.
@@ -274,7 +304,7 @@ function unlockScreen() {
     h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),
     h('div', {}, h('button', { id: 'btn-unlock', onclick: () => guarded(async () => {
       say('Unlocking...');
-      engine = Engine.unlock(localStorage.getItem(LS.state), document.getElementById('pass').value, localStorage.getItem(LS.secret));
+      engine = openDevice(document.getElementById('pass').value);
       if (mode === 'local') local = await LocalStore.open(engine.accountId());
       say('');
       await driveScreen();
@@ -663,7 +693,7 @@ async function changePassphrase() {
   if (newPass === oldPass) throw new Error(`The new passphrase is the same as the current one. ${NOTHING}`);
   say('Changing the passphrase (this takes a moment)...');
   const already = await replaceKeyring(oldPass, newPass);
-  try { localStorage.setItem(LS.state, engine.sealState(newPass)); }
+  try { localStorage.setItem(LS.device, engine.sealDevice(newPass)); localStorage.removeItem(LS.secret); }
   catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
   say(already
     ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'

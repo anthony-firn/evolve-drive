@@ -238,7 +238,7 @@ try {
     await D.waitFor('document.getElementById("status").textContent.includes("did not match")', 'D refuses the wrong code');
     await A.waitFor('document.getElementById("status").textContent.includes("did not accept the code")', 'A told the code failed');
     assert.ok(await D.eval('!!document.getElementById("btn-connect-node") || !!document.getElementById("btn-create")'), 'D is back at the start');
-    assert.equal(await D.eval('Object.keys(localStorage).filter(k => k === "evd.sealedState").length'), 0, 'no keys stored on D');
+    assert.equal(await D.eval('Object.keys(localStorage).filter(k => ["evd.device", "evd.sealedState", "evd.secretKey"].includes(k)).length'), 0, 'no keys stored on D');
     if (shots) await D.shot(join(shots, 'pair-failed.png'));
     // the burned slot cannot be answered again
     const np = dcode.slice(0, 4);
@@ -1565,7 +1565,7 @@ try {
     assert.match(await L.text('#share-copylink'), /opens in this browser/);
     await L.key('Escape');
     await L.click('#btn-back'); await L.waitFor('document.querySelector("#list .sheet-link")', 'list');
-    assert.equal(await L.eval('Object.keys(localStorage).includes("evd.sealedState") && localStorage.getItem("evd.mode")'), 'local');
+    assert.equal(await L.eval('Object.keys(localStorage).includes("evd.device") && !Object.keys(localStorage).some((k) => k === "evd.secretKey" || k === "evd.sealedState") && localStorage.getItem("evd.mode")'), 'local');
     // nothing went to a node: node3 has no account yet
     assert.equal((await (await fetch(base3 + '/v1/health')).json()).registration, 'setup-code');
     // reload: unlock from the browser's own storage. Labs "Change passphrase" is set on, yet not offered in this mode.
