@@ -28,7 +28,10 @@ fn trusting(pem: &[u8]) -> Tls {
 /// An HTTPS server for `requests` connections that answers any request with a pairing request. Returns its URL and
 /// a handle that yields the key exchange group of each connection (None when the handshake failed).
 fn serve(bind: &str, groups: Vec<&'static dyn SupportedKxGroup>, requests: usize) -> (String, JoinHandle<Vec<Option<NamedGroup>>>) {
-    let provider = CryptoProvider { kx_groups: groups, ..tls::provider() };
+    serve_with(bind, CryptoProvider { kx_groups: groups, ..tls::provider() }, requests)
+}
+
+fn serve_with(bind: &str, provider: CryptoProvider, requests: usize) -> (String, JoinHandle<Vec<Option<NamedGroup>>>) {
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("tls/node.key")).unwrap();
     let config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -97,6 +100,35 @@ fn a_server_without_the_hybrid_still_works_with_x25519() {
         assert_eq!(c.key_exchange(), Some(format!("{expected:?}")));
         assert_eq!(server.join().unwrap(), vec![Some(expected)]);
     }
+}
+
+#[test]
+fn only_256_bit_cipher_suites_are_accepted() {
+    // A server that offers only AES-128-GCM gets no handshake; the default suites give AES-256-GCM.
+    let aes128 = CryptoProvider { cipher_suites: vec![rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256], ..tls::provider() };
+    let (url, server) = serve_with("127.0.0.1", aes128, 1);
+    let e = Client::with_tls(&url, trusting(include_bytes!("tls/ca.pem"))).unwrap().get_pair_request("ABCD").unwrap_err();
+    assert!(e.contains("TLS handshake with 127.0.0.1 failed"), "{e}");
+    assert_eq!(server.join().unwrap(), vec![None]);
+}
+
+/// `http://localhost` goes to 127.0.0.1 or ::1 whatever the hosts file says (tls::resolve has the unit test).
+#[test]
+fn plain_http_to_localhost_stays_on_this_computer() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let h = std::thread::spawn(move || {
+        let (mut sock, peer) = l.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf);
+        let body = r#"{"msg":"aa","sign_pub":"bb","box_pub":"cc"}"#;
+        let _ = write!(sock, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        peer.ip()
+    });
+    let c = Client::new(&format!("http://localhost:{port}")).unwrap();
+    assert_eq!(c.get_pair_request("ABCD").unwrap().msg, "aa");
+    assert!(h.join().unwrap().is_loopback());
+    assert_eq!(c.key_exchange(), None);
 }
 
 #[test]

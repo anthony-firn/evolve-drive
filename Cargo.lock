@@ -1090,6 +1090,7 @@ dependencies = [
  "tower-http",
  "ureq",
  "url",
+ "x25519-dalek",
  "zeroize",
 ]
 

@@ -110,19 +110,28 @@ the Emergency Kit plus passphrase recovers the account and registers a new devic
 
 ## The native client's connection (CLI, MCP server)
 
-The native client (`crates/node/src/client.rs`, used by `evolve-drive-mcp` and the tests) talks to a node over
-HTTPS with rustls: TLS 1.3 only, certificates checked against the computer's trust store (`rustls-native-certs`),
-no redirects. It offers the hybrid group **X25519MLKEM768** first (the post-quantum key exchange browsers and Caddy
-2.10+ use), built here from the vendored ML-KEM-768 and ring's X25519 (`crates/node/src/tls.rs`), with X25519, P-256
-and P-384 as fallbacks for older servers; `evolve-drive-mcp status --check` says which one the node agreed to.
-Plain `http://` is refused except to this computer (`localhost`, `127.0.0.1`, `[::1]`), with an error that says why.
+The native client (`crates/node/src/client.rs`, used by `evolve-drive-mcp` and the tests) talks to a node over HTTPS
+with rustls: TLS 1.3 only, the 256-bit cipher suites only (AES-256-GCM, ChaCha20-Poly1305; Go and so Caddy would
+otherwise pick AES-128-GCM), certificates checked against the computer's trust store (`rustls-native-certs`), no
+redirects. It offers the hybrid group **X25519MLKEM768** first (the post-quantum key exchange browsers and Caddy 2.10+
+use), built here from the vendored ML-KEM-768 and x25519-dalek (`crates/node/src/tls.rs`), with X25519, P-256 and
+P-384 as fallbacks for older servers. A classical fallback is not an error, but `pair`, `serve` (on start) and `status
+--check` say it: "TLS 1.3, X25519 (classical only: the node's HTTPS server has no post-quantum key exchange; Caddy
+2.10 or newer has it)". Plain `http://` is refused except to this computer (`localhost`, `127.0.0.1`, `[::1]`), with
+an error that says why, and `localhost` resolves only to 127.0.0.1 and ::1, never through the hosts file or DNS.
+
+The hybrid's shares and secret follow draft-ietf-tls-ecdhe-mlkem, ML-KEM first. A known-answer test pins them to bytes
+from OpenSSL 3.5 (`crates/node/tests/vectors/x25519mlkem768.json`, made by `scripts/x25519mlkem768_vector.mjs`), and
+`node tests/tls-interop.mjs` runs the real `evolve-drive-mcp` against OpenSSL 3.5 servers: one that accepts only
+X25519MLKEM768 (the handshake works only if both sides agree on every byte), a classical one (warned), one that offers
+only AES-128-GCM (refused) and an untrusted certificate. It skips, saying why, without Node built on OpenSSL 3.5+.
 
 Before this, the client had no TLS at all: an `https://` node failed with "cannot make HTTPS request because no TLS
 backend is configured", and `http://` to any host was used as given, in clear.
 
-Why ring and not aws-lc-rs (rustls' default, which has X25519MLKEM768 built in): aws-lc-sys is a 67 MB C and
-assembly source tree (2,099 files, prebuilt Windows objects) built with a C toolchain, and cmake on some targets.
-ring is 7.7 MB, and ML-KEM is already vendored for pairing, so the hybrid costs about 200 lines of code (with its tests, 340).
+Why ring and not aws-lc-rs (rustls' default, which has X25519MLKEM768 built in): aws-lc-sys is a 67 MB C and assembly
+source tree (2,099 files, prebuilt Windows objects) built with a C toolchain, and cmake on some targets. ring is 7.7
+MB, and ML-KEM is already vendored for pairing, so the hybrid costs about 200 lines of code.
 
 ## Changing the passphrase
 

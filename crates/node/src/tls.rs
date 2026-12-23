@@ -2,16 +2,19 @@
 //! the hybrid post-quantum key exchange X25519MLKEM768 offered first.
 //!
 //! X25519MLKEM768 (codepoint 0x11EC, draft-ietf-tls-ecdhe-mlkem; what browsers, Cloudflare, Go 1.24+ and so Caddy
-//! 2.10+ speak) is built here from ML-KEM-768 of the vendored libcrux crate (the same code as pairing v3) and ring's
-//! X25519, because ring has no ML-KEM and the aws-lc-rs provider would bring about 67 MB of C (see docs/DESIGN.md
+//! 2.10+ speak) is built here from ML-KEM-768 of the vendored libcrux crate and x25519-dalek (the same code as
+//! pairing v3), because ring has no ML-KEM and the aws-lc-rs provider would bring about 67 MB of C (see docs/DESIGN.md
 //! "The native client's connection"). Shares and secrets are concatenated ML-KEM first, as the draft says:
 //! client share `ek (1184) || x25519 (32)`, server share `ct (1088) || x25519 (32)`, secret `ss_mlkem || ss_x25519`.
 //! The classical X25519 share is offered beside it, so a server without the hybrid needs no extra round trip.
 //!
-//! Plain `http://` is refused except to this computer (`check_node_url`).
+//! Only the 256-bit cipher suites: AES-256-GCM and ChaCha20-Poly1305 (Go, and so Caddy, would pick AES-128-GCM
+//! first). Plain `http://` is refused except to this computer (`check_node_url`), and `localhost` resolves only to
+//! 127.0.0.1 and ::1 (`resolve`).
 
 use libcrux_ml_kem::{mlkem768, MlKemCiphertext, MlKemPublicKey};
 use rustls::client::ClientConnection;
+use rustls::crypto::ring::cipher_suite::{TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256};
 use rustls::crypto::ring::kx_group;
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup};
 use rustls::ffdhe_groups::FfdheGroup;
@@ -19,8 +22,10 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, NamedGroup, PeerMisbehaved, ProtocolVersion, RootCertStore, StreamOwned};
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use evolve_drive_core::crypto::random;
 use std::sync::{Arc, Mutex, OnceLock};
+use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 use zeroize::Zeroizing;
 
 /// ML-KEM-768 (FIPS 203) encapsulation key and ciphertext sizes.
@@ -38,14 +43,29 @@ pub struct X25519MlKem768;
 
 pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
 
+/// X25519 (x25519-dalek, as in pairing, so a known-answer test can fix the key), refusing an all-zero result (a
+/// low-order share) as ring's X25519 does.
+fn x25519(secret: &StaticSecret, peer: &[u8]) -> Result<Zeroizing<[u8; X25519_LEN]>, rustls::Error> {
+    let peer: [u8; X25519_LEN] = peer.try_into().map_err(|_| invalid_share())?;
+    let ss = secret.diffie_hellman(&XPublic::from(peer));
+    if !ss.was_contributory() {
+        return Err(invalid_share());
+    }
+    Ok(Zeroizing::new(*ss.as_bytes()))
+}
+
+fn concat(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(a.len() + b.len());
+    v.extend_from_slice(a);
+    v.extend_from_slice(b);
+    v
+}
+
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
-        let x25519 = kx_group::X25519.start()?;
-        let kem = mlkem768::generate_key_pair(evolve_drive_core::crypto::random::<64>());
-        let mut share = Vec::with_capacity(EK_LEN + X25519_LEN);
-        share.extend_from_slice(kem.pk());
-        share.extend_from_slice(x25519.pub_key());
-        Ok(Box::new(ActiveHybrid { kem, x25519, share }))
+        let seed = Zeroizing::new(random::<64>());
+        let x = Zeroizing::new(random::<32>());
+        Ok(Box::new(ActiveHybrid::new(*seed, *x)))
     }
 
     fn start_and_complete(&self, client_share: &[u8]) -> Result<CompletedKeyExchange, rustls::Error> {
@@ -57,15 +77,13 @@ impl SupportedKxGroup for X25519MlKem768 {
         if !mlkem768::validate_public_key(&ek) {
             return Err(invalid_share());
         }
-        let x25519 = kx_group::X25519.start_and_complete(x)?;
-        let (ct, ss_m) = mlkem768::encapsulate(&ek, evolve_drive_core::crypto::random::<32>());
+        let secret = StaticSecret::from(*Zeroizing::new(random::<32>()));
+        let ss_x = x25519(&secret, x)?;
+        let m = Zeroizing::new(random::<32>());
+        let (ct, ss_m) = mlkem768::encapsulate(&ek, *m);
         let ss_m = Zeroizing::new(ss_m);
-        let mut pub_key = ct.as_slice().to_vec();
-        pub_key.extend_from_slice(&x25519.pub_key);
-        let mut secret = Vec::with_capacity(64);
-        secret.extend_from_slice(&ss_m[..]);
-        secret.extend_from_slice(x25519.secret.secret_bytes());
-        Ok(CompletedKeyExchange { group: NamedGroup::X25519MLKEM768, pub_key, secret: SharedSecret::from(secret) })
+        let pub_key = concat(ct.as_slice(), XPublic::from(&secret).as_bytes());
+        Ok(CompletedKeyExchange { group: NamedGroup::X25519MLKEM768, pub_key, secret: SharedSecret::from(concat(&ss_m[..], &ss_x[..])) })
     }
 
     fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
@@ -82,10 +100,20 @@ impl SupportedKxGroup for X25519MlKem768 {
 }
 
 struct ActiveHybrid {
-    /// The private half is wiped on drop.
+    /// Both private halves are wiped on drop.
     kem: mlkem768::MlKem768KeyPair,
-    x25519: Box<dyn ActiveKeyExchange>,
+    x25519: StaticSecret,
     share: Vec<u8>,
+}
+
+impl ActiveHybrid {
+    /// The client's key pair from the ML-KEM-768 seed (d || z) and the X25519 private key.
+    fn new(seed: [u8; 64], x25519: [u8; 32]) -> ActiveHybrid {
+        let kem = mlkem768::generate_key_pair(seed);
+        let x25519 = StaticSecret::from(x25519);
+        let share = concat(kem.pk(), XPublic::from(&x25519).as_bytes());
+        ActiveHybrid { kem, x25519, share }
+    }
 }
 
 impl ActiveKeyExchange for ActiveHybrid {
@@ -95,22 +123,18 @@ impl ActiveKeyExchange for ActiveHybrid {
         }
         let (ct, x) = server_share.split_at(CT_LEN);
         let ct = MlKemCiphertext::<CT_LEN>::from(<&[u8; CT_LEN]>::try_from(ct).map_err(|_| invalid_share())?);
-        // ring refuses an X25519 result of all zeros (a low-order share).
-        let ss_x = self.x25519.complete(x)?;
+        let ss_x = x25519(&self.x25519, x)?;
         let ss_m = Zeroizing::new(mlkem768::decapsulate(self.kem.private_key(), &ct));
-        let mut secret = Vec::with_capacity(64);
-        secret.extend_from_slice(&ss_m[..]);
-        secret.extend_from_slice(ss_x.secret_bytes());
-        Ok(SharedSecret::from(secret))
+        Ok(SharedSecret::from(concat(&ss_m[..], &ss_x[..])))
     }
 
-    /// The classical half also goes into the ClientHello on its own, with the same X25519 key.
+    /// The classical half also goes into the ClientHello on its own (as X25519), with the same key.
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
-        Some((self.x25519.group(), self.x25519.pub_key()))
+        Some((NamedGroup::X25519, &self.share[EK_LEN..]))
     }
 
     fn complete_hybrid_component(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
-        self.x25519.complete(peer_pub_key)
+        Ok(SharedSecret::from(&x25519(&self.x25519, peer_pub_key)?[..]))
     }
 
     fn pub_key(&self) -> &[u8] {
@@ -126,13 +150,18 @@ impl ActiveKeyExchange for ActiveHybrid {
     }
 }
 
-/// ring for everything else, with the key exchange groups in order of preference: the hybrid first.
+/// ring for everything else, with the key exchange groups in order of preference (the hybrid first) and only the
+/// 256-bit cipher suites.
 pub fn provider() -> CryptoProvider {
     // rustls 0.23.48 marks ring's provider deprecated because it has no post-quantum group; this adds one. Its random
     // source, key loader and signature list are reachable only through this function.
     #[allow(deprecated)]
     let ring = rustls::crypto::ring::default_provider();
-    CryptoProvider { kx_groups: vec![X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1], ..ring }
+    CryptoProvider {
+        cipher_suites: vec![TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256],
+        kx_groups: vec![X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..ring
+    }
 }
 
 fn config_with(roots: RootCertStore) -> Arc<ClientConfig> {
@@ -233,6 +262,18 @@ impl fmt::Debug for TlsStream {
     }
 }
 
+/// The client's name resolution: `localhost` is 127.0.0.1 and ::1 only, never the hosts file or DNS, so plain http to
+/// "this computer" cannot leave it. Other names resolve as usual. `netloc` is "host:port", as ureq passes it.
+pub fn resolve(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    if let Some((host, port)) = netloc.rsplit_once(':') {
+        if host.eq_ignore_ascii_case("localhost") {
+            let port: u16 = port.parse().map_err(|_| io::Error::other(format!("bad port in {netloc}")))?;
+            return Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))]);
+        }
+    }
+    netloc.to_socket_addrs().map(Iterator::collect)
+}
+
 /// The node address rule: `https://`, or plain `http://` only to this computer (`localhost`, `127.0.0.1`, `[::1]`).
 /// Over plain http to another machine, anyone on the network could read the recovery token and the pairing messages
 /// and change what the node answers. No user name or password in the address.
@@ -305,6 +346,38 @@ mod tests {
         assert!(X25519MLKEM768.usable_for_version(ProtocolVersion::TLSv1_3));
         assert!(!X25519MLKEM768.usable_for_version(ProtocolVersion::TLSv1_2));
         assert!(p.cipher_suites.iter().all(|s| s.version().version == ProtocolVersion::TLSv1_3));
+    }
+
+    /// Bytes from an independent implementation (OpenSSL 3.5's ML-KEM-768 and X25519, scripts/x25519mlkem768_vector.mjs)
+    /// pin the share layout and the secret order: ML-KEM first.
+    #[test]
+    fn matches_the_openssl_known_answer() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../tests/vectors/x25519mlkem768.json")).unwrap();
+        let b = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap();
+        let client = Box::new(ActiveHybrid::new(b("client_mlkem_seed").try_into().unwrap(), b("client_x25519_private").try_into().unwrap()));
+        assert_eq!(client.pub_key(), &b("client_share")[..], "client share: OpenSSL's ek, then its X25519 key");
+        assert_eq!(client.hybrid_component().unwrap().1, &b("client_share")[EK_LEN..]);
+        assert_eq!(client.complete(&b("server_share")).unwrap().secret_bytes(), &b("shared_secret")[..]);
+    }
+
+    #[test]
+    fn only_256_bit_cipher_suites() {
+        let p = provider();
+        assert_eq!(p.cipher_suites.len(), 2);
+        for s in &p.cipher_suites {
+            assert_eq!(s.tls13().expect("TLS 1.3 only").aead_alg.key_len(), 32, "{:?}", s.suite());
+            assert_ne!(s.suite(), rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+        }
+    }
+
+    #[test]
+    fn localhost_resolves_only_to_this_computer() {
+        let lo = |port| vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
+        assert_eq!(resolve("localhost:8787").unwrap(), lo(8787));
+        assert_eq!(resolve("LocalHost:443").unwrap(), lo(443));
+        assert!(resolve("localhost:x").is_err());
+        assert_eq!(resolve("127.0.0.1:9").unwrap(), vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))]);
+        assert_eq!(resolve("[::1]:9").unwrap(), vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 9))]);
     }
 
     #[test]

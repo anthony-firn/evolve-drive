@@ -93,6 +93,9 @@ fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
     }
     let name = a.name.clone().unwrap_or_else(|| format!("AI assistant ({})", state::hostname()));
     let d = pairing::pair_new_device(&c, Duration::from_secs(a.timeout), Duration::from_secs(1), a.older_app, |code| {
+        if let Some((false, t)) = c.transport() {
+            println!("Warning: transport {t}.\n");
+        }
         println!("Pairing code:  {code}\n");
         println!("Approve it on a device that is already signed in to your drive:");
         println!("  1. Open the Evolve Drive web app, connected to this node ({node}).");
@@ -140,9 +143,8 @@ fn status(a: &Args, dir: &PathBuf) -> Result<(), String> {
             Ok(_) => println!("Node check   : the node no longer lists this device (revoked). Run `unpair`, then `pair` again."),
             Err(e) => println!("Node check   : failed: {e}"),
         }
-        match c.ok().and_then(|c| c.key_exchange()) {
-            Some(g) if g == "X25519MLKEM768" => println!("Transport    : TLS 1.3, {g} (post-quantum key exchange)"),
-            Some(g) => println!("Transport    : TLS 1.3, {g} (classical only: the node's HTTPS server has no post-quantum key exchange; Caddy 2.10 or newer has it)"),
+        match c.ok().and_then(|c| c.transport()) {
+            Some((_, t)) => println!("Transport    : {t}"),
             None if m.node.starts_with("http://") => println!("Transport    : plain http (this computer only)"),
             None => {}
         }
@@ -195,6 +197,9 @@ fn serve(a: &Args, dir: &PathBuf) -> Result<(), String> {
     }
     if synced.is_ok() {
         s.ensure_label();
+    }
+    if let Some((false, t)) = s.client.transport() {
+        eprintln!("evolve-drive-mcp: warning: transport {t}");
     }
     if let Err(e) = s.scope() {
         if synced.is_ok() {

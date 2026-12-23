@@ -97,7 +97,7 @@ impl Client {
     pub fn with_tls(base: &str, tls: Tls) -> Res<Client> {
         check_node_url(base)?;
         let tls = Arc::new(tls);
-        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).redirects(0).tls_connector(tls.clone()).build();
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(30)).redirects(0).tls_connector(tls.clone()).resolver(crate::tls::resolve).build();
         Ok(Client { base: base.trim_end_matches('/').to_string(), agent, tls, max_pages: MAX_SYNC_PAGES })
     }
 
@@ -105,6 +105,17 @@ impl Client {
     /// http to this computer, or no request yet).
     pub fn key_exchange(&self) -> Option<String> {
         self.tls.last_group().map(|g| format!("{g:?}"))
+    }
+
+    /// The connection for people, after an https request: (post-quantum?, text). One wording for `status --check`
+    /// and the warnings of `pair` and `serve`.
+    pub fn transport(&self) -> Option<(bool, String)> {
+        let g = self.key_exchange()?;
+        Some(if g == "X25519MLKEM768" {
+            (true, format!("TLS 1.3, {g} (post-quantum key exchange)"))
+        } else {
+            (false, format!("TLS 1.3, {g} (classical only: the node's HTTPS server has no post-quantum key exchange; Caddy 2.10 or newer has it)"))
+        })
     }
 
     /// Lowers the most pages one sync reads (tests).
