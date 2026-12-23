@@ -179,15 +179,21 @@ export async function recall(account, e) {
   return null;
 }
 
-// The time of the last lock in any tab. Unreadable (another app wrote it) counts as "just now": every record is refused.
+// The time of the last lock in any tab. Unreadable, or ahead of now (the clock was set back, or another app wrote it),
+// counts as a lock now and is stored so: records made before are refused, and new ones work again.
 function lockedAt() {
-  const v = Number(localStorage.getItem(LOCKED));
-  return Number.isFinite(v) ? v : Infinity;
+  const v = Number(localStorage.getItem(LOCKED)), now = Date.now();
+  if (Number.isFinite(v) && v <= now + SLACK) return v;
+  localStorage.setItem(LOCKED, String(now));
+  return now;
 }
 /** Whether any tab locked at or after `t` (a tab that opened its keys at `t` must lock too). */
 export const lockedSince = (t) => lockedAt() >= t;
 
-async function deleteShared() { if (await exists(DB)) await kv(true, (st) => req(st.delete('rec'))); }
+// The shared record; with `dropW` also W, so no record kept in any tab (sessionStorage) can be opened any more.
+async function deleteShared(dropW = false) {
+  if (await exists(DB)) await kv(true, async (st) => { await req(st.delete('rec')); if (dropW) await req(st.delete('W')); });
+}
 /** Deletes this tab's record, the shared one and the close cookie. W, the device seal and settings stay. */
 export async function forget() {
   sessionStorage.removeItem(TAB);
@@ -197,14 +203,16 @@ export async function forget() {
 /**
  * Lock everywhere, first the parts that need no waiting: the time of this lock (records made before it are refused, also
  * by tabs that missed the message), this tab's record, the cookie and a 'lock' to the other tabs. The returned promise
- * deletes the shared record.
+ * deletes the shared record and, where Drive does not have its address to itself, W: there records live only in tabs,
+ * and a tab that missed the lock (with "evd.lockedAt" removed by another app) must not reopen with its own. The next
+ * unlock makes a new W.
  */
 export function lockAll() {
   localStorage.setItem(LOCKED, String(Date.now()));
   sessionStorage.removeItem(TAB);
   clearCookie();
   tell('lock');
-  return deleteShared();
+  return (async () => deleteShared((await originKind()) !== 'dedicated'))();
 }
 /** This tab's record only (when another tab locked: it already deleted the rest). */
 export const forgetTab = () => sessionStorage.removeItem(TAB);
@@ -257,6 +265,7 @@ export function stopIdle() {
 }
 function checkIdle() {
   if (!idle) return;
+  if (idle.last > Date.now() + SLACK) idle.last = Date.now(); // the clock was set back: count from now
   const a = stamped(); // a stamp that cannot be real is ignored: this tab's own use still counts
   if (Date.now() - Math.max(a ?? 0, idle.last) > idle.ms) { const f = idle.onIdle; stopIdle(); f(); }
 }
@@ -278,18 +287,21 @@ document.addEventListener('visibilitychange', checkIdle);
 // ---- other tabs ----
 let chan = null;
 const channel = () => (chan ||= typeof BroadcastChannel === 'function' ? new BroadcastChannel('evd-auth') : null);
-/** Tells the other Drive tabs 'lock' or 'unlocked'. No secrets: a fake message from another app on a shared address can only lock, or make a tab look for a record. */
+/**
+ * Tells the other Drive tabs 'lock', 'unlocked' or 'removed' (Remove this device). No secrets: a fake message from another
+ * app on a shared address can only lock a tab with the switch on, or make a tab look for a record.
+ */
 export function tell(t) { const c = channel(); if (c) c.postMessage({ t }); }
 let hearing = false;
 /**
- * Calls `fn` with 'lock' or 'unlocked' from another tab (a lock also arrives as the change of "evd.lockedAt", in case the
- * channel message is missed), or 'settings' when the choice or the Labs switch changed there.
+ * Calls `fn` with 'lock', 'unlocked' or 'removed' from another tab (a lock also arrives as the change of "evd.lockedAt",
+ * in case the channel message is missed), or 'settings' when the choice or the Labs switch changed there.
  */
 export function hear(fn) {
   if (hearing) return;
   hearing = true;
   const c = channel();
-  if (c) c.onmessage = (ev) => { const t = ev.data && ev.data.t; if (t === 'lock' || t === 'unlocked') fn(t); };
+  if (c) c.onmessage = (ev) => { const t = ev.data && ev.data.t; if (t === 'lock' || t === 'unlocked' || t === 'removed') fn(t); };
   addEventListener('storage', (ev) => {
     if (ev.key === LOCKED) fn('lock');
     else if (ev.key === SETTINGS || ev.key === LABS) fn('settings');

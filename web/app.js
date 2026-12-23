@@ -123,9 +123,18 @@ function saveDevice(passphrase) {
   localStorage.removeItem(LS.secret);
   localStorage.removeItem(LS.state);
 }
-// Only this app's own keys: the page may share an origin with other tools. Also ends a remembered sign-in, and other
-// tabs lock (they hold the keys being removed).
-const forgetDevice = () => { for (const k of Object.values(LS)) localStorage.removeItem(k); auth.stopIdle(); auth.tell('lock'); return auth.wipe(); };
+// Only this app's own keys: the page may share an origin with other tools. Also ends a remembered sign-in, and the other
+// tabs end their session (they hold the keys being removed): with the switch on, a full lock (tabs that are frozen or kept
+// for Back check its time when shown again); with it off, the "removed" message only.
+const forgetDevice = async () => {
+  const on = auth.labsOn();
+  for (const k of Object.values(LS)) localStorage.removeItem(k);
+  auth.stopIdle();
+  const locked = on ? auth.lockAll().catch(() => {}) : null;
+  auth.tell('removed');
+  await locked; // before wipe() deletes the database the lock is still writing to
+  return auth.wipe();
+};
 
 // This device's keys for `pass`. An earlier version kept the device state v1 (evd.sealedState) with the Secret Key in
 // plain text beside it (evd.secretKey). While both are here they come first, even if a v2 seal exists too (an older
@@ -216,6 +225,7 @@ const rememberMode = async () => auth.effective(auth.settings(), await auth.orig
 // A tab that missed a lock (frozen, discarded, kept for Back) locks when it is shown again.
 function recheck() { if (engine && auth.labsOn() && auth.lockedSince(openedAt)) guarded(() => lockNow(false, 'Locked in another tab.')); }
 document.addEventListener('visibilitychange', recheck);
+document.addEventListener('resume', recheck); // after the browser froze the tab
 addEventListener('pageshow', (ev) => { if (ev.persisted) recheck(); });
 
 /** Opens this device from a remembered sign-in, if a valid one is kept. True when it did. */
@@ -225,18 +235,20 @@ async function resumeSaved() {
   try { account = JSON.parse(sealed).account; } catch { return false; }
   const e = await rememberMode();
   if (e.unknown) return false; // the address could not be checked: nothing is resumed, nothing deleted
+  const t0 = Date.now();
   const key = await auth.recall(account, e);
   if (!key) return false;
   try { engine = Engine.resume(sealed, key); }
   catch { await auth.forget(); return false; }
   finally { key.fill(0); }
-  await opened(false);
+  if (auth.lockedSince(t0)) { dropKeys(); return false; } // a lock landed while this tab was resuming: it wins
+  await opened(false, t0);
   return true;
 }
 
 /** After the keys are open, with the passphrase or a remembered sign-in. */
-async function opened(withPassphrase) {
-  openedAt = Date.now();
+async function opened(withPassphrase, t = 0) {
+  openedAt = t || Date.now();
   if (mode === 'local') local = await LocalStore.open(engine.accountId());
   await restorePending();
   if (auth.labsOn()) {
@@ -314,15 +326,27 @@ async function logOut() {
   await auth.wipe();
   say('Logged out. This browser no longer keeps you signed in.');
 }
+// Remove this device in another tab: believed only once this device's keys are really gone. The message can arrive
+// before this tab sees them go, so their removal is heard too.
+function removedElsewhere() {
+  if (!engine && !document.getElementById('btn-unlock')) return;
+  if (localStorage.getItem(LS.device) || localStorage.getItem(LS.state)) return;
+  dropKeys(); auth.forgetTab(); node = ''; welcomeScreen();
+  say('This device was removed in another tab.');
+}
 function listen() {
+  addEventListener('storage', (ev) => { if ((ev.key === LS.device || ev.key === LS.state) && ev.newValue === null) removedElsewhere(); });
   auth.hear((t) => guarded(async () => {
-    if (t === 'lock') { if (engine) await lockNow(false, 'Locked in another tab.'); else auth.forgetTab(); }
-    else if (t === 'unlocked') { if (!engine && auth.labsOn() && document.getElementById('btn-unlock')) await resumeSaved(); }
-    else if (engine) {
+    if (t === 'removed') removedElsewhere();
+    else if (t === 'settings') {
+      if (!engine) return;
       if (auth.labsOn()) auth.watchIdle((await rememberMode()).idleMs, idleLock); else auth.stopIdle();
       // the drive's buttons show or hide Log out
       if (!activeSheet && document.getElementById('btn-lock') && !document.querySelector('[data-editing], .menu, .shade')) render();
-    }
+    } else if (!auth.labsOn()) {
+      // switch off: lock messages and lock times are ignored (another app on a shared address can send them)
+    } else if (t === 'lock') { if (engine) await lockNow(false, 'Locked in another tab.'); else auth.forgetTab(); }
+    else if (t === 'unlocked') { if (!engine && document.getElementById('btn-unlock')) await resumeSaved(); }
   }));
 }
 /** The Labs switch. On: this sign-in is kept at once, as the current choice says. Off: it is forgotten everywhere. */
@@ -872,7 +896,12 @@ async function changePassphrase() {
   if (newPass === oldPass) throw new Error(`The new passphrase is the same as the current one. ${NOTHING}`);
   say('Changing the passphrase (this takes a moment)...');
   const already = await replaceKeyring(oldPass, newPass);
-  try { localStorage.setItem(LS.device, engine.sealDevice(newPass)); dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret)); }
+  try {
+    const sealed = engine.sealDevice(newPass);
+    localStorage.setItem(LS.device, sealed);
+    if (localStorage.getItem(LS.device) !== sealed) throw new Error('not kept');
+    dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret)); // only once the new seal reads back
+  }
   catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
   // a kept sign-in holds the device key of the old seal: keep the new one instead
   if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});

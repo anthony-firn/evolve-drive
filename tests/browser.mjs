@@ -286,6 +286,13 @@ try {
     await R.click('#btn-lock'); await locked(R, 'flag off: Lock');
     await sleep(800);
     assert.ok(await R2.eval(isUnlocked), 'flag off: Lock stays in its own tab, as before');
+    // with the switch off another script's lock message and lock time are ignored (they would lose unsent changes)
+    await R.eval(`(() => { const c = new BroadcastChannel('evd-auth'); c.postMessage({ t: 'lock' }); c.close(); localStorage.setItem('evd.lockedAt', String(Date.now())); return true; })()`);
+    await sleep(800);
+    await R2.eval(`document.dispatchEvent(new Event('visibilitychange')); dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); true`);
+    await R.eval(`localStorage.removeItem('evd.lockedAt'); true`);
+    await sleep(800);
+    assert.ok(await R2.eval(isUnlocked), 'flag off: a lock message and a lock time from another script are ignored');
     await unlock(R, PR, 'flag off: unlock after Lock');
     await openDevices(R);
     assert.equal(await R.eval('document.getElementById("labs-remember").checked || !!document.getElementById("remember-mode")'), false, 'the switch is off and there is no Sign-in setting');
@@ -377,8 +384,17 @@ try {
     await M2.reload();
     await unlock(M2, PM, 'the stored seal opens after two tabs moved at once');
     await M2.waitFor(keptFolder, 'two tabs: the drive is intact');
+    // Remove this device with the switch off: the other tab ends its session too (the "removed" message only)
+    await M.click('#btn-lock'); await locked(M, 'flag off: Lock before Remove this device');
+    assert.ok(await M2.eval(isUnlocked), 'flag off: the other tab stays open after Lock');
+    await M.eval('window.confirm = () => true; true');
+    await M.click('#btn-forget');
+    await M.waitFor('document.getElementById("btn-start-local")', 'flag off: welcome after Remove this device');
+    await M2.waitFor('document.getElementById("btn-start-local")', 'flag off: the other tab after Remove this device');
+    await statusHas(M2, 'This device was removed in another tab.', 'flag off: says why');
+    assert.equal(await M.eval('localStorage.getItem("evd.lockedAt")'), null, 'flag off: Remove this device writes no lock time');
     await M2.close();
-    console.log('browser test: remember M1 ok (a foreign seal beside v1 and the plain key: the key survives the load, the unlock opens v1 and moves it again; a move cut short is made again; two tabs moving at once keep a working seal)');
+    console.log('browser test: remember M1 ok (a foreign seal beside v1 and the plain key: the key survives the load, the unlock opens v1 and moves it again; a move cut short is made again; two tabs moving at once keep a working seal; with the switch off Remove this device ends the session of the other tab)');
 
     // ---- the Labs switch, on a dedicated address; R5 was unlocked before it was ticked (F1) ----
     const R5 = await newDevice('R5', R.ctx);
@@ -605,15 +621,15 @@ try {
     await S.eval(`sessionStorage.setItem('evd.session', ${JSON.stringify(missed)}); true`); // as if this tab had missed it
     await S.reload();
     assert.equal(await signedIn(S, 'a record from before the lock'), false, 'a record made before the last lock is refused');
+    await S.eval(`sessionStorage.setItem('evd.session', ${JSON.stringify(missed)}); localStorage.removeItem('evd.lockedAt'); true`); // and another app removed the lock time
+    await S.reload();
+    assert.equal(await signedIn(S, 'a record from before the lock, lock time removed'), false, 'a Lock on a shared address deletes W: the record cannot be opened even without the lock time');
     await unlock(S, PS, 'shared: unlock after the refused record');
     await S.eval(`localStorage.setItem('evd.lockedAt', String(Date.now())); document.dispatchEvent(new Event('visibilitychange')); true`);
     await locked(S, 'shown again after a lock it missed');
     await statusHas(S, 'Locked in another tab.', 'says why');
     await unlock(S, PS, 'shared: unlock after the missed lock');
-    await S.eval(`localStorage.setItem('evd.lockedAt', String(Date.now())); dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); true`);
-    await locked(S, 'back from the back/forward cache after a lock it missed');
-    await unlock(S, PS, 'shared: unlock again');
-    console.log('browser test: remember F2 ok (a record from before the last lock is refused; a tab shown again, or back from the back/forward cache, after a lock it missed locks)');
+    console.log('browser test: remember F2 ok (a record from before the last lock is refused, also with the lock time removed (W deleted at the Lock); a tab shown again after a lock it missed locks)');
     await openDevices(S);
     await choose(S, 'idle-5');
     assert.equal(await record(S), null); assert.equal((await tabRecord(S)).mode, 'idle', 'idle mode on a shared address keeps the record in this tab too');
@@ -659,6 +675,62 @@ try {
     assert.ok(await signedIn(L2, 'local: refresh'), 'a browser-only drive stays signed in on a dedicated address');
     await L2.waitFor('[...document.querySelectorAll("#list .name")].some(e => e.textContent === "Local Kept")', 'local data after the resume');
     console.log('browser test: remember browser-only drive ok (Sign-in button, refresh keeps the drive open with its data)');
+
+    // ---- a lock that lands while a tab is resuming wins: written here right after the record is opened ----
+    const hook = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: `{ const d = SubtleCrypto.prototype.decrypt; SubtleCrypto.prototype.decrypt = async function (...a) { const r = await d.apply(this, a); if (r.byteLength === 32) { window.__opened = (window.__opened || 0) + 1; localStorage.setItem('evd.lockedAt', String(Date.now())); } return r; }; }` }, L2.session);
+    await L2.reload();
+    assert.equal(await signedIn(L2, 'a lock during the resume'), false, 'a lock that lands during the resume leaves the tab locked');
+    assert.equal(await L2.eval('window.__opened'), 1, 'the record was opened before the lock landed');
+    await cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: hook.identifier }, L2.session);
+    await L2.reload();
+    await unlock(L2, PL, 'local: unlock after a lock during the resume');
+    // ---- a lock time in the future (the clock was set back) counts as a lock now; the next sign-in is kept again ----
+    await L2.eval(`localStorage.setItem('evd.lockedAt', String(Date.now() + 3600000)); true`);
+    await L2.reload();
+    assert.equal(await signedIn(L2, 'a lock time in the future'), false, 'a lock time in the future counts as a lock now');
+    assert.ok(Number(await L2.eval('localStorage.getItem("evd.lockedAt")')) <= Date.now(), 'and is stored as now');
+    await unlock(L2, PL, 'local: unlock after a lock time in the future');
+    await L2.reload();
+    assert.ok(await signedIn(L2, 'kept after a lock time in the future'), 'the sign-in is kept again after it');
+    // ---- a tab the browser froze, and one kept for Back, lock when they come back after a lock they missed ----
+    const L3 = await newDevice('L3', L2.ctx);
+    await L3.view(1000, 760);
+    await L3.open(baseR + '/');
+    assert.ok(await signedIn(L3, 'local: a second tab'), 'local: a second tab is signed in');
+    await cdp.send('Page.setWebLifecycleState', { state: 'frozen' }, L3.session);
+    await L2.click('#btn-lock'); await locked(L2, 'local: Lock while the other tab is frozen');
+    await sleep(500);
+    await cdp.send('Page.setWebLifecycleState', { state: 'active' }, L3.session);
+    await locked(L3, 'a frozen tab locks when it resumes');
+    await unlock(L3, PL, 'local: unlock the second tab');
+    await unlocked(L2, 'local: the first tab opens from the kept sign-in');
+    const bfNotUsed = [];
+    cdp.listeners.push((d) => { if (d.sessionId === L3.session && d.method === 'Page.backForwardCacheNotUsed') bfNotUsed.push(...d.params.notRestoredExplanations.map((x) => x.reason)); });
+    // a lock whose message this tab missed (Chrome drops a page from the cache when a message reaches it, so it reloads)
+    await L3.eval('window.__kept = 1; true');
+    await L3.open(baseR + '/hosts.json');
+    await L2.eval(`localStorage.setItem('evd.lockedAt', String(Date.now())); true`);
+    await L3.eval('history.back(); true');
+    await L3.waitFor('document.readyState === "complete" && location.pathname === "/"', 'back');
+    assert.ok(await L3.eval('window.__kept === 1'), `back/forward cache not used: ${bfNotUsed.join(', ') || 'no reason given'}`);
+    await locked(L3, 'back from the back/forward cache after a lock it missed');
+    // ---- Remove this device with the switch on: a full lock, and the other tab ends its session ----
+    await unlock(L3, PL, 'local: unlock the second tab again');
+    await L2.click('#btn-signin'); await L2.waitFor('document.getElementById("remember-mode")', 'Sign-in screen (local)');
+    await choose(L2, 'ask'); await L2.click('#btn-signin-back'); await unlocked(L2, 'local: back at the drive');
+    await L2.click('#btn-lock'); await locked(L2, 'local: Lock'); await locked(L3, 'local: Lock reaches the other tab');
+    await unlock(L3, PL, 'local: the second tab unlocks, the first stays locked (always ask)');
+    await sleep(500);
+    assert.ok(await L2.eval('!!document.getElementById("btn-unlock")'), 'always ask: the first tab stays locked');
+    const lockBefore = Number(await L2.eval('localStorage.getItem("evd.lockedAt")'));
+    await L2.eval('window.confirm = () => true; true');
+    await L2.click('#btn-forget');
+    await L2.waitFor('document.getElementById("btn-start-local")', 'flag on: welcome after Remove this device');
+    await L3.waitFor('document.getElementById("btn-start-local")', 'flag on: the other tab after Remove this device');
+    await statusHas(L3, 'This device was removed in another tab.', 'flag on: says why');
+    assert.ok(Number(await L3.eval('localStorage.getItem("evd.lockedAt")')) > lockBefore, 'flag on: Remove this device writes the lock time (tabs frozen or kept for Back lock when shown)');
+    await L3.close();
+    console.log('browser test: remember lock races ok (a lock during the resume wins; a lock time in the future counts as now and signing in is kept again after it; a frozen tab and one kept for Back lock when they come back; Remove this device with the switch on locks every tab and ends their session)');
 
     // no passphrase anywhere it could leak, and no policy errors
     for (const d of [R, S, L2, M]) {

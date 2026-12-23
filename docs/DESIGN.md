@@ -176,23 +176,30 @@ for this tab only. The record carries the time it was made. "Until I close the b
 `evd_open` (with the page's port in its name, `evd_open_<port>`, as cookies ignore ports) holding a random marker the
 record must match (SameSite=Strict, Secure on https; not secret). On load the record is refused and deleted if it was
 made before the last lock (`evd.lockedAt`), the idle time is past, the marker is missing or different, or the account or
-mode changed; otherwise D goes to the WASM engine as bytes (`Engine.resume`) and the page zeroes them. `deviceKey` copies
+mode changed; otherwise D goes to the WASM engine as bytes (`Engine.resume`) and the page zeroes them. A lock that lands
+while a tab resumes wins: the tab notes the time before it reads the record and drops the engine if a lock came after.
+A lock time that is unreadable or more than 5 s ahead (the clock was set back) counts as a lock now, and is stored so,
+which refuses older records and lets new ones work. `deviceKey` copies
 D from the key's own memory straight into a JS array, so no Rust copy is left in freed memory.
 
 *Idle.* Tabs write use (keys, pointer, wheel, focus; not sync) to localStorage `evd.active`, at most every 15 s. Each tab
 checks every 30 s, when shown or hidden, at the first use after the limit, and on load before any resume. A stamp that
 cannot be real (not a number, or ahead of now) counts as expired on load and is ignored by an open tab, whose own use
-still counts. The test hook `evd.idleMsTest` can only shorten the limit.
+still counts (from now, if the clock was set back). The test hook `evd.idleMsTest` can only shorten the limit.
 
 *Lock and Log out.* Lock, first: writes the time to `evd.lockedAt`, deletes this tab's record and the cookie, and tells
 the other tabs (BroadcastChannel `evd-auth`, `{t: "lock"}`, no secrets; the change of `evd.lockedAt` reaches them too).
 Then the tab stops its work (node requests are aborted), frees the engine and deletes the shared record. A tab that missed
 the lock (frozen, discarded, kept for Back) locks when it is shown again, since it opened its keys before `evd.lockedAt`,
-and a record it kept is refused. W, the seal and the settings stay. An unlock posts `{t: "unlocked"}` and the other tabs
+and a record it kept is refused. The seal and the settings stay, and W too on a dedicated address; elsewhere Lock deletes
+W (records there live only in tabs, and one that missed the lock must not open even if another app removes
+`evd.lockedAt`), and the next unlock makes a new one. An unlock posts `{t: "unlocked"}` and the other tabs
 open from the new record (not for this tab only). Every tab listens from its start, so a tab opened before the switch
-was ticked follows Lock, Log out and the idle limit too. Log out: Lock, plus deleting `evd-session` (W included),
+was ticked follows Lock, Log out and the idle limit too. With the switch off a tab ignores lock messages and lock times
+(another app on a shared address could send them, and unsent changes would be lost). Log out: Lock, plus deleting `evd-session` (W included),
 `evd.session`, the cookie and `evd.active`. It keeps the seal, node, mode, settings, Labs and browser-only drive data;
-Remove this device takes the keys off the browser (and tells the other tabs to lock). With the switch on, changes not
+Remove this device takes the keys off the browser; with the switch on it also locks as Lock does. It always posts
+`{t: "removed"}`; on it, or on seeing the keys go, the other tabs end their session once the keys are really gone. With the switch on, changes not
 yet sent when Drive locks (by itself or by hand) are sealed by the core's cache (`export_cache`) before the engine is
 freed, kept in IndexedDB `evd-pending`, one entry per tab, and carried on by the next unlock (`restore_cache`); an entry
 is read and deleted in one step so only one engine continues it, and a failure there never stops an unlock.
