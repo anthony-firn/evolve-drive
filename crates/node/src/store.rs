@@ -6,6 +6,9 @@
 //!                            /seen/<pub>       empty; its mtime is when the device last made a request (updated at most every 10 min)
 //!                            /blobs/<id>       ciphertext
 //!                            /updates/<seq>    ciphertext, seq zero-padded to 12 digits
+//!                            /totp.json        authenticator codes (`TotpFile`), only with `--totp`
+//!                            /totp.lock        taken around every write of totp.json, also by `totp off`
+//!                            /verified/<pub>   a device that typed a code (`Mark`, JSON)
 //! <dir>/roots/<rid>                            one root slot (`RootSlot`, JSON), only with `--roots`
 //!            /.lock                            taken around every root slot write, also by `roots remove`
 //! ```
@@ -289,6 +292,78 @@ impl Roots {
             Err(e) => Err(e),
         }
     }
+}
+
+/// `<account>/totp.json` (`--totp`): the account's authenticator codes, written in one piece under the account lock and
+/// `totp.lock`. Nothing in it opens without totp_key, which only devices hold (core `totp`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TotpFile {
+    pub v: u32,
+    /// The secret, sealed under totp_key (core `totp::seal_secret`), hex.
+    pub secret: String,
+    /// The last step accepted: a code for it or an earlier one is refused.
+    pub step: u64,
+    /// Wrong codes since the last right one (the lockout, and "N failed code attempts").
+    pub fails: u32,
+    /// No code is tried before this time (seconds since 1970); 0 for none.
+    pub until: u64,
+    /// Recovery codes not used yet, each as hex of derive("evolve-drive v2 recovery code", code).
+    pub codes: Vec<String>,
+    /// How often a device needs a new code: "once", "30d" or "1d".
+    pub ask: String,
+}
+
+/// `<account>/verified/<device>`: the device typed a code (or a marked device typed one for it, or it signed in with
+/// the Emergency Kit and a code). Times in seconds since 1970.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub at: u64,
+    /// Ends at this time; 0: until Log out, a revoke or "Sign out other devices".
+    pub until: u64,
+    /// This device typed the code itself.
+    pub own: bool,
+}
+
+/// Opens `path` (0600) and takes its lock. `create`: the node makes it; `totp off` only opens one the node made.
+fn lock_file(path: &Path, create: bool) -> Res<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(create).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(path)?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// The operator's `totp off`: removes the account's codes and every device mark, whatever they hold. `Ok(false)`: codes
+/// are not on. Takes the lock file the node made but never makes one (run as another user it would make a file the node
+/// cannot open); without one there are no codes to remove, or it is an error.
+pub fn totp_off(data_dir: &Path, aid: &str) -> Res<bool> {
+    if !valid_id(aid) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an account id (64 hex characters)"));
+    }
+    let d = data_dir.join("accounts").join(aid);
+    let _lock = match lock_file(&d.join("totp.lock"), false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !d.join("totp.json").exists() => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(std::io::Error::new(e.kind(), "totp.json has no lock file beside it (the node makes one); nothing removed")),
+        Err(e) => return Err(e),
+    };
+    let on = match fs::remove_file(d.join("totp.json")) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    match fs::remove_dir_all(d.join("verified")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    if let Ok(f) = fs::File::open(&d) {
+        let _ = f.sync_all();
+    }
+    Ok(on)
 }
 
 /// Every stored object costs at least this much quota (a file system block), so many tiny objects
@@ -627,6 +702,7 @@ impl Store {
         let len = fs::metadata(&p)?.len();
         fs::remove_file(p)?;
         let _ = fs::remove_file(self.dir(aid).join("seen").join(dev));
+        let _ = fs::remove_file(self.dir(aid).join("verified").join(dev));
         let mut u = self.usage.lock().unwrap();
         if let Some(e) = u.get_mut(aid) {
             e.bytes = e.bytes.saturating_sub(charge_of(len));
@@ -714,6 +790,107 @@ impl Store {
 
     pub fn get_update(&self, aid: &str, seq: u64) -> Option<Vec<u8>> {
         fs::read(self.dir(aid).join("updates").join(format!("{seq:012}"))).ok()
+    }
+
+    // ---- authenticator codes (`--totp`) ----
+
+    /// The account's codes; `None` when they are off. A file that cannot be read or is not a `TotpFile` is an error, so
+    /// every caller fails closed.
+    pub fn totp(&self, aid: &str) -> Res<Option<TotpFile>> {
+        match fs::read(self.dir(aid).join("totp.json")) {
+            Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "totp.json is damaged")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Runs `f` on the account's codes under the account lock and `totp.lock`, then stores what it left if that changed:
+    /// written in one piece, or (`None`) removed with every device mark.
+    pub fn totp_update<T>(&self, aid: &str, f: impl FnOnce(&mut Option<TotpFile>) -> T) -> Res<T> {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        let d = self.dir(aid);
+        if !d.join("account.json").exists() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let _lock = lock_file(&d.join("totp.lock"), true)?;
+        let before = self.totp(aid)?;
+        let mut t = before.clone();
+        let r = f(&mut t);
+        if t != before {
+            match &t {
+                Some(t) => Self::write_atomic(&d.join("totp.json"), &serde_json::to_vec(t)?)?,
+                None => {
+                    fs::remove_file(d.join("totp.json"))?;
+                    self.unmark_locked(aid, None)?;
+                }
+            }
+            if let Ok(f) = fs::File::open(&d) {
+                let _ = f.sync_all();
+            }
+        }
+        Ok(r)
+    }
+
+    /// Marks device `dev` (it typed a code). Under the account lock, which a revoke takes too, and only while the device
+    /// is registered: `Ok(false)` if it is not (any more).
+    pub fn mark(&self, aid: &str, dev: &str, m: Mark) -> Res<bool> {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        if self.device_cert(aid, dev).is_none() {
+            return Ok(false);
+        }
+        let d = self.dir(aid).join("verified");
+        private_dir(&d)?;
+        Self::write_atomic(&d.join(dev), &serde_json::to_vec(&m)?)?;
+        Ok(true)
+    }
+
+    /// Device `dev`'s mark, if it has one that reads.
+    pub fn mark_of(&self, aid: &str, dev: &str) -> Option<Mark> {
+        if !valid_id(dev) {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(self.dir(aid).join("verified").join(dev)).ok()?).ok()
+    }
+
+    /// Removes the marks of every device but `keep` ("Sign out other devices"; codes turned on or off: every device).
+    pub fn unmark_all_but(&self, aid: &str, keep: Option<&str>) -> Res<()> {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        self.unmark_locked(aid, keep)
+    }
+
+    fn unmark_locked(&self, aid: &str, keep: Option<&str>) -> Res<()> {
+        let d = self.dir(aid).join("verified");
+        let names = match fs::read_dir(&d) {
+            Ok(r) => r.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect::<Vec<_>>(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for n in names.iter().filter(|n| Some(n.as_str()) != keep) {
+            match fs::remove_file(d.join(n)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        if keep.is_none() {
+            match fs::remove_dir(&d) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes device `dev`'s mark (Log out).
+    pub fn unmark(&self, aid: &str, dev: &str) -> Res<()> {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        match fs::remove_file(self.dir(aid).join("verified").join(dev)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 }
 

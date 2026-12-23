@@ -1,4 +1,4 @@
-use evolve_drive_node::store::{valid_rid, Roots, SlotFile, ROOT_SLOT_TTL};
+use evolve_drive_node::store::{totp_off, valid_rid, Roots, SlotFile, ROOT_SLOT_TTL};
 use evolve_drive_node::{spawn, Config};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn usage() -> ! {
     eprintln!(
         "evolve-drive-node [--dir DIR] [--bind ADDR] [--allow-public] [--app WEBDIR] [--quota-mb N] [--max-accounts N]\n\
-         \x20                 [--setup-code CODE] [--origin URL]... [--roots]\n\
+         \x20                 [--setup-code CODE] [--origin URL]... [--roots] [--totp]\n\
          evolve-drive-node roots list [--dir DIR]\n\
          evolve-drive-node roots remove RID [--dir DIR]\n\
+         evolve-drive-node totp off ACCOUNT [--dir DIR]\n\
          Defaults: --dir ./node-data --bind 127.0.0.1:8787 --max-accounts 1.\n\
          Creating an account needs the setup code: generated on first start into DIR/setup-code and printed\n\
          in the log, or set with --setup-code or EVD_SETUP_CODE (at least 12 characters, not a repeated pattern; random is best). --origin (or EVD_ORIGINS, comma separated) lets\n\
@@ -20,7 +21,11 @@ fn usage() -> ! {
          --roots serves the Evolve account root record slots (/v1/roots/...); off by default.\n\
          `roots list` shows the slots in DIR, `roots remove RID` erases one (a slot whose token is lost);\n\
          both work while the node runs. Run them as the node's user: `roots remove` takes the lock file the\n\
-         node makes at its first claim and never makes one."
+         node makes at its first claim and never makes one.\n\
+         --totp checks authenticator codes: an account that turns codes on in the web app then needs a code\n\
+         (or a recovery code) on each new device and after Log out; off by default. `totp off ACCOUNT`\n\
+         turns an account's codes off when its phone and every recovery code are lost (works while the node\n\
+         runs; run it as the node's user)."
     );
     std::process::exit(2)
 }
@@ -41,6 +46,34 @@ fn stored_setup_code(dir: &std::path::Path) -> std::io::Result<String> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
     std::io::Write::write_all(&mut f.open(&path)?, format!("{code}\n").as_bytes())?;
     Ok(code)
+}
+
+/// `totp off ACCOUNT`: the operator turns an account's authenticator codes off (phone and every recovery code lost). Exits.
+fn totp_command(args: &[String]) -> ! {
+    let mut dir = PathBuf::from("node-data");
+    let mut rest = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" => dir = it.next().unwrap_or_else(|| usage()).into(),
+            _ => rest.push(a.as_str()),
+        }
+    }
+    let ["off", account] = rest.as_slice() else { usage() };
+    match totp_off(&dir, account) {
+        Ok(true) => {
+            println!("authenticator codes are off for account {account}; its devices no longer need a code (turn them on again in the web app)");
+            std::process::exit(0)
+        }
+        Ok(false) => {
+            eprintln!("account {account} has no authenticator codes in {}", dir.display());
+            std::process::exit(1)
+        }
+        Err(e) => {
+            eprintln!("cannot turn codes off for account {account}: {e}");
+            std::process::exit(1)
+        }
+    }
 }
 
 /// `roots list` and `roots remove RID`: the operator's view of the root slots in the data folder. Exits.
@@ -110,6 +143,9 @@ fn main() {
     if all.first().map(String::as_str) == Some("roots") {
         roots_command(all.get(1..).unwrap_or_default());
     }
+    if all.first().map(String::as_str) == Some("totp") {
+        totp_command(all.get(1..).unwrap_or_default());
+    }
     let mut cfg = Config::new(PathBuf::from("node-data"));
     let mut bind: SocketAddr = "127.0.0.1:8787".parse().unwrap();
     let mut allow_public = false;
@@ -131,6 +167,7 @@ fn main() {
             "--setup-code" => code = Some(val()),
             "--origin" => cfg.origins.push(val().trim_end_matches('/').to_string()),
             "--roots" => cfg.roots = true,
+            "--totp" => cfg.totp = true,
             _ => usage(),
         }
     }

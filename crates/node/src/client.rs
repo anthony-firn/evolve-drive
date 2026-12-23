@@ -216,6 +216,27 @@ impl Client {
         self.signed(d, "DELETE", &format!("/v1/accounts/{}/devices/{device_pub}", d.account_id()), b"").map(|_| ())
     }
 
+    // ---- authenticator codes (a node started with --totp) ----
+
+    /// Sends an authenticator code, or a recovery code, so the node lets this device in (it answered `401: code
+    /// required`); with `device`, another device of the account instead, which needs this one let in already. Returns the
+    /// wrong codes typed since the last right one, and the recovery codes left.
+    pub fn totp_verify(&self, d: &Drive, code: &str, device: Option<&str>) -> Res<(u64, u64)> {
+        let mut body = serde_json::json!({ "key": d.totp_key().as_str(), "code": code });
+        if let Some(dev) = device {
+            body["device"] = dev.into();
+        }
+        let body = zeroize::Zeroizing::new(body.to_string());
+        let j: serde_json::Value = serde_json::from_slice(&self.signed(d, "POST", &format!("/v2/accounts/{}/totp/verify", d.account_id()), body.as_bytes())?).map_err(|_| bad_reply())?;
+        Ok((j["failed"].as_u64().ok_or_else(bad_reply)?, j["codes_left"].as_u64().ok_or_else(bad_reply)?))
+    }
+
+    /// Log out on the node: it asks this device for a code next time. `others`: every other device instead.
+    pub fn end_session(&self, d: &Drive, others: bool) -> Res<()> {
+        let body = serde_json::json!({ "others": others }).to_string();
+        self.signed(d, "POST", &format!("/v2/accounts/{}/sessions/end", d.account_id()), body.as_bytes()).map(|_| ())
+    }
+
     // ---- pairing ----
 
     pub fn post_pair_request(&self, nameplate: &str, owner: &str, req: &PairRequest) -> Res<()> {
