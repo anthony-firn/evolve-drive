@@ -8,7 +8,7 @@ RUN rustup target add wasm32-unknown-unknown \
  && apt-get update && apt-get install -y --no-install-recommends binaryen \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock THIRD_PARTY.json ./
 COPY vendor ./vendor
 COPY crates ./crates
 COPY web ./web
