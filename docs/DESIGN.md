@@ -285,7 +285,80 @@ profile (Chrome writes sessionStorage to disk too): a copy of the profile opens 
 "Ask". After a browser closes while unlocked, an expired record stays on disk until Drive next opens. Browsers that
 restore the last session keep session cookies, so "Until I close the browser" may not lock; the idle limit is the hard
 bound. Another app on a shared address can still delete or replace Drive's `evd.*` storage (locking it, or making it ask
-again). Log out does not tell the node yet (codes come later).
+again). Log out tells the node only with authenticator codes (below).
+
+### Authenticator codes
+
+Labs, off by default ("authenticator codes" on the Devices screen, kept in that browser), and only with a node started
+with `--totp` (off by default; `/v1/health` then says `"auth": ["totp-1"]`). Without the flag the node serves none of
+the routes below (they answer as any unknown path), checks nothing and stores nothing new; with it, an account that has
+not turned codes on works exactly as before. With the Labs switch off the page looks as before, except that it always
+answers a node that asks for a code (a device must not be locked out because codes were turned on elsewhere).
+
+**What codes do, in plain words.** With codes on, your node asks for a 6-digit code from an authenticator app on your
+phone (or a recovery code) before a new device, or one that logged out, can sync. They stop someone who has your
+Emergency Kit and your passphrase, but not your phone, from downloading your keyring, adding a device or syncing, and
+they make Log out end a device's access to the node. **What they do not do:** they encrypt nothing (your files already
+are); they do not stop someone using a device that is already signed in, the person who runs the node (who could skip
+the check), or a fake page that asks for a code and passes it on at once (passkeys resist that; codes do not). A drive
+that lives only in a browser has no node to check them: its Sign-in screen says "Codes need a node. This drive lives
+only in this browser, so nothing can check them. Move it to a node first to use them."
+
+*Codes.* RFC 6238: a 32-byte secret, HMAC-SHA1, 6 digits, 30 seconds, as `otpauth://totp/Evolve%20Drive:<node host>?
+secret=<base32>&issuer=Evolve%20Drive&algorithm=SHA1&digits=6&period=30` (the settings every app accepts; SHA-1 is only
+the code's MAC, it encrypts nothing). SHA-1 and HMAC are a few lines in `crates/core/src/totp.rs`, checked against the
+FIPS 180, RFC 2202, 4226 and 6238 vectors, rather than a new crate. The page shows a QR code (`web/qr.js`, drawn as SVG
+with `createElementNS`, so the strict CSP and Trusted Types stay clean) and the secret as text.
+
+*Storage on the node* (`accounts/<aid>/totp.json`, 0600, written whole under the account lock and `totp.lock`): the
+secret sealed with XChaCha20-Poly1305 under totp_key = derive("evolve-drive v2 totp seal", Secret Key) with the account
+in the AAD; the last step taken; the count of wrong codes and the time tries resume; the 10 recovery codes as
+derive("evolve-drive v2 recovery code", code) (128 random bits each need no slow hash); and how often to ask. Devices
+send totp_key with each code; the node opens the secret, checks, and drops both. A copy of the disk or a backup cannot
+make codes. The running node learns totp_key, but it could skip the check anyway.
+
+*Checking.* Steps T-1, T and T+1 are taken, each only above the last one taken (kept on disk), so a code works once and
+a second device within the same 30 seconds waits for the next one. Only a registered device's signature or the recovery
+token may try, 20 tries a minute per client. Per account, kept on disk: 5 wrong codes in a row block every try for 15
+minutes, doubling up to a day; a right code resets the count and tells the device "N failed code attempts since you last
+signed in". A wrong code, a right code with a wrong totp_key and a used code answer alike (403 `wrong code`), and a
+blocked account answers 429 with `retry_after`, without checking or counting.
+
+*Turning on, replacing, turning off.* Turning on needs one right code for the new secret and makes every other device
+type a code once (it may be one nobody remembers; the design said only new devices would ask). Replacing the phone
+(new secret and 10 new recovery codes) and turning off need a current code or a recovery code, or that this device typed
+its own code in the last 10 minutes: after a recovery code ("Recovery code used, 9 left. Set up your new phone now.")
+the new phone is set up without spending a second one. Every change also needs the right totp_key. Phone and every
+recovery code lost: whoever runs the node runs `evolve-drive-node totp off <account>` (as the node's user; it works while
+the node runs, takes the node's lock file and never makes one, like `roots remove`).
+
+*After a code: a device mark.* Requests are already signed by the device key, so the node records
+`accounts/<aid>/verified/<device>` (`{at, until, own}`): no token to steal or keep, bound to the device. "Remember this
+device" (ticked by default) lasts until Log out, a revoke or **Sign out other devices**; unticked, 12 hours. The account
+choice "Ask for a code" (once on each device, every 30 days, every day) is checked against the time of the code. With
+codes on, every signed route answers 401 `{"error":"code required"}` to a device without a live mark, except
+`POST /v2/accounts/:aid/totp/verify` and `POST /v2/accounts/:aid/sessions/end`. The page then shows one prompt for every
+call waiting, sends the code and makes the calls again; **Lock** closes it.
+- *Emergency Kit sign-in.* The keyring read and the device add with the recovery token answer 401 too; a code with the
+  recovery token returns a grant (32 random bytes, in node memory as their BLAKE3, 10 minutes, at most 256) for one
+  keyring read and one device add (`x-evd-grant`), and the new device starts marked. The page keeps the keyring it read,
+  so a mistyped passphrase costs no second code.
+- *Let in.* A marked device can mark another with a code it types (`device` in the verify body): the Devices screen
+  shows "Needs a code" and **Let in** beside a device the node will ask, and `evolve-drive-mcp code` or **Let in**
+  answers for the AI device. A device let in this way did not type the code, so it cannot replace codes without one.
+- *Pairing.* The mailbox is unchanged; answering and granting are signed routes, so the approving device must be marked,
+  and the new device asks for a code at its first sync.
+- *Keyring reads* (Change passphrase) are signed as well as carrying the recovery token, so a marked device can read it.
+- *Log out* (shown with the codes switch on) sends `sessions/end`, which takes this device's mark away; if the node
+  cannot be reached, or Drive is locked, `evd.endSession` keeps it until the next unlock, which sends it first.
+  `{"others": true}` (**Sign out other devices**, needs a marked device) takes every other mark away. A revoke takes the
+  device's mark, turning codes off takes all of them.
+
+Routes (`--totp` only; bodies at most 4 KiB, JSON objects with no unknown fields): `GET /v2/accounts/:aid/totp` (status:
+`on`, `ask`, `codes_left`, `failed`, `blocked_until`, `fresh`, `remembered`); `PUT` the same path `{key, secret?, code?,
+recovery?, current?, ask?}` (turn on or replace: `secret`, `code` and the 10 `recovery` hashes together; or change
+`ask`); `DELETE` it `{key, current?}`; `POST .../totp/verify {key, code, remember?, device?}`; `POST .../sessions/end
+{others?}`. The native client has `totp_enable`, `totp_verify` and `end_session`.
 
 ## Root slots (Evolve account records)
 
@@ -757,6 +830,7 @@ Unicode-3.0 or BSL-1.0, except the two reviewed exceptions below.
 | ring (X25519, AES-GCM, ChaCha20-Poly1305, signatures inside TLS) | Apache-2.0 AND ISC |
 | rustls-native-certs (the system's trust store), with openssl-probe, security-framework, core-foundation, schannel by platform | Apache-2.0 OR ISC OR MIT (the others MIT OR Apache-2.0; schannel: MIT) |
 | tempfile (tests) | MIT OR Apache-2.0 |
+| web/qr.js (QR code of the authenticator setup; Evolve Health's copy of Project Nayuki's QR Code generator, unchanged, recorded in `THIRD_PARTY.json`) | MIT |
 | ironcalc, ironcalc_base (spreadsheet formulas, xlsx); their dependencies bitcode, chrono, regex-lite, zip, quick-xml, itertools, thiserror, flate2 | MIT OR Apache-2.0 (zip, quick-xml: MIT) |
 | zlib-rs (deflate for zip) | Zlib |
 | statrs (statistics functions, via ironcalc_base) | MIT |

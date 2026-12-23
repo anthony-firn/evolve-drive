@@ -96,6 +96,11 @@ passphrase. Save the Emergency Kit: without it and the passphrase nobody can rec
   and macOS the folder is private to the node's user (folders 0700, files 0600); at start the node also tightens
   data that other users could read, so a backup job must run as that user.
 - **Limits.** 1 GiB per account (`--quota-mb`), at least 4 KiB charged per stored object, 100,000 objects.
+- **Authenticator codes (`--totp`, off by default, still being tested).** With it, a drive can turn on codes from
+  a phone app in the web app (Labs on the Devices screen); the node then asks for a code before a new device, or one
+  that logged out, can sync. If someone loses the phone and every recovery code, run
+  `evolve-drive-node totp off <account> --dir <data dir>` as the node's user (it works while the node runs). See
+  docs/DESIGN.md, "Authenticator codes", for what codes do and do not protect.
 
 ## Use it with your AI
 
