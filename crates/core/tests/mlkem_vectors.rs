@@ -9,8 +9,9 @@ fn ml_kem_1024_matches_the_nist_acvp_vectors() {
 
 #[test]
 fn the_vectors_file_is_the_picked_copy() {
-    // The picked vectors record the SHA-256 of the two ACVP-Server files they came from.
-    let v: serde_json::Value = serde_json::from_str(include_str!("vectors/mlkem-acvp.json")).unwrap();
-    assert_eq!(v["source"]["keyGen"]["sha256"], "1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713");
-    assert_eq!(v["source"]["encapDecap"]["sha256"], "42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055");
+    // The file as scripts/pick_acvp.py writes it from the two NIST ACVP-Server files whose SHA-256 it records
+    // (rerun the script to check the picks against NIST).
+    use sha2::{Digest, Sha256};
+    let file = include_bytes!("vectors/mlkem-acvp.json");
+    assert_eq!(hex::encode(Sha256::digest(file)), "24b2237fc91f4a6886a56f8d15e7a4b39bf2a32a21e617009f9755fb98e90608");
 }

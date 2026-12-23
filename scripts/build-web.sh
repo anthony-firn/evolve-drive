@@ -5,9 +5,10 @@
 # FEATURES="" builds without xlsx import and export (about 0.25 MB gzip smaller).
 # Also builds the scripting engine (crates/script) to web/script-pkg: a separate wasm that the page loads only
 # when Scripts is opened or run, inside a Web Worker (web/script-worker.js).
-# Builds with --locked, rewrites local paths (--remap-path-prefix) and fails if any remain (scripts/check-build-paths.sh).
+# Checks vendor/ first (scripts/check_vendor.py). Builds with --locked, rewrites local paths (--remap-path-prefix) and fails if any remain (scripts/check-build-paths.sh).
 set -eu
 cd "$(dirname "$0")/.."
+python3 -I scripts/check_vendor.py # vendor/ against THIRD_PARTY.json (offline; publish-site.sh also asks crates.io)
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 limit=""
 if command -v systemd-run >/dev/null 2>&1; then limit="systemd-run --user --scope -q -p MemoryMax=3G nice -n 15"; fi
