@@ -184,8 +184,30 @@ try {
   // Its own node and browser profiles, so it runs first and alone with ONLY=remember. Names follow docs/DESIGN.md section 8 (a).
   {
     const baseR = await startNode('node-remember', ['--app', join(root, 'web')]); // serves the page: a dedicated address
-    const baseS = await startNode('node-shared', ['--origin', hosted]); // the static page is a shared address
+    // Static copies of the page with no node behind them, on 127.0.0.1 (not "localhost"): as published on www.evolvetech.dev
+    // (hosts.json names drive.evolvetech.dev), one whose hosts.json lists this host, and one whose checks fail (503).
+    const staticCopy = async (hostsBody, status = 200) => {
+      const srv = createServer((req, res) => {
+        const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '/index.html');
+        if (path === '/hosts.json' || (path === '/v1/health' && status !== 200)) {
+          res.writeHead(path === '/hosts.json' ? status : 503, { 'content-type': 'application/json', 'content-security-policy': prodCsp });
+          res.end(status === 200 ? hostsBody : 'down'); return;
+        }
+        const file = resolve(webRoot, '.' + path);
+        if (!file.startsWith(webRoot + '/') || !existsSync(file)) { res.writeHead(404, { 'content-security-policy': prodCsp }); res.end('not found'); return; }
+        res.writeHead(200, { 'content-type': types[file.split('.').pop()] || 'application/octet-stream', 'content-security-policy': prodCsp });
+        res.end(readFileSync(file));
+      });
+      await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
+      process.on('exit', () => srv.close());
+      return `http://127.0.0.1:${srv.address().port}`;
+    };
+    const www = await staticCopy('["drive.evolvetech.dev"]');
+    const listedCopy = await staticCopy('["127.0.0.1"]');
+    const downCopy = await staticCopy('', 503);
+    const baseS = await startNode('node-shared', ['--origin', www]); // the www copy is a shared address
     const PR = 'remember passphrase one', PS = 'shared tab passphrase', PL = 'remember local passphrase', PM = 'move passphrase one';
+    const cookieName = `evd_open_${new URL(baseR).port}`; // the close-mode marker, named per port
     const statusHas = (d, text, what) => d.waitFor(`document.getElementById("status").textContent.includes(${JSON.stringify(text)})`, what);
     const isUnlocked = 'document.getElementById("file-input") && !document.getElementById("btn-unlock")';
     const unlocked = (d, what, ms) => d.waitFor(isUnlocked, what, ms);
@@ -215,6 +237,27 @@ try {
     const setStored = async (d, origin, key, value) => { await d.open(`${origin}/hosts.json`); await d.eval(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(value)}); true`); };
     const clearCookies = (d) => cdp.send('Storage.clearCookies', { browserContextId: d.ctx });
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // ---- where Drive runs (the page's own checks, in a fresh profile) ----
+    const O = await newDevice('O');
+    const originAt = async (url) => {
+      await O.open(url + '/');
+      return O.eval(`(async () => { const a = await import(new URL('auth.js', location.href).href); const o = await a.origin(); return [o.kind, o.listed, a.sharedNote(o.listed)]; })()`);
+    };
+    const generic = 'For your safety, staying signed in after this tab closes is only offered at an address that runs nothing but Drive, such as your node\'s own address.';
+    assert.deepEqual(await originAt(hosted), ['shared', [], generic], 'a static copy on 127.0.0.1 with an empty hosts.json is shared, and its note names no host');
+    assert.deepEqual(await originAt(www), ['shared', ['drive.evolvetech.dev'], 'For your safety, staying signed in after this tab closes is only offered at drive.evolvetech.dev, which runs nothing but Drive.'], 'the www copy');
+    assert.deepEqual((await originAt(listedCopy)).slice(0, 2), ['dedicated', ['127.0.0.1']], 'a host listed in hosts.json is dedicated');
+    assert.deepEqual((await originAt(hosted.replace('127.0.0.1', 'localhost'))).slice(0, 2), ['dedicated', []], 'localhost is dedicated (127.0.0.1 is not)');
+    assert.deepEqual((await originAt(baseR)).slice(0, 2), ['dedicated', []], 'a page a node serves is dedicated');
+    assert.equal((await originAt(downCopy))[0], 'unknown', 'checks that fail (503) give "unknown", not "shared"');
+    assert.deepEqual(await O.eval(`(async () => {
+      const a = await import(new URL('auth.js', location.href).href);
+      sessionStorage.setItem('evd.session', '{"v":1}');
+      const key = await a.recall('x', a.effective({ mode: 'auto', idle: 10 }, 'unknown'));
+      return [key, sessionStorage.getItem('evd.session')]; })()`), [null, '{"v":1}'], 'with the address unknown nothing is resumed and nothing deleted');
+    await O.close();
+    console.log('browser test: remember where Drive runs ok (127.0.0.1 static shared, www copy shared naming drive.evolvetech.dev, hosts.json listing dedicated, localhost dedicated, node-served dedicated, failed checks unknown: no resume, no delete)');
 
     // ---- flag_off_unchanged: a new drive on a node-served page with the Labs switch off ----
     const R = await newDevice('R');
@@ -337,16 +380,29 @@ try {
     await M2.close();
     console.log('browser test: remember M1 ok (a foreign seal beside v1 and the plain key: the key survives the load, the unlock opens v1 and moves it again; a move cut short is made again; two tabs moving at once keep a working seal)');
 
-    // ---- the Labs switch, on a dedicated address ----
+    // ---- the Labs switch, on a dedicated address; R5 was unlocked before it was ticked (F1) ----
+    const R5 = await newDevice('R5', R.ctx);
+    await R5.view(1000, 760);
+    await R5.open(baseR + '/');
+    await unlock(R5, PR, 'a tab unlocked before the switch');
     await openDevices(R);
     await R.click('#labs-remember');
+    await R5.waitFor('!!document.getElementById("btn-logout")', 'a tab opened before the switch hears it (Log out appears)');
     await R.waitFor('document.getElementById("remember-mode")', 'the Sign-in setting appears');
     assert.equal(await R.eval('document.getElementById("remember-mode").value'), 'auto', 'Automatic by default');
     assert.equal(await R.eval('document.querySelectorAll("#remember-mode option:disabled").length'), 0, 'every choice is offered on a dedicated address');
+    assert.equal(await R.eval('document.querySelector("#remember-mode option[value=auto]").textContent'), 'Automatic');
+    assert.match(await R.text('#remember-lockout'), /Drive stays set up in this browser, protected by your passphrase\. To take it off this browser completely, use Remove this device/);
     assert.match(await R.text('#remember-note'), /until you lock Drive or log out, even after the browser closes/);
-    if (shots) await R.shot(join(shots, 'remember-devices.png'));
+    if (shots) {
+      await R.shot(join(shots, 'remember-devices.png'));
+      await R.eval('document.getElementById("remember-mode").size = 9; true'); // the list as it opens
+      await R.shot(join(shots, 'remember-modes.png'));
+      await R.eval('document.getElementById("remember-mode").removeAttribute("size"); true');
+    }
     let rec = await record(R);
-    assert.deepEqual([Object.keys(rec).sort(), rec.v, rec.mode, rec.account, rec.marker], [['account', 'ct', 'iv', 'marker', 'mode', 'v'], 1, 'never', seal.account, ''], 'ticking keeps this sign-in at once');
+    assert.deepEqual([Object.keys(rec).sort(), rec.v, rec.mode, rec.account, rec.marker], [['account', 'ct', 'iv', 'marker', 'mode', 't', 'v'], 1, 'never', seal.account, ''], 'ticking keeps this sign-in at once');
+    assert.ok(Number.isSafeInteger(rec.t) && Math.abs(Date.now() - rec.t) < 60000, 'the record carries its time');
     assert.equal(atob(rec.ct).length, 48, 'the record holds only D (32 bytes) wrapped under W');
     assert.equal(await R.eval(`(async () => { const db = await new Promise((ok) => { const r = indexedDB.open('evd-session'); r.onsuccess = () => ok(r.result); }); const w = await new Promise((ok) => { const r = db.transaction('kv').objectStore('kv').get('W'); r.onsuccess = () => ok(r.result); }); db.close(); return [w.type, w.extractable, w.algorithm.name, w.algorithm.length, w.usages.sort().join()].join(' '); })()`), 'secret false AES-GCM 256 decrypt,encrypt', 'W: AES-256-GCM, not extractable');
     await back(R);
@@ -366,6 +422,7 @@ try {
     // ---- lock_in_one_tab_locks_all ----
     await R.click('#btn-lock');
     await locked(R, 'Lock'); await locked(R3, 'Lock in one tab locks the other');
+    await locked(R5, 'and a tab opened before the switch was ticked (F1)');
     await statusHas(R3, 'Locked in another tab.', 'the other tab says why');
     assert.equal(await record(R), null, 'Lock deletes the kept sign-in');
     await R3.reload();
@@ -373,8 +430,8 @@ try {
     await R3.waitFor('document.getElementById("remember-unlock").textContent.includes("stays signed in until you lock Drive or log out")', 'the lock screen says what happens once unlocked');
     if (shots) await R3.shot(join(shots, 'remember-lock-screen.png'));
     await unlock(R, PR, 'unlock after Lock');
-    await unlocked(R3, 'unlocking one tab opens the others');
-    console.log('browser test: remember lock_in_one_tab_locks_all ok (both tabs lock, the record goes, a refresh asks, an unlock opens both)');
+    await unlocked(R3, 'unlocking one tab opens the others'); await unlocked(R5, 'all of them');
+    console.log('browser test: remember lock_in_one_tab_locks_all ok (every tab locks, also one unlocked before the switch was ticked (F1), the record goes, a refresh asks, an unlock opens both)');
 
     // ---- close_mode_locks_after_cookies_cleared ----
     await openDevices(R);
@@ -383,7 +440,7 @@ try {
     rec = await record(R);
     assert.equal(rec.mode, 'close'); assert.match(rec.marker, /^[0-9a-f]{32}$/);
     const ck = (await cdp.send('Storage.getCookies', { browserContextId: R.ctx })).cookies;
-    assert.deepEqual(ck.map((c) => [c.name, c.value, c.session, c.sameSite, c.path, c.httpOnly]), [['evd_open', rec.marker, true, 'Strict', '/', false]], 'one session cookie, the marker only');
+    assert.deepEqual(ck.map((c) => [c.name, c.value, c.session, c.sameSite, c.path, c.httpOnly]), [[cookieName, rec.marker, true, 'Strict', '/', false]], 'one session cookie, the marker only (named per port)');
     await back(R);
     await R.reload();
     assert.ok(await signedIn(R, 'close mode refresh'), 'Until I close the browser: a refresh keeps you signed in');
@@ -392,7 +449,7 @@ try {
     assert.equal(await signedIn(R, 'close mode after the browser closed'), false, 'after the browser closed, it asks');
     assert.equal(await record(R), null, 'the stale record is deleted when Drive opens');
     await unlock(R, PR, 'unlock in close mode');
-    assert.deepEqual((await held(R)).cookies, ['evd_open'], 'a new marker');
+    assert.deepEqual((await held(R)).cookies, [cookieName], 'a new marker');
     console.log('browser test: remember close_mode_locks_after_cookies_cleared ok (session cookie with the marker, refresh kept, cleared cookies ask, stale record deleted)');
 
     // ---- idle_lock_across_two_tabs (evd.idleMsTest stands in for the minutes) ----
@@ -400,15 +457,18 @@ try {
     await openDevices(R);
     await choose(R, 'idle-1');
     assert.match(await R.text('#remember-note'), /locks after 1 minute without use, in every tab/);
+    if (shots) await R.shot(join(shots, 'remember-idle.png'));
     await back(R);
     await R3.reload(); await unlocked(R3, 'the other tab in idle mode');
+    assert.ok(await R5.eval(isUnlocked), 'the tab from before the switch is still open');
     for (let i = 0; i < 16; i++) { await R.mouse('mouseMoved', 200 + i * 3, 300, { buttons: 0 }); await sleep(450); } // 7 s of use, past the 5 s limit
     assert.ok((await R.eval(isUnlocked)) && (await R3.eval(isUnlocked)), 'use in one tab keeps both open past the limit');
     await locked(R, 'idle lock', 15000); await locked(R3, 'idle lock in the other tab', 15000);
+    await locked(R5, 'idle lock in the tab from before the switch (F1)', 15000);
     assert.equal(await record(R), null, 'an idle lock deletes the record');
     assert.ok(/Locked after a time without use|Locked in another tab/.test(await R.text('#status')));
     // a refresh within the limit keeps you signed in; reopening after it asks (the check runs before any resume)
-    await R3.close();
+    await R3.close(); await R5.close();
     await unlock(R, PR, 'unlock in idle mode');
     await R.reload();
     assert.ok(await signedIn(R, 'idle refresh within the limit'), 'Lock after N minutes: a refresh within the limit keeps you signed in');
@@ -416,7 +476,7 @@ try {
     await sleep(5600);
     await R.open(baseR + '/');
     assert.equal(await signedIn(R, 'idle reopen after the limit'), false, 'reopened after the limit, it asks');
-    console.log('browser test: remember idle_lock_across_two_tabs ok (use in one tab keeps both open, both lock after the limit, record deleted, reopen after the limit asks)');
+    console.log('browser test: remember idle_lock_across_two_tabs ok (use in one tab keeps the others open, all lock after the limit, also the tab from before the switch (F1), record deleted, reopen after the limit asks)');
 
     // ---- auto_lock_keeps_unsent_changes ----
     await R.eval(`localStorage.setItem('evd.idleMsTest', '4000'); true`);
@@ -445,13 +505,13 @@ try {
     await choose(R, 'close');
     await back(R);
     const before = await held(R);
-    assert.ok(before.dbs.includes('evd-session') && before.cookies.includes('evd_open') && before.local.includes('evd.active'), JSON.stringify(before));
+    assert.ok(before.dbs.includes('evd-session') && before.cookies.includes(cookieName) && before.local.includes('evd.active'), JSON.stringify(before));
     await R.click('#btn-logout');
     await locked(R, 'Log out'); await locked(R4, 'Log out locks the other tabs');
     await statusHas(R, 'Logged out.', 'Log out says so');
     const after = await held(R);
     assert.deepEqual(after, {
-      local: before.local.filter((k) => k !== 'evd.active'),
+      local: [...new Set([...before.local.filter((k) => k !== 'evd.active'), 'evd.lockedAt'])].sort(), // the lock's time
       session: before.session.filter((k) => k !== 'evd.session'),
       dbs: before.dbs.filter((k) => k !== 'evd-session'),
       cookies: [],
@@ -460,7 +520,7 @@ try {
     await R4.reload();
     assert.equal(await signedIn(R4, 'after Log out'), false, 'after Log out a new load asks');
     await R4.close();
-    console.log('browser test: remember logout_wipes_exactly ok (evd-session, the cookie and evd.active gone; the device seal, node, choice and Labs kept; other tabs locked)');
+    console.log('browser test: remember logout_wipes_exactly ok (evd-session, the cookie and evd.active gone, the lock time written; the device seal, node, choice and Labs kept; other tabs locked)');
 
     // ---- a refresh keeps you signed in under Never forget, and asks again under each stricter mode once its condition is met ----
     const matrix = [];
@@ -486,10 +546,27 @@ try {
     assert.equal(await record(R), null, 'Always ask keeps no record');
     console.log('browser test: remember refresh check ok (refresh / after the condition: Never forget signed in / signed in; 1 minute idle signed in / asks; until the browser closes signed in / asks; always ask asks / asks)');
 
-    // ---- shared_origin_tab_only: the static page with no node behind it ----
+    // ---- values another app on the address could write do not keep Drive open (S2) ----
+    await openDevices(R); await choose(R, 'idle-1'); await back(R);
+    for (const [what, active, test] of [['a test limit longer than the choice', String(Date.now() - 61000), '999999999'], ['a use stamp of Infinity', 'Infinity', ''], ['a use stamp in the future', String(Date.now() + 3600000), '']]) {
+      await setStored(R, baseR, 'evd.active', active);
+      await R.eval(`${test ? `localStorage.setItem('evd.idleMsTest', ${JSON.stringify(test)})` : "localStorage.removeItem('evd.idleMsTest')"}; true`);
+      await R.open(baseR + '/');
+      assert.equal(await signedIn(R, `spoofed: ${what}`), false, `${what} does not keep Drive signed in`);
+      await unlock(R, PR, `unlock after ${what}`);
+    }
+    await R.eval(`localStorage.setItem('evd.idleMsTest', '4000'); true`);
+    await R.click('#btn-lock'); await unlock(R, PR, 'unlock with a 4 s limit');
+    await R.eval(`localStorage.setItem('evd.active', 'Infinity'); true`);
+    await locked(R, 'an open tab still locks with a use stamp of Infinity', 15000);
+    await R.eval(`localStorage.removeItem('evd.idleMsTest'); true`);
+    await unlock(R, PR, 'after the spoofed stamps');
+    console.log('browser test: remember spoofed values ok (a longer test limit, a stamp of Infinity or in the future: a reload asks; an open tab ignores the stamp and locks)');
+
+    // ---- shared_origin_tab_only: the www copy (static, no node behind it) ----
     const S = await newDevice('S');
     await S.view(1000, 760);
-    await S.open(hosted + '/');
+    await S.open(www + '/');
     await S.waitFor('document.getElementById("btn-connect-node")', 'welcome (shared)');
     await S.click('#btn-connect-node'); await S.waitFor('document.getElementById("node")', 'node screen (shared)');
     await S.fill('#node', baseS); await S.fill('#pass', PS); await S.fill('#setup-code', SETUP); await S.click('#btn-create');
@@ -501,9 +578,14 @@ try {
     await S.waitFor('document.getElementById("remember-mode")', 'Sign-in setting (shared)');
     assert.equal(await S.eval('document.getElementById("remember-mode").value'), 'auto');
     assert.deepEqual(await S.eval('[...document.querySelectorAll("#remember-mode option:disabled")].map((o) => o.value)'), ['never', 'close'], 'Never forget and close are greyed on a shared address');
-    assert.match(await S.text('#remember-note'), /until you close this tab/);
-    assert.match(await S.text('#remember-shared'), /available at drive\.evolvetech\.dev, where no other app shares the address/);
-    if (shots) await S.shot(join(shots, 'remember-shared.png'));
+    assert.match(await S.text('#remember-note'), /until you close this tab\. Reopening a closed tab, or a browser that restores your last session, brings it back signed in\./);
+    assert.equal(await S.text('#remember-shared'), 'For your safety, staying signed in after this tab closes is only offered at drive.evolvetech.dev, which runs nothing but Drive.');
+    if (shots) {
+      await S.shot(join(shots, 'remember-shared.png'));
+      await S.eval('document.getElementById("remember-mode").size = 9; true'); // the list as it opens, two choices greyed
+      await S.shot(join(shots, 'remember-modes-www.png'));
+      await S.eval('document.getElementById("remember-mode").removeAttribute("size"); true');
+    }
     assert.equal(await record(S), null, 'nothing shared between tabs on a shared address');
     assert.equal((await tabRecord(S)).mode, 'tab', 'the record is in this tab only');
     await back(S);
@@ -511,25 +593,47 @@ try {
     assert.ok(await signedIn(S, 'shared: same tab after a refresh'), 'shared address: the same tab survives a refresh');
     const S2 = await newDevice('S2', S.ctx);
     await S2.view(1000, 760);
-    await S2.open(hosted + '/');
+    await S2.open(www + '/');
     assert.equal(await signedIn(S2, 'shared: a new tab'), false, 'shared address: a new tab asks');
     await S2.waitFor('document.getElementById("remember-unlock").textContent.includes("until you close this tab")', 'the lock screen note (shared)');
+    assert.ok(await S2.eval('!!document.getElementById("btn-logout-locked")'), 'Log out on the lock screen');
+    if (shots) await S2.shot(join(shots, 'remember-lock-www.png'));
+    // ---- F2: a tab that missed a lock (frozen, discarded, kept for Back) cannot come back signed in ----
+    await unlock(S2, PS, 'shared: the second tab unlocks with the passphrase');
+    const missed = await S.eval('sessionStorage.getItem("evd.session")');
+    await S2.click('#btn-lock'); await locked(S2, 'shared: Lock'); await locked(S, 'shared: Lock reaches the other tab');
+    await S.eval(`sessionStorage.setItem('evd.session', ${JSON.stringify(missed)}); true`); // as if this tab had missed it
+    await S.reload();
+    assert.equal(await signedIn(S, 'a record from before the lock'), false, 'a record made before the last lock is refused');
+    await unlock(S, PS, 'shared: unlock after the refused record');
+    await S.eval(`localStorage.setItem('evd.lockedAt', String(Date.now())); document.dispatchEvent(new Event('visibilitychange')); true`);
+    await locked(S, 'shown again after a lock it missed');
+    await statusHas(S, 'Locked in another tab.', 'says why');
+    await unlock(S, PS, 'shared: unlock after the missed lock');
+    await S.eval(`localStorage.setItem('evd.lockedAt', String(Date.now())); dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); true`);
+    await locked(S, 'back from the back/forward cache after a lock it missed');
+    await unlock(S, PS, 'shared: unlock again');
+    console.log('browser test: remember F2 ok (a record from before the last lock is refused; a tab shown again, or back from the back/forward cache, after a lock it missed locks)');
     await openDevices(S);
     await choose(S, 'idle-5');
     assert.equal(await record(S), null); assert.equal((await tabRecord(S)).mode, 'idle', 'idle mode on a shared address keeps the record in this tab too');
-    assert.match(await S.text('#remember-note'), /locks after 5 minutes without use, and when you close this tab/);
+    assert.match(await S.text('#remember-note'), /locks after 5 minutes without use, and when you close this tab\. Reopening a closed tab, or a browser that restores your last session, brings it back signed in within that time\./);
+    if (shots) await S.shot(join(shots, 'remember-idle-www.png'));
     await choose(S, 'auto');
     await back(S);
     // leaving Drive by a link on the page ends this tab's sign-in (Back or the address bar would not)
     await S.eval(`(() => { const a = document.createElement('a'); a.href = '/elsewhere'; a.textContent = 'elsewhere'; document.body.append(a); a.click(); return true; })()`);
     await S.waitFor('location.pathname === "/elsewhere"', 'left by a link');
-    await S.open(hosted + '/');
+    await S.open(www + '/');
     assert.equal(await signedIn(S, 'shared: back after leaving by a link'), false, 'after leaving by a link, it asks');
     await unlock(S, PS, 'shared: unlock again');
     await S.click('#btn-logout'); await locked(S, 'shared: Log out');
     assert.deepEqual((await held(S)).session, [], 'Log out on a shared address removes the tab record');
+    await S2.reload(); await locked(S2, 'the second tab after Log out');
+    await S2.click('#btn-logout-locked');
+    await statusHas(S2, 'Logged out.', 'Log out from the lock screen');
     await S2.close();
-    console.log('browser test: remember shared_origin_tab_only ok (record in sessionStorage only, same tab survives, new tab asks, Never and close greyed with the note, idle stays in the tab, leaving by a link ends it, Log out clears it)');
+    console.log('browser test: remember shared_origin_tab_only ok (record in sessionStorage only, same tab survives, new tab asks, Never and close greyed with the www note, idle stays in the tab, leaving by a link ends it, Log out clears it, Log out from the lock screen)');
 
     // ---- a browser-only drive (no Devices screen: the switch is set as the Devices screen would) ----
     const L2 = await newDevice('L2');

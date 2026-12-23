@@ -139,9 +139,9 @@ IndexedDB `evd-session` or sessionStorage `evd.session` (a remembered sign-in); 
 move.
 
 **Staying signed in** (Labs, off by default: "stay signed in" on the Devices screen, kept in that browser). With it off
-nothing below is stored and Lock works as before. With it on, the Devices screen shows **Signing in on this device**
-(a browser-only drive: a **Sign-in** button) and the drive shows **Log out** beside Lock. Choices, per browser, never
-synced (`evd.remember`):
+nothing below is stored, and Lock works as before except that it now also stops work in flight and frees the keys at
+once. With it on, the Devices screen shows **Signing in on this device** (a browser-only drive: a **Sign-in** button),
+and the drive and the lock screen show **Log out**. Choices, per browser, never synced (`evd.remember`):
 
 - **Automatic** (default): "Until I log out" where Drive has its address to itself, "this tab only" elsewhere.
 - **Until I log out**: signed in until Lock or Log out, also after the browser closes.
@@ -150,35 +150,59 @@ synced (`evd.remember`):
 - **Ask for my passphrase every time** (as with Labs off).
 
 *Where.* Every app on one address can read Drive's storage and use its browser keys, so an address counts as Drive's own
-only if a node serves the page (same-origin `/v1/health` answers `evolve-drive-node`), its host is in `hosts.json` next to
-the page (`scripts/publish-site.sh` writes `["drive.evolvetech.dev"]`; self-hosters on a static host add theirs), or it is
-`localhost`. Anywhere else (www.evolvetech.dev) "Until I log out" and "Until I close the browser" are greyed, and every
+("dedicated") only if it is `localhost`, its host is built in (`drive.evolvetech.dev`) or listed in `hosts.json` next to
+the page (`scripts/publish-site.sh` writes `["drive.evolvetech.dev"]`; self-hosters on a static host add theirs), or a node
+serves the page (same-origin `/v1/health` answers `evolve-drive-node`). `127.0.0.1` is not `localhost` here. If a check
+cannot be made (no network, a 5xx answer) the address is "unknown": nothing is resumed, kept or deleted, and the page
+says it will ask next time. Anywhere else ("shared", www.evolvetech.dev) "Until I log out" and "Until I close the
+browser" are greyed, with "For your safety, staying signed in after this tab closes is only offered at
+drive.evolvetech.dev, which runs nothing but Drive." (a copy whose `hosts.json` lists no host names none), and every
 choice keeps the sign-in for this tab only (sessionStorage). Leaving Drive by a link on the page ends it; Back and the
-address bar do not.
+address bar do not; reopening a closed tab or a restored session brings it back.
 
-*How.* At unlock the page makes, once, a non-extractable AES-256-GCM key W in IndexedDB `evd-session` and keeps D wrapped
-under W (random 96-bit IV, AAD `evd-session/v1\n<account>\n<mode>\n<marker>`): in `evd-session` (key `rec`), or in
-sessionStorage `evd.session` for this tab only. "Until I close the browser" also sets a session cookie `evd_open`
-holding a random marker the record must match (SameSite=Strict, Secure on https; not secret). On load the record is
-refused and deleted if the idle time is past, the marker is missing or different, or the account or mode changed;
-otherwise D goes to the WASM engine as bytes (`Engine.resume`) and the page zeroes them.
+*Deployment preconditions.* These make the rule on where true, and are the operator's to keep:
+- drive.evolvetech.dev serves nothing but Drive (no other app, page or script on that address), and serves `hosts.json`
+  beside Drive's `index.html`, as `scripts/publish-site.sh` writes it.
+- www.evolvetech.dev (and any address shared with other apps) never answers `/v1/health` with
+  `"app": "evolve-drive-node"`, and does not list its own host in `hosts.json`.
+- A self-hoster whose proxy sends `/v1/*` to a node on an address that other apps share makes that address "dedicated"
+  (the node answers `/v1/health`): there, Drive's remembered sign-in is open to those apps. Serve Drive and its node on
+  an address of their own.
+
+*How.* At unlock the page makes, once, a non-extractable AES-256-GCM key W in IndexedDB `evd-session` (anything else
+stored under that name is replaced) and keeps D wrapped under W (random 96-bit IV, AAD
+`evd-session/v1\n<account>\n<mode>\n<marker>\n<time>`): in `evd-session` (key `rec`), or in sessionStorage `evd.session`
+for this tab only. The record carries the time it was made. "Until I close the browser" also sets a session cookie
+`evd_open` (with the page's port in its name, `evd_open_<port>`, as cookies ignore ports) holding a random marker the
+record must match (SameSite=Strict, Secure on https; not secret). On load the record is refused and deleted if it was
+made before the last lock (`evd.lockedAt`), the idle time is past, the marker is missing or different, or the account or
+mode changed; otherwise D goes to the WASM engine as bytes (`Engine.resume`) and the page zeroes them. `deviceKey` copies
+D from the key's own memory straight into a JS array, so no Rust copy is left in freed memory.
 
 *Idle.* Tabs write use (keys, pointer, wheel, focus; not sync) to localStorage `evd.active`, at most every 15 s. Each tab
-checks every 30 s, when shown or hidden, at the first use after the limit, and on load before any resume.
+checks every 30 s, when shown or hidden, at the first use after the limit, and on load before any resume. A stamp that
+cannot be real (not a number, or ahead of now) counts as expired on load and is ignored by an open tab, whose own use
+still counts. The test hook `evd.idleMsTest` can only shorten the limit.
 
-*Lock and Log out.* Lock: every Drive tab drops its keys (BroadcastChannel `evd-auth`, `{t: "lock"}`; no secrets) and
-the record and cookie are deleted; W, the seal and the settings stay. An unlock posts `{t: "unlocked"}` and the other
-tabs open from the new record (not for this tab only). Log out: Lock, plus deleting `evd-session` (W included),
-`evd.session`, the cookie and `evd.active`. It keeps the seal, node, mode, settings, Labs and browser-only drive data.
-With the switch on, changes not yet sent when Drive locks (by itself or by hand) are kept in IndexedDB `evd-pending`,
-sealed by the core's cache (`export_cache`), one entry per tab, and carried on by the next unlock (`restore_cache`); an
-entry is read and deleted in one step so only one engine continues it.
+*Lock and Log out.* Lock, first: writes the time to `evd.lockedAt`, deletes this tab's record and the cookie, and tells
+the other tabs (BroadcastChannel `evd-auth`, `{t: "lock"}`, no secrets; the change of `evd.lockedAt` reaches them too).
+Then the tab stops its work (node requests are aborted), frees the engine and deletes the shared record. A tab that missed
+the lock (frozen, discarded, kept for Back) locks when it is shown again, since it opened its keys before `evd.lockedAt`,
+and a record it kept is refused. W, the seal and the settings stay. An unlock posts `{t: "unlocked"}` and the other tabs
+open from the new record (not for this tab only). Every tab listens from its start, so a tab opened before the switch
+was ticked follows Lock, Log out and the idle limit too. Log out: Lock, plus deleting `evd-session` (W included),
+`evd.session`, the cookie and `evd.active`. It keeps the seal, node, mode, settings, Labs and browser-only drive data;
+Remove this device takes the keys off the browser (and tells the other tabs to lock). With the switch on, changes not
+yet sent when Drive locks (by itself or by hand) are sealed by the core's cache (`export_cache`) before the engine is
+freed, kept in IndexedDB `evd-pending`, one entry per tab, and carried on by the next unlock (`restore_cache`); an entry
+is read and deleted in one step so only one engine continues it, and a failure there never stops an unlock.
 
 *Limits.* Scripts on the same address can use W, hence the rule on where. W and the record are on disk in the browser
 profile (Chrome writes sessionStorage to disk too): a copy of the profile opens the drive under every choice except
 "Ask". After a browser closes while unlocked, an expired record stays on disk until Drive next opens. Browsers that
 restore the last session keep session cookies, so "Until I close the browser" may not lock; the idle limit is the hard
-bound. Log out does not tell the node yet (codes come later).
+bound. Another app on a shared address can still delete or replace Drive's `evd.*` storage (locking it, or making it ask
+again). Log out does not tell the node yet (codes come later).
 
 ## Root slots (Evolve account records)
 

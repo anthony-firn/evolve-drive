@@ -11,7 +11,7 @@
 //
 // With the Labs switch "stay signed in" on, the screen also has the Sign-in setting (signInSection, see web/auth.js).
 
-import { labsOn as rememberOn, settings, effective, describe, originKind, IDLE_MINUTES } from './auth.js';
+import { labsOn as rememberOn, settings, effective, describe, origin, sharedNote, UNKNOWN, IDLE_MINUTES } from './auth.js';
 
 /** "A1B2-C3D4-E5F6": the first 12 hex characters of the device key, for telling devices apart. */
 export const fingerprint = (key) => (key.slice(0, 12).toUpperCase().match(/.{1,4}/g) || []).join('-');
@@ -100,19 +100,19 @@ export async function devicesScreen(api) {
  */
 export async function signInSection(api) {
   const { h } = api;
-  const where = await originKind();
-  const shared = where !== 'dedicated';
+  const { kind, listed } = await origin();
+  const shared = kind !== 'dedicated';
   const s = settings();
   const cur = shared && (s.mode === 'never' || s.mode === 'close') ? 'auto' : s.mode === 'idle' ? `idle-${s.idle}` : s.mode;
   const opt = (value, label, off = false) => h('option', { value, selected: value === cur, disabled: off }, label);
-  const note = h('p', { class: 'muted', id: 'remember-note' }, describe(effective(s, where)));
+  const note = h('p', { class: 'muted', id: 'remember-note' }, describe(effective(s, kind)));
   const sel = h('select', { id: 'remember-mode', onchange: () => {
     const [mode, n] = sel.value.split('-');
     const next = { mode, idle: n ? Number(n) : s.idle };
-    note.textContent = describe(effective(next, where));
+    note.textContent = describe(effective(next, kind));
     api.remember.apply(next).then(() => api.say('Saved.'), (e) => api.say(String(e.message || e), true));
   } },
-  opt('auto', 'Automatic (recommended)'),
+  opt('auto', 'Automatic'),
   opt('never', 'Until I log out', shared),
   ...IDLE_MINUTES.map((m) => opt(`idle-${m}`, `Lock after ${m} minute${m === 1 ? '' : 's'} without use`)),
   opt('close', 'Until I close the browser', shared),
@@ -120,6 +120,6 @@ export async function signInSection(api) {
   return h('div', { id: 'signin' },
     h('h3', {}, 'Signing in on this device'),
     h('label', { for: 'remember-mode' }, 'Stay signed in'), sel, note,
-    shared ? h('p', { class: 'muted', id: 'remember-shared' }, '"Until I log out" and "Until I close the browser" are available at drive.evolvetech.dev, where no other app shares the address.') : '',
-    h('p', { class: 'muted' }, 'Lock closes Drive in every tab. Log out does that too, and makes this browser forget that you signed in.'));
+    kind === 'unknown' ? h('p', { class: 'muted', id: 'remember-unknown' }, UNKNOWN) : shared ? h('p', { class: 'muted', id: 'remember-shared' }, sharedNote(listed)) : '',
+    h('p', { class: 'muted', id: 'remember-lockout' }, 'Lock closes Drive in every tab. Log out does that too, and makes this browser forget that you signed in. Drive stays set up in this browser, protected by your passphrase. To take it off this browser completely, use Remove this device on the lock screen.'));
 }
