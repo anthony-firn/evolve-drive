@@ -19,6 +19,10 @@ SERVE OPTIONS
                       followed by id; an empty or dot-only value is an error, only exactly / means the whole drive)
   --allow-delete      also offer the delete tool (off by default)
 
+PAIR OPTIONS
+  --older-app         also pair when the approving app is older (pairing v2): that exchange has no protection against
+                      future quantum computers, so use it only if you cannot update that app or the node
+
 COMMON OPTIONS
   --state-dir <dir>   where the device state lives (default: $EVD_MCP_STATE, else ~/.config/evolve-drive-mcp)
   -h, --help          this text        -V, --version
@@ -37,11 +41,12 @@ struct Args {
     allow_delete: bool,
     check: bool,
     local_only: bool,
+    older_app: bool,
     timeout: u64,
 }
 
 fn parse() -> Result<Args, String> {
-    let mut a = Args { cmd: String::new(), pos: vec![], state_dir: None, name: None, root: None, read_only: false, allow_delete: false, check: false, local_only: false, timeout: 600 };
+    let mut a = Args { cmd: String::new(), pos: vec![], state_dir: None, name: None, root: None, read_only: false, allow_delete: false, check: false, local_only: false, older_app: false, timeout: 600 };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = |f: &str| it.next().ok_or_else(|| format!("{f} needs a value"));
@@ -61,6 +66,7 @@ fn parse() -> Result<Args, String> {
             "--allow-delete" => a.allow_delete = true,
             "--check" => a.check = true,
             "--local-only" => a.local_only = true,
+            "--older-app" => a.older_app = true,
             "--timeout-secs" => a.timeout = val("--timeout-secs")?.parse().map_err(|_| "--timeout-secs needs a number".to_string())?,
             s if s.starts_with("--") => return Err(format!("unknown option {s} (see --help)")),
             s if a.cmd.is_empty() && matches!(s, "pair" | "status" | "unpair" | "serve") => a.cmd = s.to_string(),
@@ -88,7 +94,7 @@ fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
     }
     let name = a.name.clone().unwrap_or_else(|| format!("AI assistant ({})", state::hostname()));
     let c = Client::new(node);
-    let d = pairing::pair_new_device(&c, Duration::from_secs(a.timeout), Duration::from_secs(1), |code| {
+    let d = pairing::pair_new_device(&c, Duration::from_secs(a.timeout), Duration::from_secs(1), a.older_app, |code| {
         println!("Pairing code:  {code}\n");
         println!("Approve it on a device that is already signed in to your drive:");
         println!("  1. Open the Evolve Drive web app, connected to this node ({node}).");

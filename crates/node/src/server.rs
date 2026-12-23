@@ -10,7 +10,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use evolve_drive_core::crypto::{normalize_code, NONCE_LEN, TAG_LEN};
 use evolve_drive_core::keys::{verify_cert, verify_request, KdfParams, RequestAuth, Sealed};
-use evolve_drive_core::{PairGrant, PairRequest, PairResponse, Registration};
+use evolve_drive_core::{pair, PairGrant, PairRequest, PairResponse, Registration};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -274,6 +274,11 @@ fn pq(uri: &Uri) -> String {
 
 fn hex32(s: &str) -> Option<[u8; 32]> {
     hex::decode(s).ok()?.try_into().ok()
+}
+
+/// An optional pairing v3 field (ML-KEM key or ciphertext): absent, or hex of exactly `len` bytes.
+fn hex_len_or_none(s: &Option<String>, len: usize) -> bool {
+    s.as_deref().is_none_or(|s| hex::decode(s).is_ok_and(|b| b.len() == len))
 }
 
 impl App {
@@ -774,7 +779,7 @@ async fn get_updates(State(app): S, Path(aid): Path<String>, Query(q): Query<Aft
     Ok(Json(json!({ "updates": out, "next": seq })))
 }
 
-// ---- pairing (protocol v2, see core/src/pair.rs) ----
+// ---- pairing (protocol v3, and v2 for older apps; see core/src/pair.rs) ----
 // The node is a mailbox: it relays messages between the two devices and never learns the code's
 // secret part. A grant registers the new device only after the new device's confirmation was posted.
 
@@ -811,7 +816,7 @@ async fn pair_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pat
     app.rate(&client_key(peer, &h), "pair-write", 20)?;
     let owner = owner_hash(&h)?;
     let req: PairRequest = serde_json::from_slice(&body).map_err(|_| ApiError(StatusCode::BAD_REQUEST, "bad request"))?;
-    if hex32(&req.sign_pub).is_none() || hex32(&req.box_pub).is_none() || hex::decode(&req.msg).map(|m| m.len() != 33).unwrap_or(true) {
+    if hex32(&req.sign_pub).is_none() || hex32(&req.box_pub).is_none() || hex::decode(&req.msg).map(|m| m.len() != 33).unwrap_or(true) || !hex_len_or_none(&req.kem_pub, pair::KEM_PUBLIC_LEN) {
         return bad(400, "bad keys");
     }
     let mut p = app.pairs.lock().unwrap();
@@ -892,6 +897,9 @@ async fn grant_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pa
     let a = auth_of(&h)?;
     app.authenticate(&a.account, &h, &m, &uri, &body)?;
     let grant: PairGrant = serde_json::from_slice(&body).map_err(|_| ApiError(StatusCode::BAD_REQUEST, "bad grant"))?;
+    if !hex_len_or_none(&grant.kem_ct, pair::KEM_CIPHERTEXT_LEN) {
+        return bad(400, "bad grant");
+    }
     if grant.account_id != a.account || grant.approver_device_pub != a.device {
         return bad(400, "grant does not match the signing device");
     }

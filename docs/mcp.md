@@ -107,12 +107,18 @@ It prints a code like `ABCD-EFGH-JKLM`. Then, on a device that is already signed
 1. Open the Evolve Drive web app, connected to the same node.
 2. Choose **Add a device**, type the code and press **Continue**.
 
-The program checks the code with your existing device (nothing is sent in the clear and the node cannot read it), then
+The program checks the code with your existing device (nothing is sent in the clear and the node cannot read it; the
+keys it receives are sealed with a post-quantum hybrid, see "Pairing a new device" in [DESIGN.md](DESIGN.md)), then
 stores its device state in `~/.config/evolve-drive-mcp/` (or `$XDG_CONFIG_HOME/evolve-drive-mcp/`; change it with
 `--state-dir` or the `EVD_MCP_STATE` environment variable). On Linux and macOS the folder is private to your
 user (mode 0700, files 0600; the program warns and fixes it if it finds looser modes). **On Windows no file modes are
 set** (there is no Windows permission code in this program): keep the folder inside your own user profile, which is
 private by default, and never in a shared or synced folder. The code works once and expires after 10 minutes.
+
+
+If the web app on the other device (or the node) is older than this program, pairing stops with a message saying so:
+update it (reload the web app, update the node) and pair again. Only if you cannot, `pair --older-app` pairs the
+older way, which has no protection against a future quantum computer that might break a recording of the exchange.
 
 Check it any time:
 

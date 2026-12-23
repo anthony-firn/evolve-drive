@@ -818,6 +818,24 @@ try {
     await A.eval(`[...document.querySelectorAll('button')].find(b => b.textContent === 'Back').click()`);
     await A.waitFor('document.getElementById("btn-add-device")', 'back at the drive'); }
 
+  // An older app (pairing v2: no v and kem_pub in its request) asks to pair: the approver warns and answers nothing
+  // unless the person chooses "Pair with the older app anyway".
+  { const np = 'ZZ7Q', owner = { 'x-evd-pair-owner': 'older-app-owner-token-'.padEnd(40, '0') };
+    const put = await fetch(`${base}/v2/pair/${np}`, { method: 'PUT', headers: { 'content-type': 'application/json', ...owner },
+      body: JSON.stringify({ msg: '41'.repeat(33), sign_pub: '11'.repeat(32), box_pub: '22'.repeat(32) }) });
+    assert.equal(put.status, 200, 'the node takes a v2 request');
+    await A.click('#btn-add-device');
+    await A.waitFor('document.getElementById("approve-code")', 'approve screen');
+    await A.fill('#approve-code', `${np}-AAAA-AAAA`); await A.click('#btn-approve-lookup');
+    await A.waitFor('document.getElementById("approve-older")', 'A warns about the older app');
+    assert.match(await A.text('#approve-older'), /older Evolve Drive app.*future quantum computers/);
+    assert.equal(await A.text('#btn-approve-older'), 'Pair with the older app anyway');
+    if (shots) await A.shot(join(shots, 'pair-older-app.png'));
+    assert.equal((await fetch(`${base}/v2/pair/${np}/response`)).status, 404, 'nothing answered without the choice');
+    await A.eval(`[...document.querySelectorAll('button')].find(b => b.textContent === 'Back').click()`);
+    await A.waitFor('document.getElementById("btn-add-device")', 'back at the drive');
+    await fetch(`${base}/v2/pair/${np}`, { method: 'DELETE', headers: owner }); }
+
   // Device B: pairs by code (PAKE, no digits to compare)
   await B.view(1000, 760);
   await connect(B, base);
@@ -854,7 +872,7 @@ try {
   await B.waitFor('document.getElementById("btn-unlock")', 'lock screen');
   await B.fill('#pass', 'device two passphrase'); await B.click('#btn-unlock');
   await B.waitFor('document.getElementById("file-input")', 'unlocked');
-  console.log('browser test: ok (node address and setup code, account, upload, rename, move, wrong-code pairing refused, PAKE pairing, download identical bytes, unlock)');
+  console.log('browser test: ok (node address and setup code, account, upload, rename, move, wrong-code pairing refused, older app warned and not answered, PAKE pairing, download identical bytes, unlock)');
 
   // ================= phase 2: the spreadsheet screen (Evolve Grid) =================
   const cellSel = (r, c) => `#grid .c[data-r="${r}"][data-c="${c}"]`;

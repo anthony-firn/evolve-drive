@@ -581,11 +581,19 @@ impl Engine {
     }
 
     // ---- pairing, approving side ----
-    /// Answers the new device's request. Seals nothing yet; call `completePairing` with its confirmation.
+    /// Answers the new device's request. Seals nothing yet; call `completePairing` with its confirmation. Throws for
+    /// a request from an older app (pairing v2, request `v` absent): see `beginPairingOlder`.
     #[wasm_bindgen(js_name = beginPairing)]
     pub fn begin_pairing(&self, code: &str, request_json: &str) -> Result<Approval, JsError> {
         let req: core::PairRequest = serde_json::from_str(request_json)?;
         Ok(Approval { a: js(self.d.begin_pairing(code, &req))? })
+    }
+    /// As `beginPairing`, but also answers an older app in pairing v2, without protection against future quantum
+    /// computers. Only after the person was warned and chose "pair with an older app".
+    #[wasm_bindgen(js_name = beginPairingOlder)]
+    pub fn begin_pairing_older(&self, code: &str, request_json: &str) -> Result<Approval, JsError> {
+        let req: core::PairRequest = serde_json::from_str(request_json)?;
+        Ok(Approval { a: js(self.d.begin_pairing_allowing_older(code, &req))? })
     }
     /// Checks the new device's confirmation and returns the grant JSON to post.
     #[wasm_bindgen(js_name = completePairing)]
@@ -623,10 +631,18 @@ impl Pairing {
         json(&self.n.request())
     }
     /// Checks the approver's answer. Throws if the code was wrong or anything was changed; otherwise
-    /// returns the confirmation to post.
+    /// returns the confirmation to post. Throws without ending the attempt for an answer from an older app (pairing
+    /// v2, answer `v` absent): see `confirmOlder`.
     pub fn confirm(&mut self, response_json: &str) -> Result<String, JsError> {
         let r: core::PairResponse = serde_json::from_str(response_json)?;
         js(self.n.confirm(&r))
+    }
+    /// As `confirm`, but also accepts an older app's answer in pairing v2, without protection against future quantum
+    /// computers. Only after the person was warned and chose "pair with an older app".
+    #[wasm_bindgen(js_name = confirmOlder)]
+    pub fn confirm_older(&mut self, response_json: &str) -> Result<String, JsError> {
+        let r: core::PairResponse = serde_json::from_str(response_json)?;
+        js(self.n.confirm_allowing_older(&r))
     }
     /// Opens the grant (after `confirm`).
     pub fn accept(&mut self, grant_json: &str) -> Result<Engine, JsError> {

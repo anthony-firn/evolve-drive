@@ -1,7 +1,7 @@
 //! Pairing this program as a new device. The new device makes the code; an existing device approves it in
 //! the web app ("Add a device"). This is the same exchange as the browser's "Add this device with a code".
 
-use evolve_drive_core::{Drive, NewDevice};
+use evolve_drive_core::{pair, Drive, NewDevice};
 use evolve_drive_node::client::Client;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,12 @@ fn wait<T>(deadline: Instant, poll: Duration, mut get: impl FnMut() -> Result<T,
     }
 }
 
+const OLDER: &str = "the approving device uses an older Evolve Drive app, or the node is older: that pairing (v2) has no protection against future quantum computers. Nothing was shared. Update the web app (reload it) or the node and start again; only if you cannot, run pair again with --older-app.";
+
 /// Registers a pairing slot, calls `show_code` with the code, waits for approval, and returns the new device's drive.
-pub fn pair_new_device(c: &Client, timeout: Duration, poll: Duration, show_code: impl FnOnce(&str)) -> Result<Drive, String> {
+/// An approver that answers in pairing v2 (an older app) is refused unless `allow_older` (the person chose
+/// `--older-app`).
+pub fn pair_new_device(c: &Client, timeout: Duration, poll: Duration, allow_older: bool, show_code: impl FnOnce(&str)) -> Result<Drive, String> {
     let mut nd = NewDevice::begin();
     for tries in 0.. {
         match c.post_pair_request(&nd.nameplate(), &nd.owner_token(), &nd.request()) {
@@ -47,7 +51,12 @@ pub fn pair_new_device(c: &Client, timeout: Duration, poll: Duration, show_code:
         why
     };
     let resp = wait(deadline, poll, || c.get_pair_response(&np)).map_err(burn)?;
-    let mac = nd.confirm(&resp).map_err(|_| burn("the code did not match, or the messages were changed on the way. Nothing was shared. Start again.".into()))?;
+    let older = resp.version() == Ok(2);
+    let confirmed = if allow_older { nd.confirm_allowing_older(&resp) } else { nd.confirm(&resp) };
+    let mac = confirmed.map_err(|e| burn(if e.0 == pair::OLDER_APP { OLDER.into() } else { "the code did not match, or the messages were changed on the way. Nothing was shared. Start again.".into() }))?;
+    if older {
+        eprintln!("warning: paired with an older app (pairing v2, no protection against future quantum computers), as --older-app allowed.");
+    }
     c.post_confirm(&np, &owner, &mac)?;
     let grant = wait(deadline, poll, || c.get_grant(&np)).map_err(burn)?;
     nd.accept(&grant).map_err(|_| burn("the grant could not be verified. Nothing was stored. Start again.".into()))

@@ -7,9 +7,6 @@ publish.workspace = true
 description = "Keys, encryption, chunking and the folder-tree CRDT for Evolve Drive"
 
 [dependencies]
-# ML-KEM-1024 for pairing v3 (FIPS 203; libcrux, verified with hax and F*). Vendored: see [patch.crates-io] in the
-# workspace Cargo.toml and scripts/check_vendor.py.
-libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 blake3 = { version = "1", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
@@ -28,12 +25,13 @@ serde_json = "1"
 base64 = "0.22"
 hex = "0.4"
 spake2 = "0.4"
+# ML-KEM-1024 for pairing v3 (FIPS 203; libcrux, verified with hax and F*). Vendored: see [patch.crates-io] in the
+# workspace Cargo.toml and scripts/check_vendor.py.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
+# HKDF-SHA-256 for the pairing v3 grant key; both were already in the build through spake2.
+hkdf = "0.12"
+sha2 = "0.10"
 
 [features]
 # xlsx import and export (adds the zip and XML code; see docs/DESIGN.md for the measured size)
 xlsx = ["dep:ironcalc", "dep:zip"]
-
-[dev-dependencies]
-# HKDF-SHA256 for the Evolve account vectors (tests/account_vectors.rs); both are already in Cargo.lock via spake2.
-hkdf = "0.12"
-sha2 = "0.10"

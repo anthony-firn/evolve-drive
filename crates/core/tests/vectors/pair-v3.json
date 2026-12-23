@@ -1,0 +1,16 @@
+{
+ "about": "Evolve Drive pairing v3 grant key, computed independently with Python's hmac and hashlib (RFC 5869 HKDF). lp(x) = 4-byte little-endian length || x. T = SHA-256(lp(\"evolve-drive/pair/v3 grant\") || lp(transcript) || lp(box_pub) || lp(eph_pub) || lp(kem_pub) || lp(kem_ct)); key = HKDF-SHA-256(salt = 32 zero bytes, IKM = K || ss_x || ss_m, info = \"evolve-drive/pair/v3 grant key\" || T, L = 32); aad = \"evolve-drive/pair/v3 grant|\" || T.",
+ "inputs": {
+  "K": "32 bytes of 0x11",
+  "ss_x": "32 bytes of 0x22",
+  "ss_m": "32 bytes of 0x33",
+  "transcript": "the 10 ASCII bytes 'transcript'",
+  "box_pub": "32 bytes of 0x44",
+  "eph_pub": "32 bytes of 0x55",
+  "kem_pub": "1568 bytes of 0x66",
+  "kem_ct": "1568 bytes of 0x77"
+ },
+ "grant_hash": "fa33c5a17c0a309df6fcfbe86a04c51af68a6dbfae61992c311a79002210ec25",
+ "grant_key": "39eb1b72b807bc1420b91e7d23ea596ed8e82fb79567b41216306a4697c4f1e1",
+ "grant_aad": "65766f6c76652d64726976652f706169722f7633206772616e747cfa33c5a17c0a309df6fcfbe86a04c51af68a6dbfae61992c311a79002210ec25"
+}

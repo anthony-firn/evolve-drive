@@ -112,7 +112,7 @@ fn world() -> World {
     // The new device (this program's pairing code) runs in a thread; this thread approves like the web app does.
     let (tx, rx) = std::sync::mpsc::channel();
     let url = node.url();
-    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(30), Duration::from_millis(50), |code| tx.send(code.to_string()).unwrap()));
+    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(30), Duration::from_millis(50), false, |code| tx.send(code.to_string()).unwrap()));
     let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let np = pair::nameplate(&code).unwrap();
     let req = client.get_pair_request(&np).unwrap();
@@ -368,7 +368,7 @@ fn wrong_code_is_rejected_and_nothing_is_stored() {
     client.register(&a, &reg, SETUP).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let url = node.url();
-    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(20), Duration::from_millis(50), |code| tx.send(code.to_string()).unwrap()));
+    let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(20), Duration::from_millis(50), false, |code| tx.send(code.to_string()).unwrap()));
     let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let np = pair::nameplate(&code).unwrap();
     let req = client.get_pair_request(&np).unwrap();
@@ -378,6 +378,51 @@ fn wrong_code_is_rejected_and_nothing_is_stored() {
     let err = t.join().unwrap().err().unwrap();
     assert!(err.contains("did not match"), "{err}");
     assert_eq!(client.devices(&a).unwrap().len(), 1, "no device was added");
+}
+
+/// An approving app from before pairing v3 answers in v2 (simulated here: the request reaches it without the v3
+/// fields, as through an older node, and it answers in v2). Without --older-app the MCP device refuses and the
+/// node registers nothing; with it, pairing works and says so.
+#[test]
+fn an_older_approver_is_refused_unless_older_app_is_given() {
+    let node_dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::new(node_dir.path().to_path_buf());
+    cfg.setup_code = Some(SETUP.into());
+    let node = spawn(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = Client::new(&node.url());
+    let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
+    client.register(&a, &reg, SETUP).unwrap();
+    for allow_older in [false, true] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = node.url();
+        let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url), Duration::from_secs(20), Duration::from_millis(50), allow_older, |code| tx.send(code.to_string()).unwrap()));
+        let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let np = pair::nameplate(&code).unwrap();
+        let mut req = client.get_pair_request(&np).unwrap();
+        assert_eq!(req.v, Some(3), "the node passes the v3 fields on");
+        (req.v, req.kem_pub) = (None, None);
+        let ap = a.begin_pairing_allowing_older(&code, &req).unwrap();
+        assert_eq!(ap.response().v, None);
+        client.post_pair_response(&a, &np, ap.response()).unwrap();
+        if !allow_older {
+            let err = t.join().unwrap().err().unwrap();
+            assert!(err.contains("older Evolve Drive app") && err.contains("--older-app"), "{err}");
+            assert!(client.get_confirm(&np).unwrap_err().contains("410"), "the slot was burned");
+            assert_eq!(client.devices(&a).unwrap().len(), 1, "no device was added");
+            continue;
+        }
+        let mac = loop {
+            match client.get_confirm(&np) {
+                Ok(m) if !m.is_empty() => break m,
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let grant = a.complete_pairing(&ap, &mac).unwrap();
+        assert!(grant.v.is_none() && grant.kem_ct.is_none(), "a v2 grant");
+        client.post_grant(&a, &np, &grant).unwrap();
+        assert_eq!(t.join().unwrap().unwrap().account_id(), a.account_id());
+        assert_eq!(client.devices(&a).unwrap().len(), 2);
+    }
 }
 
 /// Manual helper, not a test: `EVD_DEMO_DIR=/some/dir cargo test -p evolve-drive-mcp --test e2e -- --ignored demo_node`

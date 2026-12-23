@@ -546,6 +546,9 @@ function recoverScreen() {
 // ---- pairing a new device (PAKE, see docs/DESIGN.md) ----
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PAIR_FAIL = 'The code did not match, or the messages were changed on the way. Nothing was shared. Start again.';
+// Pairing v3 adds ML-KEM; an app (or a node) from before it speaks v2. Answer it only if the person chooses to.
+const PAIR_OLDER = 'The other device uses an older Evolve Drive app, or your node is older. It pairs without protection against future quantum computers: someone who records this exchange today might open your keys years from now. Best: update the other app (reload its page) or the node, and start again. Continue only if you cannot.';
+const PAIR_OLDER_OK = 'Pair with the older app anyway';
 let pairRun = 0; // a newer pairing (or Cancel) stops the older polling loop
 
 async function pairNewDevice() {
@@ -581,8 +584,10 @@ async function pairNewDevice() {
   guarded(async () => {
     const resp = await wait(`/v2/pair/${np}/response`);
     if (!resp) return;
+    const older = resp.v == null; // no version: pairing v2 (a newer version is refused by confirm)
+    if (older && !(await askOlder(me))) { await fail('Pairing cancelled. Nothing was shared.'); return; }
     let mac;
-    try { mac = p.confirm(JSON.stringify(resp)); } catch { await fail(PAIR_FAIL); return; }
+    try { mac = older ? p.confirmOlder(JSON.stringify(resp)) : p.confirm(JSON.stringify(resp)); } catch { await fail(PAIR_FAIL); return; }
     document.getElementById('pair-wait').textContent = 'Code accepted. Waiting for the other device to finish...';
     await nodeCall('PUT', `/v2/pair/${np}/confirm`, { mac }, { signed: false, headers: { 'x-evd-pair-owner': p.ownerToken() } });
     const grant = await wait(`/v2/pair/${np}/grant`);
@@ -605,6 +610,17 @@ async function pairNewDevice() {
         saveDevice(pass);
         await driveScreen();
       }) }, 'Finish')));
+  });
+}
+
+// The approving device answered in pairing v2: warn, and resolve true only if the person chooses to go on.
+function askOlder(me) {
+  return new Promise((resolve) => {
+    const answer = (yes) => { document.getElementById('pair-confirm').replaceChildren(); resolve(yes && pairRun === me); };
+    document.getElementById('pair-wait').textContent = 'The other device answered. Decide within a minute:';
+    document.getElementById('pair-confirm').replaceChildren(
+      h('p', { class: 'warn', id: 'pair-older' }, PAIR_OLDER),
+      h('div', {}, h('button', { id: 'btn-pair-older', onclick: () => answer(true) }, PAIR_OLDER_OK), h('button', { onclick: () => answer(false) }, 'Cancel')));
   });
 }
 
@@ -979,7 +995,17 @@ async function approveLookup() {
   const np = pairNameplate(code);
   const result = document.getElementById('approve-result');
   const req = await call('GET', `/v2/pair/${np}`, null, { signed: false });
-  const approval = engine.beginPairing(code, JSON.stringify(req));
+  if (req.v == null) { // an older app (or an older node that dropped the v3 fields): nothing is answered unless chosen
+    result.replaceChildren(h('p', { class: 'warn', id: 'approve-older' }, PAIR_OLDER),
+      h('div', {}, h('button', { id: 'btn-approve-older', onclick: () => guarded(() => approveAnswer(code, np, req, true)) }, PAIR_OLDER_OK)));
+    return;
+  }
+  await approveAnswer(code, np, req, false);
+}
+
+async function approveAnswer(code, np, req, older) {
+  const result = document.getElementById('approve-result');
+  const approval = older ? engine.beginPairingOlder(code, JSON.stringify(req)) : engine.beginPairing(code, JSON.stringify(req));
   await call('PUT', `/v2/pair/${np}/response`, JSON.parse(approval.responseJson()));
   result.replaceChildren(h('p', { id: 'approve-wait', class: 'muted' }, 'Checking the code with the new device...'));
   const burn = () => call('DELETE', `/v2/pair/${np}`, null).catch(() => {});

@@ -47,20 +47,57 @@ beyond sizes and timing; a revoked device that already holds the drive key (see 
 ## Pairing a new device
 
 Pairing uses a password-authenticated key exchange (SPAKE2 on Ed25519, the RustCrypto `spake2` crate), as in
-magic-wormhole. The node is only a mailbox and never learns anything that lets it test guesses of the code.
+magic-wormhole, and seals what it hands over under a hybrid key: SPAKE2, X25519 and ML-KEM-1024 (FIPS 203, the
+libcrux implementation, vendored). The node is only a mailbox and never learns anything that lets it test guesses of
+the code. This is protocol version 3 (`evolve-drive/pair/v3`); the routes stay `/v2/pair/...`.
 
-1. The new device makes device keys and a code like `ABCD-EFGH-JKLM`: a 4-character public **nameplate** (the slot
-   name on the node) and an 8-character secret **password** (40 bits). It posts its SPAKE2 message and its public
-   keys to the slot, with a random owner token that only it can use to confirm or cancel the slot.
-2. On an existing device you type the code. It fetches the request, finishes SPAKE2 (the whole code, nameplate
-   included, is the password) and posts its own message plus a **confirmation MAC** over the full transcript: both
-   SPAKE2 messages, the new device's signing and box public keys, the account id and the approving device's key.
-   The slot accepts one answer; a second one burns it.
+1. The new device makes device keys, a fresh ML-KEM-1024 key pair for this attempt only, and a code like
+   `ABCD-EFGH-JKLM`: a 4-character public **nameplate** (the slot name on the node) and an 8-character secret
+   **password** (40 bits). It posts its SPAKE2 message, its public keys, `v: 3` and the ML-KEM encapsulation key
+   (`kem_pub`) to the slot, with a random owner token that only it can use to confirm or cancel the slot.
+2. On an existing device you type the code. It checks the keys (the ML-KEM key with the FIPS 203 encapsulation key
+   check), finishes SPAKE2 (the whole code, nameplate included, is the password) and posts its own message, `v: 3` and
+   a **confirmation MAC** over the full transcript. The slot accepts one answer; a second one burns it.
 3. The new device finishes SPAKE2 and checks that MAC. A wrong code, or any message changed or replayed on the way,
    fails here, and the device tells the node to burn the slot. It then posts its own MAC (different label).
-4. Only after the existing device has checked that second MAC does it seal the keyring and the Secret Key, under a
-   key derived from the SPAKE2 key, an X25519 agreement with the **confirmed** box key and the transcript hash. The
-   node registers the new device's certificate when that grant is posted, never before the confirmation exists.
+4. Only after the existing device has checked that second MAC does it encapsulate to the **confirmed** ML-KEM key,
+   agree an X25519 secret with the **confirmed** box key from a fresh ephemeral key, and seal the keyring and the
+   Secret Key under the grant key below. The node registers the new device's certificate when that grant is posted,
+   never before the confirmation exists.
+
+The transcript is the length-prefixed (u32 little-endian) list: `evolve-drive/pair/v3`, nameplate, SPAKE2 message A,
+new device signing key, box key, ML-KEM key, SPAKE2 message B, account id, approving device key (keys as the hex text
+sent). `K` is BLAKE3 key derivation over the SPAKE2 output with the label `evolve-drive v3 pairing key`; the two MACs
+are keyed BLAKE3 over the transcript under keys derived from `K` with `evolve-drive v3 pairing confirm: existing
+device` and `... new device`. The grant:
+
+```
+lp(x) = u32 little-endian length of x, then x
+T     = SHA-256( lp("evolve-drive/pair/v3 grant") || lp(transcript) || lp(box_pub) || lp(eph_pub)
+                 || lp(kem_pub) || lp(kem_ct) )                       raw bytes: 32, 32, 1568, 1568
+Kg    = HKDF-SHA-256( salt = 32 zero bytes, IKM = K || ss_x || ss_m,  each 32 bytes
+                      info = "evolve-drive/pair/v3 grant key" || T, length 32 )
+sealed = XChaCha20-Poly1305( Kg, random 24-byte nonce, keyring and Secret Key,
+                             AAD = "evolve-drive/pair/v3 grant|" || T )
+```
+
+`ss_x` is X25519(eph, box_pub), refused if it is all zero (a low-order key); `ss_m` is the ML-KEM-1024 shared secret
+for `kem_ct`. As in X-Wing, `T` binds both halves' public keys and ciphertexts (for X25519 the ephemeral key), and
+through the transcript the version, the code's SPAKE2 run and the account. An attacker who records the pairing and
+later breaks X25519 (a quantum computer) still needs `ss_m`; one who breaks ML-KEM still needs `ss_x`; neither
+helps without `K`, which needs the code at the time. `crates/core/tests/vectors/pair-v3.json` has a worked example
+computed independently with Python's standard library, and the ML-KEM code is checked against NIST's ACVP vectors
+(`tests/mlkem_vectors.rs`). The grant carries `v: 3` and `kem_ct`; it is about 4.2 KB, the request about 3.4 KB.
+
+**Older apps.** An app from before v3 ignores the new fields and answers in v2, whose grant key comes from `K` and
+X25519 only (no protection against a future quantum computer). A v3 app refuses that unless the person chose it: the
+new device shows "The other device uses an older Evolve Drive app, or your node is older..." with **Pair with the
+older app anyway**, the approving device shows the same warning and button for a request without `v: 3`, and the MCP
+server needs `pair --older-app`. A v3 device always sends v3, so an older app and a v3 one pair only after that
+choice. The version is the first transcript field and in every key and MAC label, so a node that strips `v` or
+`kem_pub` (or adds them) does not downgrade anyone silently: the side that did not choose v2 refuses, or the MACs fail
+and the slot burns. A node from before v3 drops the new fields, so pairing through it looks like an older app: update
+the node. Unknown or inconsistent versions are refused ("update this one" for a newer one).
 
 What this gives: the node (or anyone on the path) gets one online guess per slot, because a failed confirmation
 burns the slot, and never sees data for an offline attack. A hostile node that substitutes keys or messages cannot
@@ -68,9 +105,8 @@ obtain a grant it could open: it cannot produce the confirmation without the pas
 seals nothing. The user sees a clear failure on both screens. There are no digits to compare. The code is secret:
 show it only to the device you are adding. The nameplate alone (what the node sees) is not.
 
-The pairing messages and routes are protocol version 2 (`evolve-drive/pair/v2`, `/v2/pair/...`); the earlier
-comparison-code scheme is gone. Pairing requests live in node memory for 10 minutes. Without any device, the
-Emergency Kit plus passphrase recovers the account and registers a new device.
+The earlier comparison-code scheme is gone. Pairing requests live in node memory for 10 minutes. Without any device,
+the Emergency Kit plus passphrase recovers the account and registers a new device.
 
 ## Changing the passphrase
 
@@ -671,6 +707,7 @@ Unicode-3.0 or BSL-1.0, except the two reviewed exceptions below.
 | ed25519-dalek, x25519-dalek | BSD-3-Clause |
 | argon2 | MIT OR Apache-2.0 |
 | spake2 (pairing, with hkdf, sha2, curve25519-dalek) | MIT OR Apache-2.0 |
+| libcrux-ml-kem and libcrux-sha3, -intrinsics, -platform, -secrets, -traits (ML-KEM for pairing v3; vendored in `vendor/`) | Apache-2.0 |
 | getrandom, rand_core, zeroize, hex, base64, serde, serde_json | MIT OR Apache-2.0 |
 | wasm-bindgen | MIT OR Apache-2.0 |
 | axum, tokio, tower, tower-http (node) | MIT |

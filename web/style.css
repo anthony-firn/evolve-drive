@@ -41,6 +41,7 @@ code, .big { font-family: ui-monospace, monospace; }
 .choicebtns button { margin: 0.3rem 0; }
 .kit { border: 1px dashed var(--line2); border-radius: var(--r); padding: 0.6rem 1rem; background: var(--panel); }
 .muted { color: var(--muted); font-size: 0.9rem; }
+.warn { color: var(--danger); }
 .ico { flex: none; vertical-align: -3px; }
 .ico.big { width: 40px; height: 40px; opacity: 0.55; }
 
