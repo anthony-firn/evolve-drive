@@ -276,6 +276,15 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
     hex::decode(s).ok()?.try_into().ok()
 }
 
+/// Pairing v2 (a message without `v`) after its end date (`pair::V2_SUNSET_MS`): refused here too, though the
+/// devices refuse it themselves.
+fn v2_ended(v: Option<u32>) -> R<()> {
+    if v.is_none() && !pair::v2_allowed(now() * 1000) {
+        return bad(400, pair::V2_ENDED);
+    }
+    Ok(())
+}
+
 /// An optional pairing v3 field (ML-KEM key or ciphertext): absent, or hex of exactly `len` bytes.
 fn hex_len_or_none(s: &Option<String>, len: usize) -> bool {
     s.as_deref().is_none_or(|s| hex::decode(s).is_ok_and(|b| b.len() == len))
@@ -819,6 +828,7 @@ async fn pair_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pat
     if hex32(&req.sign_pub).is_none() || hex32(&req.box_pub).is_none() || hex::decode(&req.msg).map(|m| m.len() != 33).unwrap_or(true) || !hex_len_or_none(&req.kem_pub, pair::KEM_PUBLIC_LEN) {
         return bad(400, "bad keys");
     }
+    v2_ended(req.v)?;
     let mut p = app.pairs.lock().unwrap();
     p.retain(|_, s| s.created.elapsed() < PAIR_TTL);
     if p.len() >= MAX_PAIRS || p.contains_key(&np) {
@@ -843,6 +853,7 @@ async fn response_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>,
     if r.account_id != a.account || r.approver_device_pub != a.device {
         return bad(400, "response does not match the signing device");
     }
+    v2_ended(r.v)?;
     slot(&app, &np, |s| {
         if s.response.is_some() {
             s.burned = true;

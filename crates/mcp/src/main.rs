@@ -21,8 +21,9 @@ SERVE OPTIONS
   --allow-delete      also offer the delete tool (off by default)
 
 PAIR OPTIONS
-  --older-app         also pair when the approving app is older (pairing v2): that exchange has no protection against
-                      future quantum computers, so use it only if you cannot update that app or the node
+  --older-app         make a code for an approving device with an older app (pairing v2, until 30 June 2027). That
+                      pairing hands over your keys without protection against future quantum computers: anyone who
+                      records it, the node included, might open your drive later. Only if you cannot update that app
 
 COMMON OPTIONS
   --state-dir <dir>   where the device state lives (default: $EVD_MCP_STATE, else ~/.config/evolve-drive-mcp)
@@ -92,6 +93,9 @@ fn pair(a: &Args, dir: &PathBuf) -> Result<(), String> {
         return Err(format!("{} already holds a paired device (run `evolve-drive-mcp status`, or `unpair` first)", dir.display()));
     }
     let name = a.name.clone().unwrap_or_else(|| format!("AI assistant ({})", state::hostname()));
+    if a.older_app {
+        println!("Warning: --older-app makes a code for an approving device with an older app (pairing v2). That pairing hands over your keys without protection against future quantum computers: anyone who records it, the node included, might open your drive later. Update that app instead if you can.\n");
+    }
     let d = pairing::pair_new_device(&c, Duration::from_secs(a.timeout), Duration::from_secs(1), a.older_app, |code| {
         if let Some((false, t)) = c.transport() {
             println!("Warning: transport {t}.\n");

@@ -19,10 +19,11 @@
 //!
 //! A failed confirmation burns the slot, so one attempt at the code costs one online try.
 //!
-//! v2 (no ML-KEM: the grant key comes from `K` and X25519 only) is still spoken, but only when the person chose
-//! "pair with an older app" on this device (`confirm_allowing_older`, `begin_pairing_allowing_older`). The
-//! version is in every transcript and key label, so a node that strips the v3 fields makes the checks fail
-//! instead of downgrading anyone who did not choose it.
+//! The version is also in the code: every v3 code starts with `V3_MARK`, and a device holding such a code refuses v2
+//! outright, so a node that strips the v3 fields gets an error, not a downgrade. v2 (no ML-KEM: the grant key comes
+//! from `K` and X25519 only) is still spoken until `V2_SUNSET_MS`, only with an unmarked code and only after the
+//! person chose "pair with an older app": on the new device before the code is made (`begin_allowing_older`), on
+//! the approver after a warning (`begin_pairing_allowing_older`). The version is in every transcript and label.
 
 use crate::crypto::{base32, derive, group, normalize_code, open, random, seal};
 use crate::drive::Drive;
@@ -47,9 +48,31 @@ pub const PASSWORD_LEN: usize = 8;
 pub const KEM_PUBLIC_LEN: usize = 1568;
 pub const KEM_CIPHERTEXT_LEN: usize = 1568;
 
-/// The other side spoke pairing v2. Safe to show; apps offer "pair with an older app" when they see it.
-pub const OLDER_APP: &str = "the other device uses an older Evolve Drive app, or the node in between is older: it pairs without protection against future quantum computers. Update it and start again, or choose to pair with an older app";
+/// The first character of every v3 code. The version is in the code the person types, so a node cannot hide it: a
+/// device holding a code that starts with it refuses v2 outright. The nameplate is public, so no password entropy is
+/// lost; an older app's random code starts with it once in 32 (see `DOWNGRADED`).
+pub const V3_MARK: char = '3';
+/// Pairing with older apps (v2) ends after 30 June 2027: refused from 1 July 2027 00:00 UTC (Unix milliseconds).
+pub const V2_SUNSET_MS: u64 = 1_814_400_000_000;
+
+/// A v2 request with a code that has no v3 mark (an app from before v3). The approving app may warn and offer
+/// `begin_pairing_allowing_older`.
+pub const OLDER_APP: &str = "the other device uses an older Evolve Drive app (pairing v2). Pairing with it hands over your keys under encryption that a future quantum computer could break, so anyone who records it, the node included, might open your whole drive later. Update that app and start again; pair with the older app only if you cannot";
+/// A v2 message although the code carries the v3 mark: something on the way removed the v3 fields. Never offered as
+/// a choice. (An older app's code starts with the mark once in 32; it then gets "cancelled" and a new code works.)
+pub const DOWNGRADED: &str = "this code was made for post-quantum pairing (v3), but the other side's message arrived without it: most likely the node in between removed it, or the node is older. Nothing was shared. Update the node, or use one you trust, and start again";
+pub const V2_ENDED: &str = "pairing with older Evolve Drive apps (v2) ended on 30 June 2027; update the other app";
 pub const NEWER_APP: &str = "the other device uses a newer Evolve Drive app; update this one";
+
+/// Whether a code (or its nameplate) carries the v3 mark.
+pub fn marked(code: &str) -> bool {
+    normalize_code(code).starts_with(V3_MARK)
+}
+
+/// Whether v2 may still be spoken at `now_ms` (Unix milliseconds).
+pub fn v2_allowed(now_ms: u64) -> bool {
+    now_ms < V2_SUNSET_MS
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairRequest {
@@ -298,18 +321,38 @@ impl Default for NewDevice {
     }
 }
 
+fn password() -> String {
+    base32(&random::<5>())[..PASSWORD_LEN].to_string()
+}
+
 impl NewDevice {
+    /// A v3 code: `V3_MARK` and 15 random bits of nameplate, then the 40-bit password. Only v3 is accepted.
     pub fn begin() -> NewDevice {
-        let code = format!("{}{}", &base32(&random::<3>())[..NAMEPLATE_LEN], &base32(&random::<5>())[..PASSWORD_LEN]);
+        let code = format!("{V3_MARK}{}{}", &base32(&random::<2>())[..NAMEPLATE_LEN - 1], password());
         Self::with_code(&code).expect("generated code is valid")
     }
+    /// For an approving device with an older app: a code without the v3 mark, so a v2 answer is accepted (a v3 one
+    /// still gets v3). Only after the person was warned and chose it; refused after `V2_SUNSET_MS`.
+    pub fn begin_allowing_older(now_ms: u64) -> Result<NewDevice> {
+        if !v2_allowed(now_ms) {
+            return err(V2_ENDED);
+        }
+        loop {
+            let np = base32(&random::<3>())[..NAMEPLATE_LEN].to_string();
+            if !marked(&np) {
+                return Self::with_code(&format!("{np}{}", password()));
+            }
+        }
+    }
+    /// A known code. A marked code accepts only v3; an unmarked one also v2 (as `begin_allowing_older`).
     #[doc(hidden)]
     pub fn with_code(code: &str) -> Result<NewDevice> {
         let (state, msg) = start(code, true)?;
+        let seed = Zeroizing::new(random::<64>());
         Ok(NewDevice {
             code: normalize_code(code),
             device: DeviceKeys::generate(),
-            kem: mlkem1024::generate_key_pair(random::<64>()),
+            kem: mlkem1024::generate_key_pair(*seed),
             msg: hex::encode(msg),
             owner: hex::encode(random::<16>()),
             state: Some(state),
@@ -339,30 +382,18 @@ impl NewDevice {
     }
 
     /// Checks the approver's confirmation and returns our own (hex) to post. Fails if the code was
-    /// wrong or anything was altered; after a failure this attempt is over (start again). A v2 answer fails with
-    /// `OLDER_APP` and leaves the attempt open, so the app can ask whether to `confirm_allowing_older`.
+    /// wrong or anything was altered; after a failure this attempt is over (start again). With a marked code (from
+    /// `begin`) a v2 answer fails with `DOWNGRADED`; with an unmarked one (`begin_allowing_older`) it is accepted.
     pub fn confirm(&mut self, r: &PairResponse) -> Result<String> {
-        self.confirm_as(r, false)
-    }
-
-    /// As `confirm`, but also accepts an answer in v2 (no protection against future quantum computers). Only when
-    /// the person chose "pair with an older app" after being warned.
-    pub fn confirm_allowing_older(&mut self, r: &PairResponse) -> Result<String> {
-        self.confirm_as(r, true)
-    }
-
-    fn confirm_as(&mut self, r: &PairResponse, allow_older: bool) -> Result<String> {
         if self.state.is_none() {
             return err("this pairing attempt is over; start again");
         }
         let version = match r.version() {
-            Ok(2) if !allow_older => return err(OLDER_APP),
-            Ok(n) => Version::of(n),
-            Err(e) => {
-                self.state = None;
-                return Err(e);
-            }
+            Ok(2) if marked(&self.code) => Err(Error(DOWNGRADED.into())),
+            Ok(n) => Ok(Version::of(n)),
+            Err(e) => Err(e),
         };
+        let version = version.inspect_err(|_| self.state = None)?;
         let state = self.state.take().ok_or_else(|| Error("this pairing attempt is over; start again".into()))?;
         let key = Zeroizing::new(derive(version.key_label(), &spake_raw(state, &r.msg)?));
         let t = transcript(version, &self.nameplate(), &self.request(), &r.msg, &r.account_id, &r.approver_device_pub);
@@ -427,21 +458,26 @@ impl Approval {
 
 impl Drive {
     /// Existing device: types the code, answers the new device's request. Nothing secret is sealed yet. A v2
-    /// request fails with `OLDER_APP`: the app can then warn and offer `begin_pairing_allowing_older`.
+    /// request fails with `DOWNGRADED` if the code carries the v3 mark (never offer a choice then), otherwise with
+    /// `OLDER_APP`: the app can then warn and offer `begin_pairing_allowing_older`.
     pub fn begin_pairing(&self, code: &str, req: &PairRequest) -> Result<Approval> {
-        self.begin_pairing_as(code, req, false)
+        self.begin_pairing_as(code, req, None)
     }
 
-    /// As `begin_pairing`, but also answers a v2 request (no protection against future quantum computers). Only
-    /// when the person chose "pair with an older app" after being warned. A v3 request is still answered in v3.
-    pub fn begin_pairing_allowing_older(&self, code: &str, req: &PairRequest) -> Result<Approval> {
-        self.begin_pairing_as(code, req, true)
+    /// As `begin_pairing`, but also answers a v2 request with an unmarked code before `V2_SUNSET_MS` (no protection
+    /// against future quantum computers). Only when the person chose "pair with an older app" after being warned.
+    /// A v3 request is still answered in v3.
+    pub fn begin_pairing_allowing_older(&self, code: &str, req: &PairRequest, now_ms: u64) -> Result<Approval> {
+        self.begin_pairing_as(code, req, Some(now_ms))
     }
 
-    fn begin_pairing_as(&self, code: &str, req: &PairRequest, allow_older: bool) -> Result<Approval> {
-        let version = match req.version()? {
-            2 if !allow_older => return err(OLDER_APP),
-            n => Version::of(n),
+    fn begin_pairing_as(&self, code: &str, req: &PairRequest, older_at: Option<u64>) -> Result<Approval> {
+        let version = match (req.version()?, older_at) {
+            (3, _) => Version::V3,
+            _ if marked(code) => return err(DOWNGRADED),
+            (_, None) => return err(OLDER_APP),
+            (_, Some(now)) if !v2_allowed(now) => return err(V2_ENDED),
+            _ => Version::V2,
         };
         hex32(&req.box_pub)?;
         hex32(&req.sign_pub)?;
@@ -475,7 +511,8 @@ impl Drive {
                     return err("bad key");
                 }
                 let kem_pub = kem_public(ap.request.kem_pub.as_deref())?;
-                let (ct, ss_m) = mlkem1024::encapsulate(&kem_pub, random::<32>());
+                let m = Zeroizing::new(random::<32>());
+                let (ct, ss_m) = mlkem1024::encapsulate(&kem_pub, *m);
                 let ss_m = Zeroizing::new(ss_m);
                 let t = grant_hash(&ap.transcript, &new_box, &eph_pub, kem_pub.as_slice(), ct.as_slice());
                 let key = grant_key_v3(&ap.key, ss_x.as_bytes(), &ss_m, &t);

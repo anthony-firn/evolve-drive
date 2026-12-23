@@ -52,8 +52,8 @@ libcrux implementation, vendored). The node is only a mailbox and never learns a
 the code. This is protocol version 3 (`evolve-drive/pair/v3`); the routes stay `/v2/pair/...`.
 
 1. The new device makes device keys, a fresh ML-KEM-1024 key pair for this attempt only, and a code like
-   `ABCD-EFGH-JKLM`: a 4-character public **nameplate** (the slot name on the node) and an 8-character secret
-   **password** (40 bits). It posts its SPAKE2 message, its public keys, `v: 3` and the ML-KEM encapsulation key
+   `3BCD-EFGH-JKLM`: a 4-character public **nameplate** (the slot name on the node; in v3 it always starts with `3`,
+   see below) and an 8-character secret **password** (40 bits). It posts its SPAKE2 message, its public keys, `v: 3` and the ML-KEM encapsulation key
    (`kem_pub`) to the slot, with a random owner token that only it can use to confirm or cancel the slot.
 2. On an existing device you type the code. It checks the keys (the ML-KEM key with the FIPS 203 encapsulation key
    check), finishes SPAKE2 (the whole code, nameplate included, is the password) and posts its own message, `v: 3` and
@@ -89,15 +89,29 @@ helps without `K`, which needs the code at the time. `crates/core/tests/vectors/
 computed independently with Python's standard library, and the ML-KEM code is checked against NIST's ACVP vectors
 (`tests/mlkem_vectors.rs`). The grant carries `v: 3` and `kem_ct`; it is about 4.2 KB, the request about 3.4 KB.
 
+**The version is in the code.** Every v3 code starts with `3` (`pair::V3_MARK`); the other three nameplate characters
+are random (15 bits; the node keeps at most 1,000 slots and a taken name gets a new code). The nameplate is public, so
+this costs no password entropy, and the node cannot change it: it is what the person reads and types, and it is in the
+SPAKE2 password and the transcript. A device holding a code that starts with `3` refuses any message without the v3
+fields outright, on both sides, with no choice to offer: "Pairing stopped: this code was made for post-quantum
+pairing, but the other side's message arrived without it. Most likely your node removed it on the way, or the node is
+older." So a node that strips `v` and `kem_pub` gets an error, not a downgrade, and so does a node from before v3
+(update it).
+
 **Older apps.** An app from before v3 ignores the new fields and answers in v2, whose grant key comes from `K` and
-X25519 only (no protection against a future quantum computer). A v3 app refuses that unless the person chose it: the
-new device shows "The other device uses an older Evolve Drive app, or your node is older..." with **Pair with the
-older app anyway**, the approving device shows the same warning and button for a request without `v: 3`, and the MCP
-server needs `pair --older-app`. A v3 device always sends v3, so an older app and a v3 one pair only after that
-choice. The version is the first transcript field and in every key and MAC label, so a node that strips `v` or
-`kem_pub` (or adds them) does not downgrade anyone silently: the side that did not choose v2 refuses, or the MACs fail
-and the slot burns. A node from before v3 drops the new fields, so pairing through it looks like an older app: update
-the node. Unknown or inconsistent versions are refused ("update this one" for a newer one).
+X25519 only: anyone who records that exchange, the node included, could open the keys once X25519 falls to a quantum
+computer. v2 needs a code without the mark and the person's choice after a warning that says so. With an older app as
+the new device, its random code lacks the mark 31 times in 32: the approving device warns ("Warning: the other device
+runs an older Evolve Drive app. Pairing with it hands over your keys under encryption that a future quantum computer
+could break...") and answers only after **Pair with the older app anyway**. Once in 32 the older app's code starts
+with `3`: the approving device refuses as above and burns the slot, the older app shows "Pairing was cancelled or
+failed on the other device. Start again.", and its next code most likely works. With an older app approving, the
+person chooses **The other device has an older app** on the new device (MCP: `pair --older-app`) before the code is
+made: after the same warning it makes a code without the mark, which accepts a v2 answer (a v3 approver still answers
+it in v3). v2 ends after 30 June 2027 (`pair::V2_SUNSET_MS`): from then on the devices refuse it, and the node refuses
+v2 requests and answers too. The version is also the first transcript field and in every key and MAC label, so adding
+or removing the fields otherwise makes the MACs fail and the slot burn. Unknown or inconsistent versions are refused
+("update this one" for a newer one).
 
 What this gives: the node (or anyone on the path) gets one online guess per slot, because a failed confirmation
 burns the slot, and never sees data for an offline attack. A hostile node that substitutes keys or messages cannot

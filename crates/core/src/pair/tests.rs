@@ -1,5 +1,11 @@
 use super::*;
 
+/// A v3 code (it carries the mark), and one without it as an older app makes (or this app for an older approver).
+const CODE: &str = "3BCD-EFGH-JKLM";
+const OLD_CODE: &str = "ABCD-EFGH-JKLM";
+/// 15 January 2027, before the v2 sunset.
+const NOW: u64 = 1_800_000_000_000;
+
 fn account() -> Drive {
     Drive::create_account("a long passphrase", KdfParams::FAST).unwrap().0
 }
@@ -14,8 +20,8 @@ fn flip(hex: &str, at: usize) -> String {
 
 /// A fresh, honest v3 attempt up to the grant: (new device, approval, its grant).
 fn granted(a: &Drive) -> (NewDevice, Approval, PairGrant) {
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let ap = a.begin_pairing("ABCD-EFGH-JKLM", &n.request()).unwrap();
+    let mut n = NewDevice::with_code(CODE).unwrap();
+    let ap = a.begin_pairing(CODE, &n.request()).unwrap();
     let m = n.confirm(ap.response()).unwrap();
     let g = a.complete_pairing(&ap, &m).unwrap();
     (n, ap, g)
@@ -49,7 +55,7 @@ fn honest_pairing_works() {
 
 #[test]
 fn each_attempt_has_its_own_ml_kem_key() {
-    let (x, y) = (NewDevice::with_code("ABCD-EFGH-JKLM").unwrap(), NewDevice::with_code("ABCD-EFGH-JKLM").unwrap());
+    let (x, y) = (NewDevice::with_code(CODE).unwrap(), NewDevice::with_code(CODE).unwrap());
     assert_ne!(x.request().kem_pub, y.request().kem_pub);
 }
 
@@ -64,7 +70,6 @@ fn wrong_code_fails_on_both_sides() {
     let g = PairGrant { account_id: a.account_id(), approver_device_pub: a.device_pub(), eph_pub: "00".repeat(32), sealed: "00".into(), cert: "00".into(), v: Some(3), kem_ct: Some("00".repeat(KEM_CIPHERTEXT_LEN)) };
     assert!(n.accept(&g).is_err());
     assert!(n.confirm(ap.response()).is_err(), "an attempt can be used once");
-    assert!(n.confirm_allowing_older(ap.response()).is_err(), "also when older apps are allowed");
     // The other way round: the new device's code differs from what the approver typed; the approver refuses its MAC.
     let mut n = NewDevice::with_code(&format!("{}BBBBBBBB", n.nameplate())).unwrap();
     let ap = a.begin_pairing(&wrong, &n.request()).unwrap();
@@ -92,14 +97,14 @@ fn malicious_node_gets_nothing_it_can_open() {
     assert!(a.complete_pairing(&ap3, &old_mac).is_err(), "replayed confirmation");
     // The node swaps only the box key, or only the ML-KEM key (so a grant would be sealed to it): the new device notices.
     for swap in 0..2 {
-        let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+        let mut n = NewDevice::with_code(CODE).unwrap();
         let mut req = n.request();
         if swap == 0 {
             req.box_pub = hex::encode(DeviceKeys::generate().box_pub());
         } else {
             req.kem_pub = NewDevice::begin().request().kem_pub;
         }
-        let ap = a.begin_pairing("ABCD-EFGH-JKLM", &req).unwrap();
+        let ap = a.begin_pairing(CODE, &req).unwrap();
         assert!(n.confirm(ap.response()).is_err(), "swap {swap}");
         assert!(a.complete_pairing(&ap, &"00".repeat(32)).is_err());
     }
@@ -108,10 +113,10 @@ fn malicious_node_gets_nothing_it_can_open() {
 #[test]
 fn replayed_response_from_an_earlier_session_fails() {
     let a = account();
-    let first = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let old = a.begin_pairing("ABCD-EFGH-JKLM", &first.request()).unwrap();
+    let first = NewDevice::with_code(CODE).unwrap();
+    let old = a.begin_pairing(CODE, &first.request()).unwrap();
     // Same code, fresh attempt: the old response belongs to another transcript.
-    let mut second = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+    let mut second = NewDevice::with_code(CODE).unwrap();
     assert!(second.confirm(old.response()).is_err());
 }
 
@@ -119,7 +124,7 @@ fn replayed_response_from_an_earlier_session_fails() {
 fn tampering_with_any_request_field_fails() {
     let a = account();
     for edit in 0..5 {
-        let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+        let mut n = NewDevice::with_code(CODE).unwrap();
         let mut req = n.request();
         match edit {
             0 => req.msg = flip(&req.msg, 3),
@@ -129,14 +134,14 @@ fn tampering_with_any_request_field_fails() {
             _ => req.kem_pub = Some(flip(req.kem_pub.as_ref().unwrap(), 2 * KEM_PUBLIC_LEN - 1)), // in the seed rho
         }
         // The approver may answer (it cannot tell), but the new device refuses the answer, so nothing is sealed.
-        if let Ok(ap) = a.begin_pairing("ABCD-EFGH-JKLM", &req) {
+        if let Ok(ap) = a.begin_pairing(CODE, &req) {
             assert!(n.confirm(ap.response()).is_err(), "edit {edit}");
             assert!(a.complete_pairing(&ap, &"00".repeat(32)).is_err());
         }
     }
     // Malformed keys are refused before answering: a short or overlong ML-KEM key, one that fails the FIPS 203 check
     // (a coefficient of q = 3329), a bad box or signing key.
-    let n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+    let n = NewDevice::with_code(CODE).unwrap();
     let kem = n.request().kem_pub.unwrap();
     let mut over_q = hex::decode(&kem).unwrap();
     over_q[0] = 0x01;
@@ -144,14 +149,14 @@ fn tampering_with_any_request_field_fails() {
     for bad in [kem[..kem.len() - 2].to_string(), format!("{kem}00"), hex::encode(over_q), "zz".repeat(KEM_PUBLIC_LEN)] {
         let mut req = n.request();
         req.kem_pub = Some(bad);
-        assert!(a.begin_pairing("ABCD-EFGH-JKLM", &req).is_err());
+        assert!(a.begin_pairing(CODE, &req).is_err());
     }
     let mut req = n.request();
     req.box_pub = "00".repeat(31);
-    assert!(a.begin_pairing("ABCD-EFGH-JKLM", &req).is_err());
+    assert!(a.begin_pairing(CODE, &req).is_err());
     let mut req = n.request();
     req.sign_pub = "x".into();
-    assert!(a.begin_pairing("ABCD-EFGH-JKLM", &req).is_err());
+    assert!(a.begin_pairing(CODE, &req).is_err());
 }
 
 #[test]
@@ -159,8 +164,8 @@ fn tampering_with_any_response_field_fails() {
     let a = account();
     let other = account();
     for edit in 0..5 {
-        let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-        let ap = a.begin_pairing("ABCD-EFGH-JKLM", &n.request()).unwrap();
+        let mut n = NewDevice::with_code(CODE).unwrap();
+        let ap = a.begin_pairing(CODE, &n.request()).unwrap();
         let mut r = ap.response().clone();
         match edit {
             0 => r.account_id = other.account_id(),
@@ -173,8 +178,8 @@ fn tampering_with_any_response_field_fails() {
         assert!(a.complete_pairing(&ap, &"00".repeat(32)).is_err());
     }
     // The new device's confirmation, changed on the way: the approver seals nothing.
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let ap = a.begin_pairing("ABCD-EFGH-JKLM", &n.request()).unwrap();
+    let mut n = NewDevice::with_code(CODE).unwrap();
+    let ap = a.begin_pairing(CODE, &n.request()).unwrap();
     let m = n.confirm(ap.response()).unwrap();
     for bad in [flip(&m, 0), flip(&m, 63), m[..62].to_string(), String::new()] {
         assert!(a.complete_pairing(&ap, &bad).is_err());
@@ -228,75 +233,82 @@ fn tampering_with_any_grant_field_fails() {
 }
 
 #[test]
-fn a_v3_device_refuses_v2_unless_the_person_chose_it() {
+fn a_marked_code_never_falls_back_to_v2_and_v2_needs_a_choice() {
     let a = account();
-    // The node strips the v3 fields from the request: the approver refuses, and has answered nothing.
-    let n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+    // Every code this app makes carries the v3 mark; the rest of the nameplate is random.
+    let codes: Vec<String> = (0..64).map(|_| NewDevice::begin().code()).collect();
+    assert!(codes.iter().all(|c| c.starts_with(V3_MARK) && marked(c)));
+    assert!(codes.iter().any(|c| c[1..4] != codes[0][1..4]));
+
+    // The node strips the v3 fields from the request: the approver refuses outright, even with older apps allowed.
+    let n = NewDevice::with_code(CODE).unwrap();
     let mut stripped = n.request();
     (stripped.v, stripped.kem_pub) = (None, None);
     assert_eq!(stripped.version(), Ok(2));
-    assert_eq!(a.begin_pairing("ABCD-EFGH-JKLM", &stripped).err(), Some(Error(OLDER_APP.into())));
+    assert_eq!(a.begin_pairing(CODE, &stripped).err(), Some(Error(DOWNGRADED.into())));
+    assert_eq!(a.begin_pairing_allowing_older(CODE, &stripped, NOW).err(), Some(Error(DOWNGRADED.into())));
+    assert_eq!(a.begin_pairing_allowing_older(&CODE.to_lowercase(), &stripped, NOW).err(), Some(Error(DOWNGRADED.into())));
 
-    // The approver's answer loses its version on the way: the new device refuses without spending its try...
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let ap = a.begin_pairing("ABCD-EFGH-JKLM", &n.request()).unwrap();
+    // The approver's answer loses its version on the way: the new device refuses outright and the attempt is over.
+    let mut n = NewDevice::with_code(CODE).unwrap();
+    let ap = a.begin_pairing(CODE, &n.request()).unwrap();
     let mut r = ap.response().clone();
     r.v = None;
-    assert_eq!(n.confirm(&r).err(), Some(Error(OLDER_APP.into())));
-    // ...and even if the person then allows an older app, the v2 check fails: the approver confirmed v3.
-    assert!(n.confirm_allowing_older(&r).is_err());
+    assert_eq!(n.confirm(&r).err(), Some(Error(DOWNGRADED.into())));
     assert!(n.confirm(ap.response()).is_err(), "the attempt is over");
-
-    // A v2 answer with "v": 3 added fails too (the labels and the transcript differ).
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let mut req = n.request();
-    (req.v, req.kem_pub) = (None, None);
-    let ap = a.begin_pairing_allowing_older("ABCD-EFGH-JKLM", &req).unwrap();
-    assert_eq!(ap.response().v, None);
-    let mut r = ap.response().clone();
-    r.v = Some(3);
-    assert!(n.confirm(&r).is_err());
 
     // Inconsistent or unknown versions are refused outright.
     let mut req = n.request();
     req.v = Some(2);
-    assert!(a.begin_pairing_allowing_older("ABCD-EFGH-JKLM", &req).is_err(), "v2 with an ML-KEM key");
+    assert!(a.begin_pairing_allowing_older(OLD_CODE, &req, NOW).is_err(), "v2 with an ML-KEM key");
     let mut req = n.request();
     req.kem_pub = None;
-    assert!(a.begin_pairing_allowing_older("ABCD-EFGH-JKLM", &req).is_err(), "v3 without an ML-KEM key");
+    assert!(a.begin_pairing_allowing_older(OLD_CODE, &req, NOW).is_err(), "v3 without an ML-KEM key");
     let mut req = n.request();
     req.v = Some(4);
-    assert_eq!(a.begin_pairing("ABCD-EFGH-JKLM", &req).err(), Some(Error(NEWER_APP.into())));
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let ap = a.begin_pairing("ABCD-EFGH-JKLM", &n.request()).unwrap();
+    assert_eq!(a.begin_pairing(CODE, &req).err(), Some(Error(NEWER_APP.into())));
+    let mut n = NewDevice::with_code(CODE).unwrap();
+    let ap = a.begin_pairing(CODE, &n.request()).unwrap();
     let mut r = ap.response().clone();
     r.v = Some(4);
     assert_eq!(n.confirm(&r).err(), Some(Error(NEWER_APP.into())));
     assert!(n.confirm(ap.response()).is_err(), "a malformed version ends the attempt");
 
-    // Allowing older apps does not lower a v3 exchange: both sides still speak v3.
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
-    let ap = a.begin_pairing_allowing_older("ABCD-EFGH-JKLM", &n.request()).unwrap();
+    // An unmarked code (the person chose an older app) does not lower a v3 exchange: both sides still speak v3.
+    let mut n = NewDevice::with_code(OLD_CODE).unwrap();
+    let ap = a.begin_pairing(OLD_CODE, &n.request()).unwrap();
     assert_eq!(ap.response().v, Some(3));
-    let m = n.confirm_allowing_older(ap.response()).unwrap();
+    let m = n.confirm(ap.response()).unwrap();
     let g = a.complete_pairing(&ap, &m).unwrap();
     assert!(g.v == Some(3) && g.kem_ct.is_some());
     assert!(n.accept(&g).is_ok());
 
-    // Only when the person chose it on both sides can a node that strips the request make them use v2.
-    let mut n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+    // With an unmarked code the approver answers a v2 request only after the person chose it.
+    let mut n = NewDevice::with_code(OLD_CODE).unwrap();
     let mut req = n.request();
     (req.v, req.kem_pub) = (None, None);
-    let ap = a.begin_pairing_allowing_older("ABCD-EFGH-JKLM", &req).unwrap();
-    assert_eq!(n.confirm(ap.response()).err(), Some(Error(OLDER_APP.into())));
-    let m = n.confirm_allowing_older(ap.response()).unwrap();
+    assert_eq!(a.begin_pairing(OLD_CODE, &req).err(), Some(Error(OLDER_APP.into())));
+    let ap = a.begin_pairing_allowing_older(OLD_CODE, &req, NOW).unwrap();
+    assert_eq!(ap.response().v, None);
+    // A v2 answer with "v": 3 added fails (the labels and the transcript differ)...
+    let mut r = ap.response().clone();
+    r.v = Some(3);
+    assert!(NewDevice::with_code(OLD_CODE).unwrap().confirm(&r).is_err());
+    // ...and as sent it gives a v2 grant; a v3-looking grant is then refused.
+    let m = n.confirm(ap.response()).unwrap();
     let g = a.complete_pairing(&ap, &m).unwrap();
     assert!(g.v.is_none() && g.kem_ct.is_none());
-    // The grant must be v2 once v2 was confirmed: a v3-looking grant is refused.
     let mut fake = g.clone();
     (fake.v, fake.kem_ct) = (Some(3), Some("00".repeat(KEM_CIPHERTEXT_LEN)));
     assert!(n.accept(&fake).is_err());
     assert_eq!(n.accept(&g).unwrap().keyring.drive_key, a.keyring.drive_key);
+
+    // After 30 June 2027 v2 is refused everywhere; codes for older apps are unmarked.
+    assert!(v2_allowed(V2_SUNSET_MS - 1) && !v2_allowed(V2_SUNSET_MS));
+    assert_eq!(NewDevice::begin_allowing_older(V2_SUNSET_MS).err(), Some(Error(V2_ENDED.into())));
+    assert!((0..64).all(|_| !marked(&NewDevice::begin_allowing_older(NOW).unwrap().code())));
+    assert_eq!(a.begin_pairing_allowing_older(OLD_CODE, &req, V2_SUNSET_MS).err(), Some(Error(V2_ENDED.into())));
+    assert!(a.begin_pairing_allowing_older(OLD_CODE, &NewDevice::with_code(OLD_CODE).unwrap().request(), V2_SUNSET_MS).is_ok(), "v3 is not affected");
 }
 
 /// v2 as an app from before v3 speaks it: the code of `pair.rs` at aa4d17c, cut to the wire messages, kept here
@@ -453,33 +465,43 @@ mod v2_app {
 #[test]
 fn pairs_with_an_older_app_only_when_allowed() {
     let a = account();
-    let code = "ABCD-EFGH-JKLM";
-    // This app as the new device, an older app approving. The older app reads our v3 request and answers in v2.
-    let mut n = NewDevice::with_code(code).unwrap();
-    let (old_ap, resp_json) = v2_app::approve(&a, code, &serde_json::to_string(&n.request()).unwrap());
+    // This app as the new device, an older app approving: only with a code made for it (no mark). The older app
+    // reads our v3 request and answers in v2.
+    let mut n = NewDevice::begin_allowing_older(NOW).unwrap();
+    let code = n.code();
+    let (old_ap, resp_json) = v2_app::approve(&a, &code, &serde_json::to_string(&n.request()).unwrap());
     let resp: PairResponse = serde_json::from_str(&resp_json).unwrap();
     assert_eq!((resp.v, resp.version()), (None, Ok(2)));
-    assert_eq!(n.confirm(&resp).err(), Some(Error(OLDER_APP.into())), "refused unless chosen");
-    let m = n.confirm_allowing_older(&resp).unwrap();
+    let m = n.confirm(&resp).unwrap();
     let grant_json = v2_app::grant(&a, &old_ap, &m).expect("the older app accepts our v2 confirmation");
     let b = n.accept(&serde_json::from_str(&grant_json).unwrap()).unwrap();
     assert_eq!(b.keyring.drive_key, a.keyring.drive_key);
+    // With an ordinary (marked) code the older app's answer is refused outright.
+    let mut n = NewDevice::begin();
+    let (_, resp_json) = v2_app::approve(&a, &n.code(), &serde_json::to_string(&n.request()).unwrap());
+    assert_eq!(n.confirm(&serde_json::from_str(&resp_json).unwrap()).err(), Some(Error(DOWNGRADED.into())));
 
-    // An older app as the new device, this app approving.
-    let mut old = v2_app::new_device(code);
+    // An older app as the new device, this app approving: refused unless chosen.
+    let mut old = v2_app::new_device(OLD_CODE);
     let req: PairRequest = serde_json::from_str(&old.request_json()).unwrap();
-    assert_eq!(a.begin_pairing(code, &req).err(), Some(Error(OLDER_APP.into())), "refused unless chosen");
-    let ap = a.begin_pairing_allowing_older(code, &req).unwrap();
+    assert_eq!(a.begin_pairing(OLD_CODE, &req).err(), Some(Error(OLDER_APP.into())), "refused unless chosen");
+    let ap = a.begin_pairing_allowing_older(OLD_CODE, &req, NOW).unwrap();
     let m = old.confirm(&serde_json::to_string(ap.response()).unwrap()).expect("the older app accepts our v2 answer");
     let g = a.complete_pairing(&ap, &m).unwrap();
     let json = serde_json::to_string(&g).unwrap();
     assert!(!json.contains("\"v\"") && !json.contains("kem_ct"), "a v2 grant is exactly what an older app expects");
     assert_eq!(old.accept(&json), Some(a.keyring.drive_key));
+    // An older app whose random code happens to start with the mark (1 in 32) is refused outright; its next code
+    // most likely works.
+    let old = v2_app::new_device(CODE);
+    let req: PairRequest = serde_json::from_str(&old.request_json()).unwrap();
+    assert_eq!(a.begin_pairing_allowing_older(CODE, &req, NOW).err(), Some(Error(DOWNGRADED.into())));
 
     // A wrong code against an older app fails as before.
-    let mut n = NewDevice::with_code(code).unwrap();
-    let (_, resp_json) = v2_app::approve(&a, "ABCD-AAAA-AAAA", &serde_json::to_string(&n.request()).unwrap());
-    assert!(n.confirm_allowing_older(&serde_json::from_str(&resp_json).unwrap()).is_err());
+    let mut n = NewDevice::begin_allowing_older(NOW).unwrap();
+    let wrong = format!("{}AAAAAAAA", n.nameplate());
+    let (_, resp_json) = v2_app::approve(&a, &wrong, &serde_json::to_string(&n.request()).unwrap());
+    assert!(n.confirm(&serde_json::from_str(&resp_json).unwrap()).is_err());
 }
 
 /// The v3 grant key, worked out independently: the expected value is HKDF-SHA-256 (RFC 5869) computed with Python's
@@ -519,7 +541,7 @@ fn grant_key_matches_the_written_combiner() {
 #[test]
 fn the_v2_transcript_is_unchanged() {
     // An older app computes this transcript; the v2 path must produce the same bytes from a v3 request.
-    let n = NewDevice::with_code("ABCD-EFGH-JKLM").unwrap();
+    let n = NewDevice::with_code(CODE).unwrap();
     let req = n.request();
     let t = transcript(Version::V2, "ABCD", &req, "bb", "acct", "appr");
     let mut expected = Vec::new();

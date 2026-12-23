@@ -122,9 +122,12 @@ encryption only, checked against your computer's trusted certificates, and offer
 X25519MLKEM768 (Caddy 2.10 or newer has it). With an older server the connection falls back to X25519, and `pair`,
 `serve` and `status --check` print a warning saying so.
 
-If the web app on the other device (or the node) is older than this program, pairing stops with a message saying so:
-update it (reload the web app, update the node) and pair again. Only if you cannot, `pair --older-app` pairs the
-older way, which has no protection against a future quantum computer that might break a recording of the exchange.
+Pairing codes start with `3`, which marks the post-quantum pairing. If the answer arrives without it, pairing stops
+with a message that names the node as the likely cause (it, or something on the way, removed the protection; or the
+node is older): update the node, or use one you trust. Only if the web app that approves is older and cannot be
+updated, `pair --older-app` makes a code without the mark that also accepts the older pairing. That hands over your
+keys without protection against future quantum computers: anyone who records the exchange, the node included, might
+open your drive later. It works until 30 June 2027.
 
 Check it any time:
 

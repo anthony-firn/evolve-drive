@@ -380,11 +380,12 @@ fn wrong_code_is_rejected_and_nothing_is_stored() {
     assert_eq!(client.devices(&a).unwrap().len(), 1, "no device was added");
 }
 
-/// An approving app from before pairing v3 answers in v2 (simulated here: the request reaches it without the v3
-/// fields, as through an older node, and it answers in v2). Without --older-app the MCP device refuses and the
-/// node registers nothing; with it, pairing works and says so.
+/// The MCP device's code carries the v3 mark, so an answer in v2 (here a node that strips the version from the
+/// approver's v3 answer) is refused outright and nothing is registered. With --older-app the code has no mark and an
+/// older app's v2 answer pairs (the older app is simulated by this core's v2 path, which core's own tests check
+/// against the code of an app before v3), until 30 June 2027.
 #[test]
-fn an_older_approver_is_refused_unless_older_app_is_given() {
+fn a_v2_answer_is_refused_unless_older_app_is_given() {
     let node_dir = tempfile::tempdir().unwrap();
     let mut cfg = Config::new(node_dir.path().to_path_buf());
     cfg.setup_code = Some(SETUP.into());
@@ -392,25 +393,35 @@ fn an_older_approver_is_refused_unless_older_app_is_given() {
     let client = Client::new(&node.url()).unwrap();
     let (a, reg) = Drive::create_account("a long passphrase", KdfParams::FAST).unwrap();
     client.register(&a, &reg, SETUP).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     for allow_older in [false, true] {
         let (tx, rx) = std::sync::mpsc::channel();
         let url = node.url();
         let t = std::thread::spawn(move || pairing::pair_new_device(&Client::new(&url).unwrap(), Duration::from_secs(20), Duration::from_millis(50), allow_older, |code| tx.send(code.to_string()).unwrap()));
+        if allow_older && !pair::v2_allowed(now) {
+            assert!(t.join().unwrap().err().unwrap().contains("ended on 30 June 2027"));
+            continue;
+        }
         let code = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(pair::marked(&code), !allow_older);
         let np = pair::nameplate(&code).unwrap();
         let mut req = client.get_pair_request(&np).unwrap();
         assert_eq!(req.v, Some(3), "the node passes the v3 fields on");
-        (req.v, req.kem_pub) = (None, None);
-        let ap = a.begin_pairing_allowing_older(&code, &req).unwrap();
-        assert_eq!(ap.response().v, None);
-        client.post_pair_response(&a, &np, ap.response()).unwrap();
         if !allow_older {
+            let ap = a.begin_pairing(&code, &req).unwrap();
+            let mut stripped = ap.response().clone();
+            stripped.v = None;
+            client.post_pair_response(&a, &np, &stripped).unwrap();
             let err = t.join().unwrap().err().unwrap();
-            assert!(err.contains("older Evolve Drive app") && err.contains("--older-app"), "{err}");
+            assert!(err.contains("the node removed it") && err.contains("--older-app"), "{err}");
             assert!(client.get_confirm(&np).unwrap_err().contains("410"), "the slot was burned");
             assert_eq!(client.devices(&a).unwrap().len(), 1, "no device was added");
             continue;
         }
+        (req.v, req.kem_pub) = (None, None);
+        let ap = a.begin_pairing_allowing_older(&code, &req, now).unwrap();
+        assert_eq!(ap.response().v, None);
+        client.post_pair_response(&a, &np, ap.response()).unwrap();
         let mac = loop {
             match client.get_confirm(&np) {
                 Ok(m) if !m.is_empty() => break m,

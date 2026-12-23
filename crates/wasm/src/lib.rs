@@ -582,18 +582,20 @@ impl Engine {
 
     // ---- pairing, approving side ----
     /// Answers the new device's request. Seals nothing yet; call `completePairing` with its confirmation. Throws for
-    /// a request from an older app (pairing v2, request `v` absent): see `beginPairingOlder`.
+    /// a v2 request (`v` absent): with a code that starts with "3" because something removed the v3 fields (no
+    /// choice to offer), otherwise because it is an older app (see `beginPairingOlder`).
     #[wasm_bindgen(js_name = beginPairing)]
     pub fn begin_pairing(&self, code: &str, request_json: &str) -> Result<Approval, JsError> {
         let req: core::PairRequest = serde_json::from_str(request_json)?;
         Ok(Approval { a: js(self.d.begin_pairing(code, &req))? })
     }
-    /// As `beginPairing`, but also answers an older app in pairing v2, without protection against future quantum
-    /// computers. Only after the person was warned and chose "pair with an older app".
+    /// As `beginPairing`, but also answers an older app in pairing v2 (code without the "3" mark, before 1 July
+    /// 2027), without protection against future quantum computers. Only after the person was warned and chose
+    /// "pair with an older app". `now_ms` is `Date.now()`.
     #[wasm_bindgen(js_name = beginPairingOlder)]
-    pub fn begin_pairing_older(&self, code: &str, request_json: &str) -> Result<Approval, JsError> {
+    pub fn begin_pairing_older(&self, code: &str, request_json: &str, now_ms: f64) -> Result<Approval, JsError> {
         let req: core::PairRequest = serde_json::from_str(request_json)?;
-        Ok(Approval { a: js(self.d.begin_pairing_allowing_older(code, &req))? })
+        Ok(Approval { a: js(self.d.begin_pairing_allowing_older(code, &req, now_ms as u64))? })
     }
     /// Checks the new device's confirmation and returns the grant JSON to post.
     #[wasm_bindgen(js_name = completePairing)]
@@ -616,6 +618,12 @@ impl Pairing {
     pub fn new() -> Pairing {
         Pairing { n: core::NewDevice::begin() }
     }
+    /// For an approving device with an older app: a code without the "3" mark, which also accepts a v2 answer.
+    /// Only after the person was warned and chose it; throws from 1 July 2027. `now_ms` is `Date.now()`.
+    #[wasm_bindgen(js_name = forOlderApp)]
+    pub fn for_older_app(now_ms: f64) -> Result<Pairing, JsError> {
+        Ok(Pairing { n: js(core::NewDevice::begin_allowing_older(now_ms as u64))? })
+    }
     pub fn code(&self) -> String {
         self.n.code()
     }
@@ -631,18 +639,10 @@ impl Pairing {
         json(&self.n.request())
     }
     /// Checks the approver's answer. Throws if the code was wrong or anything was changed; otherwise
-    /// returns the confirmation to post. Throws without ending the attempt for an answer from an older app (pairing
-    /// v2, answer `v` absent): see `confirmOlder`.
+    /// returns the confirmation to post. A v2 answer is accepted only with a code from `forOlderApp`.
     pub fn confirm(&mut self, response_json: &str) -> Result<String, JsError> {
         let r: core::PairResponse = serde_json::from_str(response_json)?;
         js(self.n.confirm(&r))
-    }
-    /// As `confirm`, but also accepts an older app's answer in pairing v2, without protection against future quantum
-    /// computers. Only after the person was warned and chose "pair with an older app".
-    #[wasm_bindgen(js_name = confirmOlder)]
-    pub fn confirm_older(&mut self, response_json: &str) -> Result<String, JsError> {
-        let r: core::PairResponse = serde_json::from_str(response_json)?;
-        js(self.n.confirm_allowing_older(&r))
     }
     /// Opens the grant (after `confirm`).
     pub fn accept(&mut self, grant_json: &str) -> Result<Engine, JsError> {
