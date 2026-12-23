@@ -13,7 +13,7 @@ pub mod keys;
 pub mod pair;
 pub mod sheet;
 
-pub use drive::{Drive, Entry, KeyringUpdate, Registration};
+pub use drive::{DeviceKey, DeviceSeal, Drive, Entry, KeyringUpdate, Registration};
 pub use error::{Error, Result};
 pub use files::{Blob, FileEncryptor, FileReader, CHUNK};
 pub use keys::{KdfParams, RequestAuth, Sealed};

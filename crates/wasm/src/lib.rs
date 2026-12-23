@@ -3,6 +3,7 @@
 
 use evolve_drive_core as core;
 use evolve_drive_core::keys::{KdfParams, Sealed};
+use evolve_drive_core::{DeviceKey, DeviceSeal};
 use wasm_bindgen::prelude::*;
 
 fn js<T>(r: core::Result<T>) -> Result<T, JsError> {
@@ -83,10 +84,27 @@ impl Engine {
         Ok(Engine { d, registration: Some(reg), recovered: None })
     }
 
+    /// Opens a device state v1 (`sealState`) with the Secret Key that an earlier version kept beside it. The page uses it
+    /// only to move such a device to v2 (`sealDevice`).
     #[wasm_bindgen(js_name = unlock)]
     pub fn unlock(sealed_json: &str, passphrase: &str, secret_key: &str) -> Result<Engine, JsError> {
         let sealed: Sealed = serde_json::from_str(sealed_json)?;
         Ok(Engine { d: js(core::Drive::unlock(&sealed, passphrase, secret_key))?, registration: None, recovered: None })
+    }
+
+    /// Opens device seal v2 (`localStorage` `evd.device`) with the passphrase alone.
+    #[wasm_bindgen(js_name = unlockV2)]
+    pub fn unlock_v2(seal_json: &str, passphrase: &str) -> Result<Engine, JsError> {
+        let seal: DeviceSeal = serde_json::from_str(seal_json).map_err(|_| JsError::new("unreadable device keys"))?;
+        Ok(Engine { d: js(core::Drive::unlock_v2(&seal, passphrase))?, registration: None, recovered: None })
+    }
+
+    /// Opens device seal v2 with its device key D (a remembered sign-in) instead of the passphrase. `device_key` (32
+    /// bytes) is zeroed first thing, in this module's memory and in the caller's array.
+    pub fn resume(seal_json: &str, device_key: &mut [u8]) -> Result<Engine, JsError> {
+        let key = js(DeviceKey::take(device_key))?;
+        let seal: DeviceSeal = serde_json::from_str(seal_json).map_err(|_| JsError::new("unreadable device keys"))?;
+        Ok(Engine { d: js(core::Drive::resume(&seal, key))?, registration: None, recovered: None })
     }
 
     /// Sign in with the Emergency Kit: the sealed keyring comes from the node.
@@ -105,9 +123,23 @@ impl Engine {
     pub fn recovered_device_json(&self) -> Option<String> {
         self.recovered.as_ref().map(|(d, c)| json(&serde_json::json!({ "device_pub": d, "cert": c })))
     }
+    /// Device state v1, which opens only with the Secret Key as well. The page no longer stores it (it kept the Secret
+    /// Key in plain text beside it); kept so tests can make a device as an earlier version did.
     #[wasm_bindgen(js_name = sealState)]
     pub fn seal_state(&self, passphrase: &str) -> Result<String, JsError> {
         Ok(json(&js(self.d.seal_state(passphrase, KdfParams::DEFAULT))?))
+    }
+    /// Device seal v2 for `localStorage` `evd.device`: this device's keys and the Secret Key, under `passphrase`
+    /// (Argon2id, 64 MiB, 3 passes). Also keeps its device key D for `deviceKey`.
+    #[wasm_bindgen(js_name = sealDevice)]
+    pub fn seal_device(&mut self, passphrase: &str) -> Result<String, JsError> {
+        Ok(json(&js(self.d.seal_device(passphrase, KdfParams::DEFAULT))?))
+    }
+    /// D (32 bytes), once this engine was opened or sealed with device seal v2, for the page to wrap under its
+    /// non-extractable key. The page zeroes the array right after.
+    #[wasm_bindgen(js_name = deviceKey)]
+    pub fn device_key(&self) -> Option<Vec<u8>> {
+        self.d.device_key().map(|k| k.0.to_vec())
     }
     #[wasm_bindgen(js_name = accountId)]
     pub fn account_id(&self) -> String {
@@ -225,6 +257,22 @@ impl Engine {
     }
     pub fn cursor(&self) -> f64 {
         self.d.cursor as f64
+    }
+    /// True while something made here has not reached the node (or this browser's store) yet.
+    #[wasm_bindgen(js_name = hasUnsent)]
+    pub fn has_unsent(&mut self) -> bool {
+        self.d.has_unsent()
+    }
+    /// The working state with what is not yet sent, sealed under a subkey of the drive key (see core `export_cache`):
+    /// kept in IndexedDB `evd-pending` when Drive locks with "stay signed in" on.
+    #[wasm_bindgen(js_name = exportCache)]
+    pub fn export_cache(&self) -> Result<Vec<u8>, JsError> {
+        js(self.d.export_cache())
+    }
+    /// Loads what `exportCache` made into an engine that was just opened, before its first sync.
+    #[wasm_bindgen(js_name = restoreCache)]
+    pub fn restore_cache(&mut self, data: &[u8]) -> Result<(), JsError> {
+        js(self.d.restore_cache(data))
     }
     #[wasm_bindgen(js_name = setCursor)]
     pub fn set_cursor(&mut self, c: f64) {

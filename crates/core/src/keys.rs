@@ -8,15 +8,17 @@ use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as BoxPublic, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Hex (de)serialization for 32-byte secrets.
-mod hex32 {
+/// Hex (de)serialization for fixed-size secrets. The text and bytes made on the way are wiped.
+mod hex_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(v))
+    use zeroize::Zeroizing;
+    pub fn serialize<S: Serializer, const N: usize>(v: &[u8; N], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&Zeroizing::new(hex::encode(v)))
     }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
-        let s = String::deserialize(d)?;
-        hex::decode(&s).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| serde::de::Error::custom("bad key"))
+    pub fn deserialize<'de, D: Deserializer<'de>, const N: usize>(d: D) -> Result<[u8; N], D::Error> {
+        let s = Zeroizing::new(String::deserialize(d)?);
+        let v = Zeroizing::new(hex::decode(s.as_str()).map_err(|_| serde::de::Error::custom("bad key"))?);
+        <[u8; N]>::try_from(v.as_slice()).map_err(|_| serde::de::Error::custom("bad key"))
     }
 }
 
@@ -24,22 +26,22 @@ mod hex32 {
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Keyring {
     /// Ed25519 seed: certifies devices.
-    #[serde(with = "hex32")]
+    #[serde(with = "hex_bytes")]
     pub sign_seed: [u8; 32],
     /// X25519 secret reserved for sharing with other accounts (not used in phase 1).
-    #[serde(with = "hex32")]
+    #[serde(with = "hex_bytes")]
     pub box_secret: [u8; 32],
     /// Root symmetric key. Every file, manifest and update key derives from it.
-    #[serde(with = "hex32")]
+    #[serde(with = "hex_bytes")]
     pub drive_key: [u8; 32],
 }
 
 /// One per device. Never leaves the device.
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct DeviceKeys {
-    #[serde(with = "hex32")]
+    #[serde(with = "hex_bytes")]
     pub sign_seed: [u8; 32],
-    #[serde(with = "hex32")]
+    #[serde(with = "hex_bytes")]
     pub box_secret: [u8; 32],
 }
 
@@ -94,9 +96,10 @@ pub fn account_id_for(sign_pub: &[u8; 32]) -> String {
 
 // ---- Secret Key (Emergency Kit) ----
 
-/// Random 128-bit value printed on the Emergency Kit. A node never receives it.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct SecretKey(pub [u8; 16]);
+/// Random 128-bit value printed on the Emergency Kit. A node never receives it. Serialized (as hex) only inside
+/// device seal v2 (`Drive::seal_device`).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct SecretKey(#[serde(with = "hex_bytes")] pub [u8; 16]);
 
 impl SecretKey {
     pub fn generate() -> Self {

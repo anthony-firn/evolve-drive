@@ -12,7 +12,7 @@
 //! Local changes leave as encrypted updates: the ops this device created since the last
 //! acknowledged upload, padded to a size bucket and sealed with a subkey of the drive key.
 
-use crate::crypto::{blake3_hex, is_zero, open, pad_prefixed, seal, unpad_prefixed};
+use crate::crypto::{blake3_hex, derive, is_zero, open, pad_prefixed, random, seal, unpad_prefixed};
 use crate::error::{err, Error, Result};
 use crate::files::{encrypt_file, Blob};
 use crate::keys::*;
@@ -20,7 +20,7 @@ use crate::sheet::SheetDoc;
 use loro::{CounterSpan, ExportMode, IdSpan, LoroDoc, LoroValue, TreeID, TreeParentId, ValueOrContainer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -54,11 +54,55 @@ pub struct KeyringUpdate {
     pub sealed_keyring: Sealed,
 }
 
-/// Secrets of one signed-in device, sealed for local storage.
+/// Secrets of one signed-in device, sealed for local storage: by `seal_state` (v1, opened with the passphrase and the
+/// Secret Key, which the caller keeps somewhere else) or by `seal_device` (v2, the Secret Key inside).
 #[derive(Serialize, Deserialize)]
 struct DeviceState {
     keyring: Keyring,
     device: DeviceKeys,
+    /// v2 only: a v1 state reads as `None` and is written without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret_key: Option<SecretKey>,
+}
+
+/// Device seal v2 (the web app's `localStorage` `evd.device`): this device's keys and the Secret Key, sealed with
+/// XChaCha20-Poly1305 under the device key D = BLAKE3 derive("evolve-drive v2 device key", A), where
+/// A = Argon2id(passphrase, `salt`, `kdf`) with v1's passphrase rule (trim only) and range check. The passphrase alone
+/// opens it, so nothing (no Secret Key) is stored beside it; D alone opens it too (`Drive::resume`), which is what a
+/// remembered sign-in keeps, wrapped. The additional data is "evolve-drive/v2/device-state\n<account>".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceSeal {
+    pub v: u32,
+    pub account: String,
+    pub kdf: KdfParams,
+    pub salt: String,
+    pub ct: String,
+}
+
+/// D, the key that opens a `DeviceSeal`. Wiped when dropped.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct DeviceKey(pub [u8; 32]);
+
+impl DeviceKey {
+    /// Copies a device key out of `bytes`, which are zeroed whatever happens (they come from the page).
+    pub fn take(bytes: &mut [u8]) -> Result<DeviceKey> {
+        let key = <[u8; 32]>::try_from(&*bytes).map(DeviceKey).map_err(|_| Error("a device key is 32 bytes".into()));
+        bytes.zeroize();
+        key
+    }
+}
+
+const DEVICE_V2: &str = "evolve-drive v2 device key";
+const WRONG_DEVICE_PASS: &str = "wrong passphrase";
+
+fn device_aad(account: &str) -> Vec<u8> {
+    format!("evolve-drive/v2/device-state\n{account}").into_bytes()
+}
+
+/// D from the passphrase: Argon2id (v1's passphrase rule), then BLAKE3 derive. Callers check `kdf` first.
+fn device_key_v2(passphrase: &str, kdf: KdfParams, salt: &[u8]) -> Result<DeviceKey> {
+    let a = Zeroizing::new(argon2id(legacy_passphrase(passphrase).as_bytes(), salt, kdf, 32)?);
+    Ok(DeviceKey(derive(DEVICE_V2, &a)))
 }
 
 const SHEET_MAGIC: &[u8] = b"EVSH";
@@ -87,6 +131,8 @@ pub struct Drive {
     pub(crate) keyring: Keyring,
     pub(crate) device: DeviceKeys,
     pub(crate) secret_key: SecretKey,
+    /// Set once this drive was opened or sealed with device seal v2.
+    device_key: Option<DeviceKey>,
     doc: LoroDoc,
     acked_counter: i32,
     inflight_counter: i32,
@@ -109,6 +155,7 @@ impl Drive {
             keyring,
             device,
             secret_key,
+            device_key: None,
             doc: LoroDoc::new(),
             acked_counter: 0,
             inflight_counter: 0,
@@ -209,16 +256,73 @@ impl Drive {
         self.secret_key.recovery_token()
     }
 
-    /// Seals this device's keys for local storage (browser storage, a file).
+    /// Seals this device's keys for local storage (a file), v1: opening it needs the passphrase and the Secret Key, so
+    /// the caller keeps the Secret Key somewhere else. The web app no longer writes it (see `seal_device`).
     pub fn seal_state(&self, passphrase: &str, kdf: KdfParams) -> Result<Sealed> {
-        let st = DeviceState { keyring: self.keyring.clone(), device: self.device.clone() };
+        let st = DeviceState { keyring: self.keyring.clone(), device: self.device.clone(), secret_key: None };
         seal_with_passphrase(passphrase, &self.secret_key, kdf, "evolve-drive/v1/device-state", &serde_json::to_vec(&st)?)
     }
 
+    /// Opens a v1 state (`seal_state`).
     pub fn unlock(sealed: &Sealed, passphrase: &str, secret_key: &str) -> Result<Drive> {
         let sk = SecretKey::parse(secret_key)?;
         let st: DeviceState = serde_json::from_slice(&open_with_passphrase(passphrase, &sk, "evolve-drive/v1/device-state", sealed)?)?;
         Ok(Drive::from_parts(st.keyring, st.device, sk))
+    }
+
+    /// Device seal v2 of this device's keys and the Secret Key under `passphrase` (see `DeviceSeal`), with a new salt.
+    /// Keeps the new D (`device_key`). Settings `KdfParams::check` refuses are refused before any work; there is no
+    /// length rule, as for v1, so every passphrase that opens a v1 state can seal its v2 replacement. `kdf` should be
+    /// `KdfParams::DEFAULT`.
+    pub fn seal_device(&mut self, passphrase: &str, kdf: KdfParams) -> Result<DeviceSeal> {
+        kdf.check()?;
+        let salt: [u8; 16] = random();
+        let key = device_key_v2(passphrase, kdf, &salt)?;
+        let account = self.account_id();
+        let st = DeviceState { keyring: self.keyring.clone(), device: self.device.clone(), secret_key: Some(self.secret_key.clone()) };
+        let plain = Zeroizing::new(serde_json::to_vec(&st)?);
+        let ct = seal(&key.0, &device_aad(&account), &plain);
+        self.device_key = Some(key);
+        Ok(DeviceSeal { v: 2, account, kdf, salt: hex::encode(salt), ct: hex::encode(ct) })
+    }
+
+    /// Opens device seal v2 with the passphrase. The settings and the salt are checked before any work (they come from
+    /// storage).
+    pub fn unlock_v2(seal: &DeviceSeal, passphrase: &str) -> Result<Drive> {
+        if seal.v != 2 {
+            return err("unknown device seal format");
+        }
+        seal.kdf.check()?;
+        let salt: [u8; 16] = hex::decode(&seal.salt).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| Error("bad salt".into()))?;
+        let key = device_key_v2(passphrase, seal.kdf, &salt)?;
+        Drive::open_device(seal, key, WRONG_DEVICE_PASS)
+    }
+
+    /// Opens device seal v2 with D instead of the passphrase (a remembered sign-in).
+    pub fn resume(seal: &DeviceSeal, key: DeviceKey) -> Result<Drive> {
+        if seal.v != 2 {
+            return err("unknown device seal format");
+        }
+        Drive::open_device(seal, key, "the remembered sign-in does not open this device's keys")
+    }
+
+    fn open_device(seal: &DeviceSeal, key: DeviceKey, wrong: &str) -> Result<Drive> {
+        let ct = hex::decode(&seal.ct).map_err(|_| Error("bad ciphertext".into()))?;
+        let plain = Zeroizing::new(open(&key.0, &device_aad(&seal.account), &ct).map_err(|_| Error(wrong.into()))?);
+        // Fixed messages: a serde error could quote part of the plaintext.
+        let st: DeviceState = serde_json::from_slice(&plain).map_err(|_| Error("unreadable device keys".into()))?;
+        let Some(sk) = st.secret_key else { return err("the device keys have no Secret Key") };
+        if st.keyring.account_id() != seal.account {
+            return err("the device keys belong to another account");
+        }
+        let mut d = Drive::from_parts(st.keyring, st.device, sk);
+        d.device_key = Some(key);
+        Ok(d)
+    }
+
+    /// D, once this drive was opened or sealed with device seal v2 (the web app wraps it for a remembered sign-in).
+    pub fn device_key(&self) -> Option<&DeviceKey> {
+        self.device_key.as_ref()
     }
 
     pub fn sign(&self, method: &str, path: &str, body: &[u8], time: u64) -> RequestAuth {
@@ -855,6 +959,123 @@ mod tests {
         assert!(!a.device_labels().contains_key(&b.device_pub()));
         a.set_device_label("").unwrap();
         assert!(a.device_labels().is_empty());
+    }
+
+    // ---- device seal v2 ----
+
+    #[test]
+    fn device_seal_v2_round_trip() {
+        let mut d = drive();
+        assert!(d.device_key().is_none(), "no D before a v2 seal");
+        let seal = d.seal_device("  local pass phrase \n", KdfParams::FAST).unwrap();
+        assert_eq!((seal.v, seal.account.as_str(), seal.kdf), (2, d.account_id().as_str(), KdfParams::FAST));
+        assert_eq!(hex::decode(&seal.salt).unwrap().len(), 16);
+        let k = d.device_key().unwrap().clone();
+        // The passphrase alone opens it (v1's rule: trimmed), with the same keys and Secret Key, and gives the same D.
+        let a = Drive::unlock_v2(&seal, "local pass phrase").unwrap();
+        assert!(a.keyring.same_secrets(&d.keyring));
+        assert_eq!((a.device.sign_seed, a.device.box_secret), (d.device.sign_seed, d.device.box_secret));
+        assert_eq!((a.device_pub(), a.secret_key_display(), a.recovery_token()), (d.device_pub(), d.secret_key_display(), d.recovery_token()));
+        assert_eq!(a.device_key().unwrap().0, k.0);
+        // D alone opens it too: a remembered sign-in.
+        let mut r = Drive::resume(&seal, k.clone()).unwrap();
+        assert!(r.keyring.same_secrets(&d.keyring));
+        assert_eq!((r.device_pub(), r.secret_key_display()), (d.device_pub(), d.secret_key_display()));
+        assert_eq!(r.device_key().unwrap().0, k.0);
+        // It survives storage as JSON, and nothing secret can be read in it.
+        let json = serde_json::to_string(&seal).unwrap();
+        assert!(Drive::unlock_v2(&serde_json::from_str(&json).unwrap(), "local pass phrase").is_ok());
+        for needle in [d.secret_key_display(), d.secret_key_display().replace('-', ""), hex::encode(d.secret_key.0), hex::encode(d.keyring.drive_key), hex::encode(d.device.sign_seed), hex::encode(k.0)] {
+            assert!(!json.to_lowercase().contains(&needle.to_lowercase()), "a secret is readable in the seal");
+        }
+        // The resumed drive reads what this device writes.
+        let f = d.mkdir(None, "Kept").unwrap();
+        r.apply_update(&d.prepare_update().unwrap().unwrap()).unwrap();
+        assert_eq!(r.get(&f).unwrap().name, "Kept");
+        // Sealing again (a passphrase change) makes a new salt and a new D; the old D does not open the new seal.
+        let seal2 = d.seal_device("another pass phrase", KdfParams::FAST).unwrap();
+        assert_ne!(seal2.salt, seal.salt);
+        assert_ne!(d.device_key().unwrap().0, k.0);
+        assert!(Drive::resume(&seal2, k.clone()).is_err());
+        assert!(Drive::unlock_v2(&seal2, "local pass phrase").is_err());
+        assert!(Drive::unlock_v2(&seal2, "another pass phrase").is_ok());
+        // A device key taken from the page is zeroed there, also when it has the wrong length.
+        let mut page = k.0;
+        assert_eq!(DeviceKey::take(&mut page).unwrap().0, k.0);
+        assert_eq!(page, [0; 32]);
+        let mut short = [7u8; 31];
+        assert!(DeviceKey::take(&mut short).is_err());
+        assert_eq!(short, [0; 31]);
+    }
+
+    #[test]
+    fn v2_refuses_wrong_passphrase_and_tampering() {
+        let mut d = drive();
+        let sd = d.seal_device("local pass phrase", KdfParams::FAST).unwrap();
+        let k = d.device_key().unwrap().clone();
+        let msg = |r: Result<Drive>| r.err().map(|e| e.0).unwrap_or_default();
+        assert_eq!(msg(Drive::unlock_v2(&sd, "local pass phrasf")), "wrong passphrase");
+        assert_eq!(msg(Drive::unlock_v2(&sd, "")), "wrong passphrase");
+        assert!(Drive::resume(&sd, DeviceKey([9; 32])).is_err());
+        // Any changed byte of the ciphertext, or of the salt, is refused.
+        let ct = hex::decode(&sd.ct).unwrap();
+        for i in (0..ct.len()).step_by(7).chain([ct.len() - 1]) {
+            let mut bad = ct.clone();
+            bad[i] ^= 1;
+            let t = DeviceSeal { ct: hex::encode(bad), ..sd.clone() };
+            assert!(Drive::resume(&t, k.clone()).is_err(), "flip at {i}");
+        }
+        let mut salt = hex::decode(&sd.salt).unwrap();
+        salt[0] ^= 1;
+        assert_eq!(msg(Drive::unlock_v2(&DeviceSeal { salt: hex::encode(salt), ..sd.clone() }, "local pass phrase")), "wrong passphrase");
+        // The account is bound: the same ciphertext under another account's name does not open.
+        let other = DeviceSeal { account: drive().account_id(), ..sd.clone() };
+        assert!(Drive::unlock_v2(&other, "local pass phrase").is_err());
+        assert!(Drive::resume(&other, k.clone()).is_err());
+        // Other formats, a short or missing salt, cut or non-hex ciphertext.
+        for t in [
+            DeviceSeal { v: 1, ..sd.clone() },
+            DeviceSeal { v: 3, ..sd.clone() },
+            DeviceSeal { salt: sd.salt[..30].into(), ..sd.clone() },
+            DeviceSeal { salt: String::new(), ..sd.clone() },
+            DeviceSeal { ct: sd.ct[..40].into(), ..sd.clone() },
+            DeviceSeal { ct: "zz".into(), ..sd.clone() },
+        ] {
+            assert!(Drive::unlock_v2(&t, "local pass phrase").is_err());
+        }
+        assert!(Drive::resume(&DeviceSeal { v: 1, ..sd.clone() }, k.clone()).is_err());
+        // A state sealed under the right key and account name but holding another account's keys is refused, and so is
+        // one without a Secret Key (a v1 state put under a v2 sd).
+        let stranger = drive();
+        for st in [
+            DeviceState { keyring: stranger.keyring.clone(), device: stranger.device.clone(), secret_key: Some(stranger.secret_key.clone()) },
+            DeviceState { keyring: d.keyring.clone(), device: d.device.clone(), secret_key: None },
+        ] {
+            let ct = seal(&k.0, &device_aad(&sd.account), &serde_json::to_vec(&st).unwrap());
+            assert!(Drive::resume(&DeviceSeal { ct: hex::encode(ct), ..sd.clone() }, k.clone()).is_err());
+        }
+        // No error carries the passphrase or a key.
+        for e in [msg(Drive::unlock_v2(&sd, "local pass phrasf")), msg(Drive::resume(&sd, DeviceKey([9; 32])))] {
+            assert!(!e.contains("pass phras") && !e.contains(&hex::encode(k.0)) && !e.contains(&d.secret_key_display()), "{e}");
+        }
+    }
+
+    #[test]
+    fn v2_kdf_clamped() {
+        let mut d = drive();
+        let seal = d.seal_device("local pass phrase", KdfParams::FAST).unwrap();
+        // Settings read from storage are refused before any work (a hostile value must not exhaust memory or time),
+        // and a seal is never made that the open side would refuse.
+        for kdf in [KdfParams { m_kib: 4 * 1024 * 1024, ..seal.kdf }, KdfParams { m_kib: 7, ..seal.kdf }, KdfParams { t: 11, ..seal.kdf }, KdfParams { t: 0, ..seal.kdf }, KdfParams { p: 5, ..seal.kdf }, KdfParams { p: 0, ..seal.kdf }] {
+            let hostile = DeviceSeal { kdf, ..seal.clone() };
+            assert!(Drive::unlock_v2(&hostile, "local pass phrase").err().unwrap().0.contains("out of range"));
+            assert!(d.seal_device("local pass phrase", kdf).unwrap_err().0.contains("out of range"));
+        }
+        // The key derivation settings are part of the key: a seal opened with other settings fails.
+        let changed = DeviceSeal { kdf: KdfParams { t: 2, ..seal.kdf }, ..seal.clone() };
+        assert_eq!(Drive::unlock_v2(&changed, "local pass phrase").err().unwrap().0, "wrong passphrase");
+        // The web app seals with the default settings, which are in range.
+        assert!(KdfParams::DEFAULT.check().is_ok());
     }
 
     #[test]

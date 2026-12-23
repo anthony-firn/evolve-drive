@@ -5,7 +5,7 @@
 
 use evolve_drive_core::crypto::blake3_hex;
 use evolve_drive_core::keys::{legacy_passphrase, open_with_passphrase, seal_with_passphrase, verify_cert, DeviceKeys, Keyring, SecretKey};
-use evolve_drive_core::{Drive, KdfParams, KeyringUpdate, Registration, Sealed};
+use evolve_drive_core::{DeviceKey, Drive, KdfParams, KeyringUpdate, Registration, Sealed};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use std::marker::PhantomData;
@@ -274,6 +274,46 @@ fn keyrings_sealed_before_this_change_still_open() {
 }
 
 #[test]
+fn v1_to_v2_migration_keeps_keys() {
+    // The device state an earlier web app stored (v1: opened with the local passphrase plus the Secret Key, which it kept
+    // in plain text beside it), migrated as the page does at the next unlock: open v1, seal v2, store, read it back and
+    // open it with the passphrase alone.
+    let f: serde_json::Value = serde_json::from_str(MADE_BY_6EDCECB).unwrap();
+    let s = |p: &str| f.pointer(p).unwrap().as_str().unwrap().to_string();
+    let reg: Registration = serde_json::from_value(f["registration"].clone()).unwrap();
+    let state: Sealed = serde_json::from_value(f["device_state"].clone()).unwrap();
+    let (local, sk) = (s("/local_passphrase"), s("/secret_key"));
+    let mut old = Drive::unlock(&state, &local, &sk).unwrap();
+    let json = serde_json::to_string(&old.seal_device(&local, KdfParams::FAST).unwrap()).unwrap();
+    let n = Drive::unlock_v2(&serde_json::from_str(&json).unwrap(), &local).unwrap();
+    // The same account, device keys, Secret Key and drive key: the node and the Emergency Kit see no change.
+    assert_eq!((n.account_id(), n.device_pub()), (reg.account_id.clone(), s("/device_pub")));
+    assert_eq!((n.secret_key_display(), n.recovery_token()), (sk.clone(), old.recovery_token()));
+    let k = n.read_key();
+    assert_eq!(hex::encode(k.sign_seed), s("/keyring/sign_seed"));
+    assert_eq!(hex::encode(k.box_secret), s("/keyring/box_secret"));
+    assert_eq!(hex::encode(k.drive_key), s("/keyring/drive_key"));
+    assert_eq!(n.device_key().unwrap().0, old.device_key().unwrap().0);
+    // The device signs exactly as before (Ed25519 signatures are deterministic), so the node knows it.
+    assert_eq!(n.sign("PUT", "/v1/accounts/x/updates", b"body", 7).sig, old.sign("PUT", "/v1/accounts/x/updates", b"body", 7).sig);
+    let (r, _, _) = Drive::recover(&reg.account_id, &reg.sealed_keyring, &s("/passphrase"), &n.secret_key_display()).unwrap();
+    assert_eq!(hex::encode(r.read_key().drive_key), s("/keyring/drive_key"));
+    // The Secret Key is inside the seal and cannot be read there in any form.
+    for needle in [sk.clone(), sk.replace('-', ""), sk.to_lowercase(), hex::encode(SecretKey::parse(&sk).unwrap().0)] {
+        assert!(!json.contains(&needle), "the Secret Key is readable in the v2 seal");
+    }
+    assert!(Drive::unlock_v2(&serde_json::from_str(&json).unwrap(), "not the local passphrase").is_err());
+    // The v1 copy still opens (kept for one release), and v1 states, old and new, carry no Secret Key.
+    assert!(Drive::unlock(&state, &local, &sk).is_ok());
+    let fields = |st: &Sealed| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_slice(&open_with_passphrase(&local, &SecretKey::parse(&sk).unwrap(), "evolve-drive/v1/device-state", st).unwrap()).unwrap();
+        v.as_object().unwrap().keys().cloned().collect()
+    };
+    assert_eq!(fields(&state), ["device", "keyring"]);
+    assert_eq!(fields(&n.seal_state(&local, KdfParams::FAST).unwrap()), ["device", "keyring"]);
+}
+
+#[test]
 fn change_passphrase_reseals_the_same_keys_and_bumps_the_version() {
     let display = vector("D2 drive display n0");
     let (d, reg) = Drive::create_derived_account(PASS, KdfParams::FAST, d1_key(), &d4_seed()).unwrap();
@@ -456,10 +496,12 @@ fn secret_holders_have_no_debug_output_and_are_wiped_on_drop() {
     assert!(!implements_debug!(SecretKey));
     assert!(!implements_debug!(DeviceKeys));
     assert!(!implements_debug!(Drive));
+    assert!(!implements_debug!(DeviceKey));
     // The probe does see Debug where it exists.
     assert!(implements_debug!(KeyringUpdate));
     assert!(implements_debug!(Sealed));
     zeroized_on_drop::<Keyring>();
     zeroized_on_drop::<SecretKey>();
     zeroized_on_drop::<DeviceKeys>();
+    zeroized_on_drop::<DeviceKey>();
 }
