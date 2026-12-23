@@ -37,7 +37,8 @@ export function ago(secs, now = Date.now() / 1000) {
  * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename(), labs, remember }.
  * `rename(label)` asks for and stores this device's own label. `labs`: { on(), set(on) } for the "Change passphrase"
  * test feature, kept on this device only. `remember`: { set(on), apply(settings) } for the "stay signed in" test feature.
- * `codes`: { on(), set(on), section(), letIn(device, name) } for the "authenticator codes" test feature.
+ * `codes`: { on(), set(on), section(others), letIn(device, name) } for the "authenticator codes" test feature (`others`:
+ * the other devices' names).
  */
 export async function devicesScreen(api) {
   const { h, show, say } = api;
@@ -72,7 +73,7 @@ export async function devicesScreen(api) {
         h('td', { class: 'dev-actions' }, actions));
     });
     const signIn = api.remember && rememberOn() ? await signInSection(api) : '';
-    const codes = api.codes && api.codes.on() ? await api.codes.section() : '';
+    const codes = api.codes && api.codes.on() ? await api.codes.section(list.filter((d) => d.device !== me).map((d) => deviceName(d.device, labels))) : '';
     show(h('section', {},
       h('h2', {}, 'Devices'),
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),

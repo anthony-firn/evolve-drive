@@ -4,7 +4,7 @@
 import { openSheet, fileName } from './sheet.js';
 import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask, closeMenu } from './menu.js';
 import { LocalStore } from './localstore.js';
-import { devicesScreen, signInSection } from './devices.js';
+import { devicesScreen, signInSection, deviceName } from './devices.js';
 import * as auth from './auth.js';
 import * as codes from './codes.js';
 import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor, totpKeyFor, totpSetup } from './pkg/evolve_drive_wasm.js';
@@ -13,7 +13,7 @@ const CHUNK = 256 * 1024;
 const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
 // device: this device's keys, device seal v2. secret and state: what earlier versions kept (the device state v1 with the
 // Secret Key in plain text beside it); read only to move a device to v2, see openDevice.
-const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS, endSession: 'evd.endSession' };
+const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS, endSession: 'evd.endSession', labsCodes: codes.LABS, endToken: 'evd.endToken' };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 
@@ -271,6 +271,7 @@ async function opened(withPassphrase, t = 0) {
   openedAt = t || Date.now();
   if (mode === 'local') local = await LocalStore.open(engine.accountId());
   await endSessionLeft();
+  if (endToken() || (mode !== 'local' && codes.labsOn())) registerOut(); // a new logout token at each unlock (not waited for; 409 when codes are off)
   await restorePending();
   if (auth.labsOn()) {
     const e = await rememberMode();
@@ -343,28 +344,69 @@ async function lockNow(here, why = '') {
 }
 const idleLock = () => guarded(() => lockNow(true, 'Locked after a time without use.'));
 // Log out, from the drive or the lock screen. With codes (Labs) the node is told too, so it asks this device for a code
-// next time; a Log out it cannot hear now (no node, or Drive locked) is sent first at the next unlock.
+// next time: signed from the drive, with the logout token from the lock screen (registerOut). A Log out it does not hear
+// now is sent first at the next unlock.
 const showLogOut = () => auth.labsOn() || (mode !== 'local' && codes.labsOn());
 async function logOut() {
   let told = '';
   if (mode !== 'local' && codes.labsOn()) {
     localStorage.setItem(LS.endSession, engine ? engine.accountId() : 'next');
-    told = engine ? await endSessionLeft() : 'kept';
+    told = engine ? await endSessionLeft() : await endWithToken();
   }
   if (engine) await lockNow(true); else await auth.lockAll().catch(() => {});
   await auth.wipe();
   say([auth.labsOn() ? 'Logged out. This browser no longer keeps you signed in.' : 'Logged out.',
     told === 'ended' ? 'Your node will ask this device for a code next time.' : told === 'kept' ? 'Your node will ask this device for a code after the next unlock.' : ''].join(' ').trim());
 }
-/** Sends a Log out the node has not heard yet. 'ended', 'kept' (no answer: sent at the next unlock), 'none' (the node has no codes) or ''. */
+/** Sends a Log out the node has not heard yet. 'ended', 'kept' (not heard: sent at the next unlock), 'none' (the node has no codes) or ''. */
 async function endSessionLeft() {
   const left = localStorage.getItem(LS.endSession);
   if (!left || mode === 'local' || (left !== 'next' && left !== engine.accountId())) return '';
+  return endCall(`/v2/accounts/${engine.accountId()}/sessions/end`, {}, true);
+}
+/**
+ * Log out on the lock screen. The keys are closed there, so nothing can be signed; the page instead sends the logout
+ * token this device registered at unlock, which the node takes for one thing only: ending this device's session (its
+ * mark). Chosen over asking for the passphrase: Log out must work for someone who does not have it, and the token can
+ * do nothing a click on Log out at this device could not.
+ */
+async function endWithToken() {
+  const t = endToken();
+  if (!t) return 'kept';
+  return endCall(`/v2/accounts/${t.account}/sessions/end`, { device: t.device, token: t.token }, false);
+}
+/**
+ * One Log out call. 'ended'; 'none' (404 or 405: a node without --totp); otherwise 'kept': no answer, 408, 429, a 5xx,
+ * or any other refusal (such as a token the node no longer holds), so evd.endSession stays and the next unlock sends it
+ * signed. Only 'ended' and 'none' clear it, and the logout token with it.
+ */
+async function endCall(path, body, signed) {
   let r = 'ended';
-  try { await nodeCallOnce('POST', `/v2/accounts/${engine.accountId()}/sessions/end`, {}); }
-  catch (e) { if (!e.status || e.status >= 500) return 'kept'; r = 'none'; } // 404: a node without --totp
+  try { await nodeCallOnce('POST', path, body, { signed }); }
+  catch (e) { if (!e || (e.status !== 404 && e.status !== 405)) return 'kept'; r = 'none'; }
   localStorage.removeItem(LS.endSession);
+  localStorage.removeItem(LS.endToken);
   return r;
+}
+/**
+ * The logout token: { account, device, token }. Registered with the node (signed) at each unlock while codes are on,
+ * and after a code; the node keeps only its BLAKE3 hash, in this device's mark. It is kept here in plain localStorage on
+ * purpose: it can only end this device's session on the node, nothing else (no read, no write, no other device), which
+ * anyone at this device can do with Log out anyway; it opens nothing and is not a secret in that sense.
+ */
+function endToken() {
+  try {
+    const t = JSON.parse(localStorage.getItem(LS.endToken));
+    return t && typeof t.token === 'string' && typeof t.device === 'string' && typeof t.account === 'string' ? t : null;
+  } catch { return null; }
+}
+async function registerOut() {
+  if (mode === 'local' || !engine) return;
+  const ep = epoch, account = engine.accountId(), device = engine.devicePub();
+  const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+  try { await nodeCallOnce('PUT', `/v2/accounts/${account}/sessions/token`, { token }); }
+  catch (e) { if (e && (e.status === 409 || e.status === 404)) localStorage.removeItem(LS.endToken); return; } // codes off, or no --totp
+  if (ep === epoch) localStorage.setItem(LS.endToken, JSON.stringify({ account, device, token }));
 }
 // Remove this device in another tab: believed only once this device's keys are really gone. The message can arrive
 // before this tab sees them go, so their removal is heard too.
@@ -585,7 +627,7 @@ function recoverScreen() {
           if (!codeNeeded(e)) throw e;
           say('');
           const r = await kitCode(acc, token, secret);
-          if (!r) throw new Error('Your node asks for a code from your authenticator app before it lets a new device in.');
+          if (!r) { kitHeld = null; throw new Error('Your node asks for a code from your authenticator app before it lets a new device in.'); }
           held.grant = r.grant; held.code = r;
           return nodeCall(method, path, body, { signed: false, headers: kitHeaders() });
         }
@@ -599,11 +641,11 @@ function recoverScreen() {
       saveDevice(pass);
       say('');
       await driveScreen();
-      if (held.code) afterCode(held.code);
-    }) }, 'Sign in'), h('button', { onclick: nodeScreen }, 'Back'))));
+      if (held.code) { afterCode(held.code); registerOut(); }
+    }) }, 'Sign in'), h('button', { id: 'btn-recover-back', onclick: () => { kitHeld = null; nodeScreen(); } }, 'Back'))));
 }
 
-// The Emergency Kit sign-in in progress: { at (node, account, token), sealed keyring, grant, code reply }.
+// The Emergency Kit sign-in in progress: { at (node, account, token), sealed keyring, grant, code reply }. Back drops it.
 let kitHeld = null;
 /** The code prompt of an Emergency Kit sign-in: resolves to the node's reply (with the grant), or null for Back. */
 function kitCode(acc, token, secret) {
@@ -612,26 +654,120 @@ function kitCode(acc, token, secret) {
 }
 
 // ---- authenticator codes (Labs; web/codes.js, docs/DESIGN.md "Signing in") ----
+// One code prompt per browser. Tabs share this device's keys and its mark on the node, so they tell each other
+// (BroadcastChannel) when one asks for a code and when the node took it: a tab that meets "code required" while another
+// asks waits for that answer, and a prompt already open closes once another tab's code was taken (its calls are then
+// made again). Two tabs that start asking at once: the earlier keeps its prompt, the other closes its own and waits. A
+// code typed in two tabs at once is taken once; the other tab sees the refusal right after the take and goes on.
+const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel('evd-codes') : null;
+let askedElsewhere = 0; // when another tab last said it asks (0: none now)
+let takenElsewhere = 0; // when another tab's code was last taken
+let asking = null; // this tab's prompt: { at, id, yielded, close }
+const tabWaiters = new Set(); // called with true (taken) or false (closed) at another tab's answer
+if (tabs) tabs.onmessage = (ev) => {
+  const m = ev.data || {};
+  if (!engine || mode === 'local' || m.account !== engine.accountId()) return;
+  if (m.t === 'asking') {
+    askedElsewhere = Date.now();
+    if (!asking || asking.yielded) return;
+    if (m.at < asking.at || (m.at === asking.at && m.id < asking.id)) {
+      asking.yielded = true;
+      tellTabs('closed');
+      if (asking.close) asking.close();
+    } else tellTabs('asking', { at: asking.at, id: asking.id }); // a tab opened since did not hear this one ask
+    return;
+  }
+  askedElsewhere = 0;
+  if (m.t === 'taken') takenElsewhere = Date.now();
+  for (const w of [...tabWaiters]) w(m.t === 'taken');
+};
+const tellTabs = (t, more = {}) => { if (tabs && engine) tabs.postMessage({ t, account: engine.accountId(), ...more }); };
+addEventListener('pagehide', () => { if (asking && !asking.yielded) tellTabs('closed'); });
+/** Resolves true when another tab's code is taken, false when its prompt closed or after 10 minutes; rejects on a lock. */
+function otherTab() {
+  return new Promise((resolve, reject) => {
+    const sig = aborter.signal;
+    const end = () => { tabWaiters.delete(done); clearTimeout(timer); sig.removeEventListener('abort', locked); };
+    const done = (taken) => { end(); resolve(taken); };
+    const locked = () => { end(); reject(new Error('Locked.')); };
+    const timer = setTimeout(() => done(false), 600000);
+    tabWaiters.add(done);
+    sig.addEventListener('abort', locked, { once: true });
+  });
+}
+
 let codeAsk = null; // the code prompt open now: every call that meets "code required" waits for this one
 function codeRequired() {
-  codeAsk = codeAsk || promptCode().finally(() => { codeAsk = null; });
+  codeAsk = codeAsk || askOnce().finally(() => { codeAsk = null; });
   return codeAsk;
+}
+async function askOnce() {
+  for (;;) {
+    if (askedElsewhere && Date.now() - askedElsewhere < 600000) {
+      say('Type the code in the other Drive tab that asks for it.');
+      const taken = await otherTab();
+      say('');
+      if (taken) return;
+    }
+    if (await promptCode() !== 'yielded') return;
+  }
 }
 const totpPath = () => `/v2/accounts/${engine.accountId()}/totp`;
 const verify = (body) => nodeCallOnce('POST', `${totpPath()}/verify`, { key: engine.totpKey(), ...body });
+const ASKS = 'Your node asks this device for the code from your authenticator app before it syncs.';
+/** The intro of the code prompt: which device turned codes on and when, if the node says (and it does to this device only). */
+async function promptIntro() {
+  try {
+    const s = await nodeCallOnce('GET', totpPath());
+    if (!s || s.marked !== false || typeof s.by !== 'string') return ASKS;
+    let labels = {};
+    try { labels = JSON.parse(engine.deviceLabels()); } catch { /* names not here yet */ }
+    const name = s.by === engine.devicePub() ? 'this device' : deviceName(s.by, labels);
+    return `${codes.turnedOn(s, name)} ${ASKS}`.trim();
+  } catch { return ASKS; }
+}
+/** This tab's code prompt. Resolves once the node took a code (here or in another tab), or 'yielded' when another tab that
+ * started asking first keeps the prompt; rejects (and locks, for Lock) otherwise. */
 async function promptCode() {
-  const ep = epoch;
-  const r = await codes.askCode(h, { title: 'Enter the 6-digit code', intro: 'Your node asks this device for the code from your authenticator app before it syncs.', remember: true, cancel: 'Lock', signal: aborter.signal,
-    submit: (code, remember) => verify({ code, remember }) });
-  if (!r) {
-    if (ep === epoch) { if (auth.labsOn()) await lockNow(true); else { dropKeys(); unlockScreen(); } }
-    throw new Error('Locked.');
-  }
-  afterCode(r);
+  const ep = epoch, opened = Date.now();
+  const me = { at: opened, id: Math.random(), yielded: false, close: null };
+  asking = me;
+  tellTabs('asking', { at: me.at, id: me.id });
+  try {
+    const intro = await promptIntro();
+    if (ep !== epoch) throw new Error('Locked.');
+    if (me.yielded) return 'yielded';
+    let unhook = () => {};
+    let r = null;
+    try {
+      r = await codes.askCode(h, { title: 'Enter the 6-digit code', intro, remember: true, cancel: 'Lock', signal: aborter.signal,
+        cancelNote: 'Lock closes Drive on this device until you type a code. Your files stay on your node.',
+        elsewhere: (close) => { me.close = close; const w = (taken) => { if (taken) close(); }; tabWaiters.add(w); unhook = () => tabWaiters.delete(w); },
+        submit: async (code, remember) => {
+          try { return await verify({ code, remember }); }
+          catch (e) {
+            // the same code was just taken in another tab (the node takes each code once): this device is in
+            if (e && e.status === 403 && takenElsewhere >= opened) return { elsewhere: true };
+            throw e;
+          }
+        } });
+    } catch (e) { tellTabs('closed'); throw e; } finally { unhook(); }
+    if (me.yielded) return 'yielded';
+    if (!r) {
+      tellTabs('closed');
+      if (ep === epoch) { if (auth.labsOn()) await lockNow(true); else { dropKeys(); unlockScreen(); } }
+      throw new Error('Locked.');
+    }
+    if (r.elsewhere) return;
+    askedElsewhere = 0;
+    tellTabs('taken');
+    afterCode(r);
+    registerOut();
+  } finally { if (asking === me) asking = null; }
 }
 /** After a code was taken: wrong codes typed since the last right one, and a used recovery code's next step. */
 function afterCode(r) {
-  if (r.failed) say(codes.failedNote(r.failed), true);
+  if (r.failed || r.elsewhere) say(codes.failedNote(r.failed, r.elsewhere), true);
   if (!r.recovery) return;
   const text = `Recovery code used, ${r.codes_left ? r.codes_left : 'none'} left. Set up your new phone now.`;
   codes.notice(h, text, [{ id: 'btn-phone-later', label: 'Later' }, { id: 'btn-phone-now', label: 'Set up my new phone', primary: true }])
@@ -647,26 +783,28 @@ async function ensureFresh(force = false) {
   const r = await codes.askCode(h, { title: 'Enter the 6-digit code', intro: 'To change your codes, type the code your authenticator app shows now, or a recovery code.', signal: aborter.signal,
     submit: (code) => verify({ code, remember: s.remembered !== false }) });
   if (!r) throw new Error('Nothing was changed.');
-  if (r.failed) say(codes.failedNote(r.failed), true);
+  if (r.failed || r.elsewhere) say(codes.failedNote(r.failed, r.elsewhere), true);
 }
 async function withFresh(fn) {
   try { return await fn(); } catch (e) { if (!codeNeeded(e)) throw e; }
   await ensureFresh(true);
   return fn();
 }
+let otherNames = []; // the other devices' names, as the Devices screen last listed them (for "each will ask once")
 async function enrolCodes(replacing) {
   if (replacing) await ensureFresh();
   const host = new URL(node).host;
   clearInterval(pollTimer);
-  codes.enrolScreen({ h, show, say, guarded, host, replacing, setup: totpSetup(host),
+  codes.enrolScreen({ h, show, say, guarded, host, replacing, setup: totpSetup(host), others: otherNames,
     send: (b) => withFresh(() => nodeCall('PUT', totpPath(), { key: engine.totpKey(), ...b }, { noCode: true })),
-    done: (msg) => showDevices().then(() => { if (msg) say(msg); }) });
+    done: (msg) => { if (msg) registerOut(); return showDevices().then(() => { if (msg) say(msg); }); } });
 }
 const codesApi = () => ({
   on: codes.labsOn, set: codes.setLabs,
-  section: async () => {
+  section: async (others = []) => {
+    otherNames = others;
     const info = await probeNode(node);
-    return codes.codesSection({ h, checks: !!(info && Array.isArray(info.auth) && info.auth.includes('totp-1')),
+    return codes.codesSection({ h, checks: !!(info && Array.isArray(info.auth) && info.auth.includes('totp-1')), others,
       status: () => nodeCall('GET', totpPath()),
       enrol: (replacing) => guarded(() => enrolCodes(replacing)),
       setAsk: (ask) => guarded(async () => {

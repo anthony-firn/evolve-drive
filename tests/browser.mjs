@@ -816,63 +816,128 @@ try {
     assert.deepEqual(readdirSync(join(tmp, 'node-codes', 'accounts', cAccount)).sort(), ['account.json', 'blobs', 'devices', 'seen', 'updates'], 'the node stores nothing for codes until they are turned on');
     console.log('browser test: codes flag_off_unchanged ok (node with --totp, switch off: no Log out, no codes section, no new storage; Kit sign-in asks no code)');
 
-    // ---- enrol: turn codes on, with the code computed from the secret the page shows ----
+    // ---- enrol: QR, then the recovery codes, then a code computed from the secret the page shows (only then the PUT) ----
     await P.eval(`document.getElementById('labs-codes').click()`);
     await P.waitFor('document.getElementById("btn-codes-on")', 'Turn on codes');
     assert.match(await P.text('#codes'), /6-digit code from an authenticator app/);
     assert.match(await P.text('#codes'), /do not stop someone using a device that is already signed in/);
+    assert.match(await P.text('#codes-who-asks'), /^Each of your other devices will ask for a code once before it syncs again: Device [0-9A-F-]+\. An AI assistant gets its code with "evolve-drive-mcp code"/, 'said before turning on: which devices will ask');
     await P.click('#btn-codes-on');
-    await P.waitFor('document.getElementById("codes-secret") && document.querySelector("svg.qr path")', 'the setup screen with a QR code');
+    await P.waitFor('document.getElementById("codes-secret") && document.querySelector("svg.qr path")', 'step 1: the QR code');
+    assert.equal(await P.text('#codes-step'), 'Step 1 of 3: add Drive to your authenticator app');
+    assert.match(await P.text('#codes-enrol'), /for example Google Authenticator, Microsoft Authenticator or 2FAS/);
     const oldPhone = await P.text('#codes-secret');
     assert.match(oldPhone, /^([A-Z2-7]{4} ){12}[A-Z2-7]{4}$/, '52 base32 characters (32 bytes) in groups of four');
     assert.ok((await P.eval('document.querySelector("svg.qr path").getAttribute("d").length')) > 1000, 'a drawn QR code');
-    await shot(P, 'codes-enrol.png');
-    await P.fill('#codes-first', wrongFor(oldPhone)); await P.click('#btn-codes-check');
-    await P.waitFor('document.getElementById("codes-error").textContent.includes("did not work")', 'a wrong first code is refused');
-    await P.fill('#codes-first', await codeFor(oldPhone)); await P.click('#btn-codes-check');
-    await P.waitFor('document.querySelectorAll("#codes-recovery li").length === 10', 'the recovery codes');
+    await shot(P, 'codes-enrol-1-qr.png');
+    await P.click('#btn-codes-next');
+    await P.waitFor('document.querySelectorAll("#codes-recovery li").length === 10', 'step 2: the recovery codes, before any code');
+    assert.equal(await P.text('#codes-step'), 'Step 2 of 3: save your recovery codes');
     const recovery = await P.eval('[...document.querySelectorAll("#codes-recovery code")].map((c) => c.textContent)');
     assert.ok(recovery.every((c) => /^[A-Z2-7]{5}(-[A-Z2-7]{5}){4}-[A-Z2-7]$/.test(c)) && new Set(recovery).size === 10, 'ten recovery codes written like the Secret Key');
-    await shot(P, 'codes-recovery-codes.png');
+    const apart = 'Keep them apart from your Emergency Kit (a password manager, or a printout kept elsewhere). Someone with both can get in without your phone.';
+    assert.ok((await P.text('#codes-recovery-screen')).includes(apart), 'kept apart from the Kit');
+    await P.click('#codes-download');
+    const saved = join(downloads, 'P', 'evolve-drive-recovery-codes.txt');
+    for (const t0 = Date.now(); !existsSync(saved) || !readFileSync(saved, 'utf8').endsWith('\n');) { if (Date.now() - t0 > 20000) throw new Error('the recovery codes were not downloaded'); await sleepC(150); }
+    const file = readFileSync(saved, 'utf8');
+    assert.ok(file.includes(apart) && !/with your Emergency Kit/.test(file) && recovery.every((c) => file.includes(c)), 'the download says the same');
+    // each code on one line, inside its box, none over another, and the page does not scroll sideways
+    const oneLine = `(() => { const box = document.querySelector('#codes-recovery-screen .kit').getBoundingClientRect();
+      const cs = [...document.querySelectorAll('#codes-recovery code')], rs = cs.map((c) => c.getBoundingClientRect());
+      return cs.every((c) => c.getClientRects().length === 1) && rs.every((r) => r.left >= box.left && r.right <= box.right)
+        && rs.every((r, i) => i === 0 || r.top >= rs[i - 1].bottom - 1) && document.documentElement.scrollWidth <= document.documentElement.clientWidth; })()`;
+    assert.ok(await P.eval(oneLine), 'no recovery code wraps or spills over');
+    await P.view(360, 900);
+    assert.ok(await P.eval(oneLine), 'no recovery code wraps or spills over on a narrow screen');
+    await shot(P, 'codes-enrol-2-recovery-narrow.png');
+    await P.view(1000, 1000);
+    assert.ok(!existsSync(join(tmp, 'node-codes', 'accounts', cAccount, 'totp.json')), 'nothing sent before the recovery codes are saved and a code typed');
+    await shot(P, 'codes-enrol-2-recovery.png');
     await P.click('#btn-codes-saved');
     await statusHasC(P, 'Tick the box', 'the recovery codes must be saved first');
     await P.click('#codes-saved'); await P.click('#btn-codes-saved');
+    await P.waitFor('document.getElementById("codes-first")', 'step 3: the code');
+    assert.equal(await P.text('#codes-step'), 'Step 3 of 3: check a code');
+    assert.match(await P.text('#codes-then'), /^Each of your other devices will ask for a code once/);
+    await shot(P, 'codes-enrol-3-code.png');
+    await P.fill('#codes-first', '12345'); await P.click('#btn-codes-check');
+    await P.waitFor('document.getElementById("codes-error").textContent.includes("Type the 6-digit code")', 'five digits are not sent');
+    await P.fill('#codes-first', wrongFor(oldPhone)); await P.click('#btn-codes-check');
+    await P.waitFor('document.getElementById("codes-error").textContent.includes("did not work")', 'a wrong first code is refused');
+    assert.ok(!existsSync(join(tmp, 'node-codes', 'accounts', cAccount, 'totp.json')), 'a wrong first code turns nothing on');
+    await P.fill('#codes-first', await codeFor(oldPhone)); await P.click('#btn-codes-check');
     await statusHasC(P, 'Codes are on. New devices will ask for one, and so will each of your other devices, once.', 'codes on');
     await P.waitFor('document.getElementById("codes-status")?.textContent.includes("10 recovery codes left")', 'the codes section says they are on');
     const totp = JSON.parse(readFileSync(join(tmp, 'node-codes', 'accounts', cAccount, 'totp.json'), 'utf8'));
     const stored = JSON.stringify(totp);
     assert.ok(!stored.includes(oldPhone.replace(/ /g, '')) && recovery.every((c) => !stored.includes(c) && !stored.includes(c.replace(/-/g, ''))), 'the node keeps the secret sealed and the recovery codes hashed');
-    console.log('browser test: codes enrol ok (QR and key shown, a wrong first code refused, a code computed from the shown key turns codes on, 10 recovery codes; node stores neither in the clear)');
+    await P.waitFor('!!localStorage.getItem("evd.endToken")', 'P registered a logout token');
+    console.log('browser test: codes enrol ok (who will ask said first; QR, then the 10 recovery codes saved, then a code; nothing sent before; no code wraps; node stores neither in the clear)');
+
+    // Every totp_key a page sends (read off the wire), for the secret scan at the end.
+    const totpKeys = new Set();
+    cdp.listeners.push((m) => {
+      if (m.method !== 'Network.requestWillBeSent' || !/\/totp(\/verify)?$/.test(m.params.request.url) || !m.params.request.postData) return;
+      try { const k = JSON.parse(m.params.request.postData).key; if (k) totpKeys.add(k); } catch { /* not JSON */ }
+    });
+    await cdp.send('Network.enable', {}, Q.session);
+    // A node answer replaced for one page (CDP Fetch): `status` with JSON `body` for URLs matching `pattern`.
+    const intercept = async (d, pattern, status, body) => {
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: pattern, requestStage: 'Request' }] }, d.session);
+      const on = (m) => {
+        if (m.sessionId !== d.session || m.method !== 'Fetch.requestPaused') return;
+        cdp.send('Fetch.fulfillRequest', { requestId: m.params.requestId, responseCode: status, responseHeaders: [{ name: 'content-type', value: 'application/json' }], body: Buffer.from(JSON.stringify(body)).toString('base64') }, d.session);
+      };
+      cdp.listeners.push(on);
+      return { stop: async () => { cdp.listeners.splice(cdp.listeners.indexOf(on), 1); await cdp.send('Fetch.disable', {}, d.session); } };
+    };
+    const triesOf = () => { const t = JSON.parse(readFileSync(join(tmp, 'node-codes', 'accounts', cAccount, 'totp.json'), 'utf8')); return [t.tries, t.kit.fails]; };
 
     // ---- lost_phone_recovery_code: Q (signed in before) is asked for a code on its next sync, and uses a recovery code ----
     await prompt(Q, 'Q after codes were turned on');
     assert.equal(await Q.text('#code-title'), 'Enter the 6-digit code');
+    const qIntro = await Q.text('#code-intro');
+    assert.match(qIntro, /^Codes were turned on from .+ on .+ \d{4}\. Your node asks this device for the code from your authenticator app before it syncs\.$/, `who turned codes on, and when: ${qIntro}`);
+    assert.equal(await Q.text('#code-cancel'), 'Lock');
+    assert.equal(await Q.text('#code-cancel-note'), 'Lock closes Drive on this device until you type a code. Your files stay on your node.');
     assert.ok(await Q.eval('document.getElementById("code-remember").checked'), 'Remember this device is ticked');
     await shot(Q, 'codes-prompt.png');
+    // a slip is not sent, so not counted
+    await answer(Q, '12345');
+    await Q.waitFor('document.getElementById("code-error").textContent.startsWith("Type the 6 digits")', 'five digits are a slip');
+    assert.deepEqual(triesOf(), [{}, 0], 'the node counted nothing');
     await Q.click('#code-lost');
     await Q.waitFor('document.getElementById("code-title").textContent === "Use a recovery code" && !document.getElementById("code-none").hidden', 'recovery code mode');
     assert.match(await Q.text('#code-none'), /Whoever runs your node can turn codes off/);
     await shot(Q, 'codes-recovery-prompt.png');
+    await answer(Q, 'ABCDE-FGHIJ');
+    await Q.waitFor('document.getElementById("code-error").textContent.startsWith("That is not a recovery code")', 'too short for a recovery code');
+    assert.deepEqual(triesOf(), [{}, 0], 'still nothing counted');
     await answer(Q, 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-F');
     await Q.waitFor('document.getElementById("code-error").textContent.includes("recovery code did not work")', 'a wrong recovery code is refused');
-    await answer(Q, recovery[0].toLowerCase());
-    await Q.waitFor('document.getElementById("notice-text")?.textContent === "Recovery code used, 9 left. Set up your new phone now."', 'recovery code used');
+    await answer(Q, recovery[0].toLowerCase().replace(/O/gi, '0'));
+    await Q.waitFor('document.getElementById("notice-text")?.textContent === "Recovery code used, 9 left. Set up your new phone now."', 'recovery code used (lower case, 0 for O)');
     await shot(Q, 'codes-recovery-used.png');
     await Q.click('#btn-phone-now');
-    // right after its code Q may set up the new phone without typing another
+    // right after its code Q may set up the new phone without typing another: the same three steps
     await Q.waitFor('document.getElementById("codes-secret") && document.querySelector("#codes-enrol h2").textContent === "Set up a new phone"', 'new phone setup');
     const newPhone = await Q.text('#codes-secret');
     assert.notEqual(newPhone, oldPhone);
-    await Q.fill('#codes-first', await codeFor(newPhone)); await Q.click('#btn-codes-check');
+    await Q.click('#btn-codes-next');
     await Q.waitFor('document.querySelectorAll("#codes-recovery li").length === 10', 'new recovery codes');
     const recovery2 = await Q.eval('[...document.querySelectorAll("#codes-recovery code")].map((c) => c.textContent)');
     await Q.click('#codes-saved'); await Q.click('#btn-codes-saved');
+    await Q.waitFor('document.getElementById("codes-first")', 'new phone: the code');
+    assert.equal(await Q.text('#codes-then'), 'The old phone and the old recovery codes stop working once this one is set up.');
+    await Q.fill('#codes-first', await codeFor(newPhone)); await Q.click('#btn-codes-check');
     await statusHasC(Q, 'Your new phone is set up. The old phone and the old recovery codes no longer work.', 'new phone set up');
-    console.log('browser test: codes lost_phone_recovery_code ok (a signed-in device is asked once; a wrong recovery code refused, a right one lets it in with "9 left", and the new phone is set up without a second code)');
+    console.log('browser test: codes lost_phone_recovery_code ok (the prompt says who turned codes on and when; slips not sent or counted; a wrong recovery code refused, a right one (0 for O) lets it in with "9 left"; the new phone in the same three steps)');
 
     // ---- new_device_asks_code: the Emergency Kit on a new device, codes on ----
     const K = await newDevice('K');
     await K.view(1000, 1000);
+    await cdp.send('Network.enable', {}, K.session);
     await K.open(baseC + '/');
     await K.eval(`localStorage.setItem('evd.labs.codes', 'on'); localStorage.setItem('evd.pollMs', '400')`);
     await kit(K, baseC, cAccount, cSecret, PC);
@@ -914,6 +979,72 @@ try {
     assert.equal(await K.eval('!!document.getElementById("code-input")'), false, 'no prompt after Let in');
     console.log('browser test: codes Log out and Let in ok (Log out makes the node ask again; Lock from the prompt; a signed-in device lets it in)');
 
+    // ---- Log out the node does not hear (429): kept for the next unlock; then Log out on the lock screen (logout token) ----
+    await Q.eval(`localStorage.setItem('evd.labs.codes', 'on'); true`);
+    if (!(await Q.eval('!!document.getElementById("btn-devices-back")'))) await openDevicesC(Q);
+    await Q.click('#btn-devices-back'); // the drive drawn again, with Log out
+    await Q.waitFor('document.getElementById("btn-logout")', 'Log out on Q');
+    const qToken = await Q.eval('JSON.parse(localStorage.getItem("evd.endToken"))');
+    assert.ok(qToken && /^[0-9a-f]{64}$/.test(qToken.token) && qToken.account === cAccount, 'Q keeps a logout token, registered after its code');
+    const qMark = join(tmp, 'node-codes', 'accounts', cAccount, 'verified', qToken.device);
+    assert.ok(!readFileSync(qMark, 'utf8').includes(qToken.token), 'the node keeps only the hash of the token');
+    const busy = await intercept(Q, '*/sessions/end', 429, { error: 'too many requests, slow down' });
+    await Q.click('#btn-logout');
+    await statusHasC(Q, 'Your node will ask this device for a code after the next unlock.', 'a 429 is not taken as heard');
+    assert.equal(await Q.eval('localStorage.getItem("evd.endSession")'), cAccount, 'the Log out is kept for the next unlock');
+    assert.ok(existsSync(qMark), 'the node did not end the session');
+    await busy.stop();
+    await Q.fill('#pass', PC); await Q.click('#btn-unlock');
+    await prompt(Q, 'the kept Log out was sent first at unlock');
+    assert.ok(!existsSync(qMark) && (await Q.eval('localStorage.getItem("evd.endSession")')) === null, 'sent at unlock, then forgotten');
+    await answer(Q, await codeFor(newPhone));
+    await Q.waitFor(isUnlockedC, 'Q in again');
+    await Q.waitFor(`(JSON.parse(localStorage.getItem("evd.endToken")) || {}).token !== ${JSON.stringify(qToken.token)}`, 'a new logout token after the code');
+    await Q.click('#btn-lock');
+    await Q.waitFor('document.getElementById("btn-logout-locked")', 'the lock screen offers Log out');
+    assert.ok(existsSync(qMark));
+    await Q.click('#btn-logout-locked');
+    await statusHasC(Q, 'Logged out. Your node will ask this device for a code next time.', 'Log out on the lock screen reached the node');
+    assert.ok(!existsSync(qMark), 'the logout token ended this device\'s session on the node');
+    assert.deepEqual(await Q.eval('[localStorage.getItem("evd.endSession"), localStorage.getItem("evd.endToken")]'), [null, null]);
+    await Q.fill('#pass', PC); await Q.click('#btn-unlock');
+    await prompt(Q, 'after the lock-screen Log out');
+    await answer(Q, await codeFor(newPhone));
+    await Q.waitFor(isUnlockedC, 'Q in after its code');
+    console.log('browser test: codes Log out ok (a 429 keeps it for the next unlock, which sends it first; on the lock screen the logout token ends the session on the node)');
+
+    // ---- several tabs: one prompt per browser ----
+    const P2 = await newDevice('P2', P.ctx);
+    await P2.view(1000, 1000);
+    await P2.open(baseC + '/');
+    await P2.waitFor('document.getElementById("btn-unlock")', 'P2: the lock screen in a second tab');
+    await P2.fill('#pass', PC); await P2.click('#btn-unlock');
+    await P2.waitFor(isUnlockedC, 'P2 open beside P');
+    if (await P.eval('!!document.getElementById("btn-devices-back")')) await P.click('#btn-devices-back');
+    await P.waitFor(isUnlockedC, 'P at the drive');
+    const watch = `window.__prompted = 0; window.__open = false; new MutationObserver(() => { const open = !!document.getElementById('code-input'); if (open && !window.__open) window.__prompted++; window.__open = open; }).observe(document.body, { childList: true, subtree: true }); true`;
+    await P.eval(watch); await P2.eval(watch);
+    await openDevicesC(Q);
+    await Q.waitFor('document.getElementById("btn-codes-others")', 'Sign out other devices');
+    await Q.click('#btn-codes-others');
+    await statusHasC(Q, 'Signed out.', 'the other devices signed out');
+    const open = async () => (await P.eval('!!document.getElementById("code-input")') ? 1 : 0) + (await P2.eval('!!document.getElementById("code-input")') ? 1 : 0);
+    for (const t0 = Date.now(); (await open()) === 0;) { if (Date.now() - t0 > 60000) throw new Error('neither tab asked for a code'); await sleepC(150); }
+    await sleepC(2500); // both tabs have tried to sync several times since
+    for (let i = 0; i < 10; i++) { assert.equal(await open(), 1, 'one prompt for the two tabs'); await sleepC(100); }
+    const [asker, waiter] = (await P.eval('!!document.getElementById("code-input")')) ? [P, P2] : [P2, P];
+    await statusHasC(waiter, 'Type the code in the other Drive tab that asks for it.', 'the other tab says where to type it');
+    assert.match(await asker.text('#code-intro'), /^Codes were turned on from this device on /);
+    await shot(asker, 'codes-tabs-asks.png');
+    await shot(waiter, 'codes-tabs-waits.png');
+    await answer(asker, await codeFor(newPhone));
+    await asker.waitFor(isUnlockedC, 'the asking tab syncs after its code');
+    await waiter.waitFor(`${isUnlockedC} && !document.getElementById("status").textContent.includes("other Drive tab")`, 'the other tab syncs with no prompt');
+    await sleepC(1500);
+    assert.deepEqual([await asker.eval('window.__prompted'), await waiter.eval('window.__prompted')], [1, 0], 'one prompt in all, in one tab');
+    await P2.close();
+    console.log('browser test: codes several tabs ok (one prompt for two tabs of one browser; the other tab says where to type and syncs once the code is taken)');
+
     // ---- browser_only_shows_note ----
     const L = await newDevice('LC');
     await L.view(1000, 1000);
@@ -954,10 +1085,11 @@ try {
     assert.equal(await N.eval('localStorage.getItem("evd.endSession")'), null, 'nothing left to send: the node has no sessions to end');
     console.log('browser test: codes on a node without --totp ok (the section says so; Log out works)');
 
-    // nothing secret in the page, storage or console; no policy errors
+    // nothing secret in the page, storage or console (the secrets, the recovery codes, totp_key); no policy errors
+    assert.equal(totpKeys.size, 1, 'one totp_key for the account, seen on the wire');
     for (const d of [P, Q, K]) {
       const where = await d.eval(`JSON.stringify([document.documentElement.outerHTML, Object.values(localStorage), Object.values(sessionStorage), document.cookie])`);
-      for (const t of [oldPhone.replace(/ /g, ''), newPhone.replace(/ /g, ''), ...recovery, ...recovery2]) {
+      for (const t of [oldPhone.replace(/ /g, ''), newPhone.replace(/ /g, ''), ...recovery, ...recovery2, ...totpKeys]) {
         assert.ok(!where.includes(t), `${d.name}: a code secret is in the page or storage`);
         assert.ok(![...d.logs, ...d.said].some((l) => l.includes(t)), `${d.name}: a code secret is in the console`);
       }

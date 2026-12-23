@@ -327,8 +327,10 @@ label.palbtn { margin: 0; }
 /* authenticator codes (Labs; web/codes.js) */
 .qr-box { background: #fff; display: inline-block; padding: 0; border-radius: 6px; line-height: 0; }
 .qr-box svg.qr { width: 220px; height: 220px; display: block; }
-#codes-recovery { margin: 0; padding-left: 1.6em; columns: 2; column-gap: 2em; }
-#codes-recovery li { margin: .2em 0; }
+/* one code per line, never broken inside a code: two columns only where both fit whole */
+#codes-recovery { margin: 0; padding-left: 2.2em; }
+#codes-recovery li { margin: .25em 0; }
+#codes-recovery code { white-space: nowrap; font-size: min(1.15rem, 3.8vw); letter-spacing: .04em; } /* one per line, never wrapped */
 .code-dialog { max-width: 30em; }
 .code-dialog #code-input { font-size: 1.3em; letter-spacing: .12em; width: 100%; }
 .code-dialog #code-error:empty { display: none; }
