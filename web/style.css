@@ -105,6 +105,8 @@ body.wide #status { position: fixed; left: 0.8rem; bottom: 2.6rem; z-index: 70; 
 body.wide #status:empty { display: none; }
 body.wide #status.error { color: var(--danger); }
 body.wide #app { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* link bars a hosting page puts after the app (evolvetech.dev): Help lists their links while a sheet is open */
+body.wide .evolve-app-bar, body.wide .evolve-legal-nav { display: none; }
 .sheet { margin: 0; display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; }
 .gbar { display: flex; align-items: center; gap: 0.5rem; padding: 0.4rem 0.7rem 0; min-width: 0; }
 .gbar button { margin: 0; }

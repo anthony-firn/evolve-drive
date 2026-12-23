@@ -1044,9 +1044,15 @@ export function openSheet(ctx) {
         ? { id: 'mi-filter-remove', label: 'Remove filter', icon: 'filter', run: () => { E().sheetFilterClear(id, tab); changed(); } }
         : { id: 'mi-filter-create', label: 'Create a filter', icon: 'filter', run: createFilter }];
   };
+  // A hosting page's link bars (evolvetech.dev adds two after the app) are hidden while a sheet is open (style.css):
+  // their links are read from the page each time Help opens, one group per bar, so a self-hosted copy adds nothing.
+  const pageLinks = () => ['.evolve-app-bar', '.evolve-legal-nav'].flatMap((bar) => {
+    const links = [...document.querySelectorAll(bar + ' a[href]')];
+    return links.length ? ['-', ...links.map((a) => ({ label: a.textContent.trim(), icon: 'link', run: () => a.click() }))] : [];
+  });
   const helpMenu = () => [
     { id: 'mi-shortcuts', label: 'Keyboard shortcuts', icon: 'help', hint: mod + '/', run: shortcutsDialog },
-    { id: 'mi-about', label: 'About Evolve Grid', icon: 'sheet', run: aboutDialog }];
+    { id: 'mi-about', label: 'About Evolve Grid', icon: 'sheet', run: aboutDialog }, ...pageLinks()];
   const api = { id, tab: () => tab, sel: () => sel(), say, engine: E, changed: (o) => changed(o) };
   const BASE_MENUS = [
     { id: 'file', label: 'File', items: fileMenu }, { id: 'edit', label: 'Edit', items: editMenu }, { id: 'view', label: 'View', items: viewItems },
