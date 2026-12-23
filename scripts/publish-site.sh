@@ -29,7 +29,7 @@ python3 -I "$repo/scripts/check_vendor.py" --registry || { echo "vendor/ does no
 stale="$site/../.stale-evolve-drive/$(date +%Y%m%d-%H%M%S)"
 (cd "$dest" && find . -type f ! -name BUILD.json -printf '%P\n') | while read -r old; do
   printf '%s\n' "$files" | grep -qxF -- "$old" && continue
-  [ "$old" = THIRD-PARTY-LICENSES.txt ] && continue # the site's own notice for the two wasm files; the app does not ship it
+  [ "$old" = THIRD-PARTY-LICENSES.txt ] && continue # the site's own notice for the two wasm files (this script adds to it, below)
   mkdir -p "$stale/$(dirname "$old")"; mv "$dest/$old" "$stale/$old"; echo "moved aside: $old -> $stale"
 done
 
@@ -37,6 +37,21 @@ printf '%s\n' "$files" | while read -r f; do
   mkdir -p "$dest/$(dirname "$f")"; cp "$f" "$dest/$f"
 done
 printf '["drive.evolvetech.dev"]\n' > "$dest/hosts.json"
+
+# The site's licence notice also carries the notices of third-party code inside the app's own files (THIRD_PARTY.json
+# records under web/, such as web/qr.js, which carries the notice at its top too): each added once, nothing removed.
+python3 - "$repo/THIRD_PARTY.json" "$dest/THIRD-PARTY-LICENSES.txt" <<'PY'
+import json, sys
+from pathlib import Path
+items = json.loads(Path(sys.argv[1]).read_text())['items']
+out = Path(sys.argv[2])
+text = out.read_text() if out.exists() else ''
+add = [f"\n{r['path']}: {r['name']}, {r['licence']}\n{r['licence_notice']}\n" for r in items
+       if r['path'].startswith('web/') and r.get('notice_in_file') and r['notice_in_file'] not in text]
+if add:
+    out.write_text(text + ''.join(add))
+    print(f'added {len(add)} notice(s) to {out}')
+PY
 
 # The site copy names its canonical address and has a search description (as Evolve Health's build does);
 # the repo's own index.html does not, so self-hosted copies stay unchanged.

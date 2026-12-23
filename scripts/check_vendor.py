@@ -56,13 +56,16 @@ def main():
     lock = tomllib.loads((ROOT / 'Cargo.lock').read_text())['package']
     items = json.loads((ROOT / 'THIRD_PARTY.json').read_text())['items']
     records = {f'{r["name"]}-{r["version"]}': r for r in items if r['path'].startswith('vendor/')}
-    # files vendored elsewhere (web/qr.js): unchanged from the recorded artefact, with a permissive licence
+    # files kept elsewhere (web/qr.js): the recorded SHA-256 (file_sha256 for a file changed from its artefact), the
+    # licence notice in the file when the record names one, and a permissive licence
     for r in items:
         if r['path'].startswith('vendor/'):
             continue
         f = ROOT / r['path']
-        if not f.is_file() or sha256(f.read_bytes()) != r.get('artefact_sha256'):
+        if not f.is_file() or sha256(f.read_bytes()) != r.get('file_sha256', r.get('artefact_sha256')):
             problems.append(f'{r["path"]}: missing, or not the SHA-256 THIRD_PARTY.json records')
+        elif r.get('notice_in_file') and r['notice_in_file'] not in f.read_text(encoding='utf-8'):
+            problems.append(f'{r["path"]}: does not carry its licence notice ({r["notice_in_file"]!r})')
         if not permissive(r.get('licence', '')):
             problems.append(f'{r["path"]}: licence {r.get("licence")!r} is not Apache-2.0, MIT, BSD or ISC')
     vendored = {p.name for p in VENDOR.iterdir() if p.is_dir()}

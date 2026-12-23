@@ -1,5 +1,5 @@
 {
- "about": "Third-party code kept in this repository. Tier T1: vendored source with this record. The crates in vendor/ are the crates.io packages unchanged, unpacked on 2026-12-23 from the .crate files whose SHA-256 (artefact_sha256) the crates.io index lists; the workspace Cargo.toml builds them from there ([patch.crates-io]), so Cargo.lock names them by path. Only compiled code is vendored: ML-KEM and its libcrux dependencies. Every other dependency is pinned by checksum in Cargo.lock and fetched from crates.io. python3 -I scripts/check_vendor.py checks the files against .cargo-checksum.json and this record offline; --registry also downloads each .crate, checks its SHA-256 against the crates.io index and compares it file by file. One web file is vendored too: web/qr.js (record below, path outside vendor/), checked against its recorded SHA-256.",
+ "about": "Third-party code kept in this repository. Tier T1: vendored source with this record. The crates in vendor/ are the crates.io packages unchanged, unpacked on 2026-12-23 from the .crate files whose SHA-256 (artefact_sha256) the crates.io index lists; the workspace Cargo.toml builds them from there ([patch.crates-io]), so Cargo.lock names them by path. Only compiled code is vendored: ML-KEM and its libcrux dependencies. Every other dependency is pinned by checksum in Cargo.lock and fetched from crates.io. python3 -I scripts/check_vendor.py checks the files against .cargo-checksum.json and this record offline; --registry also downloads each .crate, checks its SHA-256 against the crates.io index and compares it file by file. One web file is kept too: web/qr.js (record below, path outside vendor/), a port with its own changes, so the record holds the SHA-256 of the artefact it was taken from and of the file as shipped (file_sha256); check_vendor.py checks the file against file_sha256 and that it carries the licence notice (notice_in_file).",
  "items": [
   {
    "name": "libcrux-intrinsics",
@@ -99,17 +99,19 @@
   },
   {
    "name": "qr.js (QR code encoder)",
-   "version": "Evolve Health commit 2e5ef9d383cac035625d27071f65b2099262742c",
+   "version": "Evolve Health commit 2e5ef9d383cac035625d27071f65b2099262742c, ported",
    "tier": "T1",
    "path": "web/qr.js",
    "used_by": "the QR code shown when turning on authenticator codes (web app; Labs, off by default)",
-   "upstream": "https://github.com/anthony-firn/evolve-health (web/src/lib/qr.mjs), a compact port of Project Nayuki's QR Code generator library, https://www.nayuki.io/page/qr-code-generator-library",
+   "upstream": "Project Nayuki's QR Code generator library (an older release), https://www.nayuki.io/page/qr-code-generator-library, as ported to one compact module (simplified mask penalty) in Evolve Health, https://github.com/anthony-firn/evolve-health (web/src/lib/qr.mjs)",
    "artefact": "https://github.com/anthony-firn/evolve-health/blob/2e5ef9d383cac035625d27071f65b2099262742c/web/src/lib/qr.mjs",
    "artefact_sha256": "6de804d356e6e744ac9603ee99f6c9949bad6131ff793eb37a655d94353bbaa5",
    "licence": "MIT",
    "licence_notice": "Copyright (c) Project Nayuki. (MIT License) https://www.nayuki.io/page/qr-code-generator-library. Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software. The Software is provided \"as is\", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose and noninfringement. In no event shall the authors or copyright holders be liable for any claim, damages or other liability, whether in an action of contract, tort or otherwise, arising from, out of or in connection with the Software or the use or other dealings in the Software.",
-   "local_changes": "none: the file byte for byte, renamed from .mjs to .js (scripts/publish-site.sh ships *.js)",
-   "files_sha256": "1 file: web/qr.js has artefact_sha256",
+   "file_sha256": "756dba2ce7518f2db68a358bb1926daa361bbccb206b17e854459d719c7f0352",
+   "notice_in_file": "Copyright (c) Project Nayuki. (MIT License)",
+   "local_changes": "the header comment only: Project Nayuki's copyright line and the full MIT permission notice added, the provenance said (ported from Nayuki's library by way of Evolve Health), and the reference to Health's ui/qr-svg.mjs removed; renamed from .mjs to .js (scripts/publish-site.sh ships *.js). The code below the header is the artefact's, byte for byte.",
+   "files_sha256": "1 file: web/qr.js has file_sha256",
    "reviewer": null,
    "review_date": null,
    "review_note": "not yet reviewed line by line; drawn by web/codes.js with createElementNS (no HTML strings)"

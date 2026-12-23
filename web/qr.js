@@ -1,5 +1,25 @@
-// QR Code Model 2 encoder (ISO/IEC 18004), byte mode, versions 1–40. Returns a boolean matrix;
-// ui/qr-svg.mjs draws it. Tested module-for-module against the `qrcode` npm package.
+// QR Code Model 2 encoder (ISO/IEC 18004), byte mode, versions 1–40. Returns a boolean matrix; web/codes.js draws it.
+// Ported from Project Nayuki's QR Code generator library (an older release; this port's mask penalty is simplified),
+// by way of Evolve Health's web/src/lib/qr.mjs. THIRD_PARTY.json records it.
+//
+// Copyright (c) Project Nayuki. (MIT License)
+// https://www.nayuki.io/page/qr-code-generator-library
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+// - The above copyright notice and this permission notice shall be included in
+//   all copies or substantial portions of the Software.
+// - The Software is provided "as is", without warranty of any kind, express or
+//   implied, including but not limited to the warranties of merchantability,
+//   fitness for a particular purpose and noninfringement. In no event shall the
+//   authors or copyright holders be liable for any claim, damages or other
+//   liability, whether in an action of contract, tort or otherwise, arising from,
+//   out of or in connection with the Software or the use or other dealings in the
+//   Software.
 
 const ECL = { L: 0, M: 1, Q: 2, H: 3 };
 const FORMAT_BITS = [1, 0, 3, 2]; // L M Q H
