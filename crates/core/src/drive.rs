@@ -255,6 +255,10 @@ impl Drive {
     pub fn recovery_token(&self) -> String {
         self.secret_key.recovery_token()
     }
+    /// totp_key as hex (`totp::key_for`): sent with each authenticator code, so the node can open the sealed secret.
+    pub fn totp_key(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex::encode(*crate::totp::key_for(&self.secret_key)))
+    }
 
     /// Seals this device's keys for local storage (a file), v1: opening it needs the passphrase and the Secret Key, so
     /// the caller keeps the Secret Key somewhere else. The web app no longer writes it (see `seal_device`).

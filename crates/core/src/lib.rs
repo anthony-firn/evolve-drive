@@ -12,6 +12,7 @@ mod formula_names;
 pub mod keys;
 pub mod pair;
 pub mod sheet;
+pub mod totp;
 
 pub use drive::{DeviceKey, DeviceSeal, Drive, Entry, KeyringUpdate, Registration};
 pub use error::{Error, Result};
