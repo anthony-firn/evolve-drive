@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, readdi
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const chromePath = process.env.CHROME || 'google-chrome';
@@ -146,7 +147,7 @@ async function newDevice(name, browserContextId) {
 }
 
 let failed = null;
-const ONLY_DONE = Symbol('ONLY'); // ONLY=remember runs the Remember tests alone
+const ONLY_DONE = Symbol('ONLY'); // ONLY=remember runs the Remember tests alone, ONLY=codes the authenticator code tests
 try {
   const A = await newDevice('A');
   const B = await newDevice('B');
@@ -184,7 +185,7 @@ try {
 
   // ================= Remember: staying signed in (Labs "evd.labs.remember"), and the Secret Key out of plain storage =================
   // Its own node and browser profiles, so it runs first and alone with ONLY=remember. Names follow docs/DESIGN.md section 8 (a).
-  {
+  if (process.env.ONLY !== 'codes') {
     const baseR = await startNode('node-remember', ['--app', join(root, 'web')]); // serves the page: a dedicated address
     // Static copies of the page with no node behind them, on 127.0.0.1 (not "localhost"): as published on www.evolvetech.dev
     // (hosts.json names drive.evolvetech.dev), one whose hosts.json lists this host, and one whose checks fail (503).
@@ -747,6 +748,226 @@ try {
     console.log('browser test: remember ok (no passphrase in page, address, storage or console; no CSP or Trusted Types errors)');
   }
   if (process.env.ONLY === 'remember') throw ONLY_DONE;
+
+  // ================= Authenticator codes (Labs "evd.labs.codes", node --totp): docs/DESIGN.md "Signing in", 8 (b) =================
+  // Its own nodes and profiles; ONLY=codes runs it alone. Codes are computed here from the secret the page shows (RFC 6238).
+  {
+    const baseC = await startNode('node-codes', ['--app', join(root, 'web'), '--totp']);
+    const baseN = await startNode('node-nocodes', ['--app', join(root, 'web')]);
+    const PC = 'codes passphrase one';
+    const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    const unb32 = (t) => { let bits = 0, v = 0; const out = []; for (const c of t.replace(/\s/g, '')) { v = ((v << 5) | B32.indexOf(c)) & 0x1fff; bits += 5; if (bits >= 8) { out.push((v >>> (bits - 8)) & 255); bits -= 8; } } return Buffer.from(out); };
+    const hotp = (key, step) => {
+      const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(step));
+      const m = createHmac('sha1', key).update(msg).digest(), o = m[19] & 15;
+      return String((((m[o] & 127) << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) % 1e6).padStart(6, '0');
+    };
+    // The node takes steps T-1..T+1, each above the last one it took: the earliest such step that is safe to send now
+    // (T-1 only well before the next step starts), waiting for the next step when none is left.
+    const used = new Map();
+    const sleepC = (ms) => new Promise((r) => setTimeout(r, ms));
+    const codeFor = async (secretText) => {
+      const key = unb32(secretText);
+      for (;;) {
+        const now = Date.now() / 1000, T = Math.floor(now / 30), last = used.get(secretText) ?? -Infinity;
+        const step = [now - T * 30 < 25 ? T - 1 : null, T, T + 1].find((x) => x !== null && x > last);
+        if (step !== undefined) { used.set(secretText, step); return hotp(key, step); }
+        await sleepC((T + 1) * 30000 - Date.now() + 1000);
+      }
+    };
+    const wrongFor = (secretText) => { const key = unb32(secretText), T = Math.floor(Date.now() / 30000); const near = [-2, -1, 0, 1, 2].map((d) => hotp(key, T + d)); return ['000000', '111111', '222222'].find((c) => !near.includes(c)); };
+    const statusHasC = (d, text, what) => d.waitFor(`document.getElementById("status").textContent.includes(${JSON.stringify(text)})`, what);
+    const isUnlockedC = 'document.getElementById("file-input") && !document.getElementById("btn-unlock") && !document.getElementById("code-input")';
+    const prompt = (d, what) => d.waitFor('document.getElementById("code-input")', `${what}: the code prompt`);
+    const answer = async (d, code) => { await d.eval(`document.getElementById('code-error').textContent = ''; true`); await d.fill('#code-input', code); await d.click('#code-ok'); };
+    const shot = async (d, name) => { if (shots) await d.shot(join(shots, name)); };
+    const keysOf = (d) => d.eval(`Object.keys(localStorage).filter((k) => k !== 'evd.pollMs').sort()`);
+    const kit = async (d, url, account, secret, pass) => {
+      await connect(d, url);
+      await d.click('#btn-recover');
+      await d.waitFor('document.getElementById("rec-account")', 'Emergency Kit screen');
+      await d.fill('#node', url); await d.fill('#rec-account', account); await d.fill('#rec-secret', secret); await d.fill('#rec-pass', pass);
+      await d.click('#btn-recover-go');
+    };
+    const openDevicesC = async (d) => { await d.click('#btn-devices'); await d.waitFor('document.getElementById("labs-codes") && document.querySelector("#devices tr")', 'Devices screen'); };
+
+    // ---- flag_off_unchanged: a node with --totp, the Labs switch off, codes off ----
+    const P = await newDevice('P');
+    await P.view(1000, 1000);
+    await connect(P, baseC);
+    await P.waitFor(`document.getElementById("node").value === ${JSON.stringify(baseC)}`, 'node address (codes)');
+    await P.fill('#pass', PC); await P.fill('#setup-code', SETUP); await P.click('#btn-create');
+    await P.waitFor('document.getElementById("kit-secret")', 'Emergency Kit (codes)');
+    const cAccount = await P.text('#kit-account'), cSecret = await P.text('#kit-secret');
+    await P.click('#kit-saved'); await P.click('#btn-kit-continue');
+    await P.waitFor(isUnlockedC, 'drive (codes)');
+    await P.eval(`localStorage.setItem('evd.pollMs', '400')`);
+    assert.equal(await P.eval('!!document.getElementById("btn-logout") || !!document.getElementById("btn-signin")'), false, 'codes switch off: no Log out');
+    const pKeys = await keysOf(P);
+    assert.deepEqual(pKeys, ['evd.device', 'evd.mode', 'evd.node'], 'codes switch off: nothing new stored');
+    await openDevicesC(P);
+    assert.equal(await P.eval('document.getElementById("labs-codes").checked || !!document.getElementById("codes") || !!document.querySelector(".needs-code, .dev-letin")'), false, 'codes switch off: no codes section, badge or Let in');
+    // Q joins with the Emergency Kit while codes are off: no code is asked, as before
+    const Q = await newDevice('Q');
+    await Q.view(1000, 1000);
+    await kit(Q, baseC, cAccount, cSecret, PC);
+    await Q.waitFor(isUnlockedC, 'Q signed in with the Kit, no code');
+    await Q.eval(`localStorage.setItem('evd.pollMs', '400')`);
+    assert.deepEqual(readdirSync(join(tmp, 'node-codes', 'accounts', cAccount)).sort(), ['account.json', 'blobs', 'devices', 'seen', 'updates'], 'the node stores nothing for codes until they are turned on');
+    console.log('browser test: codes flag_off_unchanged ok (node with --totp, switch off: no Log out, no codes section, no new storage; Kit sign-in asks no code)');
+
+    // ---- enrol: turn codes on, with the code computed from the secret the page shows ----
+    await P.eval(`document.getElementById('labs-codes').click()`);
+    await P.waitFor('document.getElementById("btn-codes-on")', 'Turn on codes');
+    assert.match(await P.text('#codes'), /6-digit code from an authenticator app/);
+    assert.match(await P.text('#codes'), /do not stop someone using a device that is already signed in/);
+    await P.click('#btn-codes-on');
+    await P.waitFor('document.getElementById("codes-secret") && document.querySelector("svg.qr path")', 'the setup screen with a QR code');
+    const oldPhone = await P.text('#codes-secret');
+    assert.match(oldPhone, /^([A-Z2-7]{4} ){12}[A-Z2-7]{4}$/, '52 base32 characters (32 bytes) in groups of four');
+    assert.ok((await P.eval('document.querySelector("svg.qr path").getAttribute("d").length')) > 1000, 'a drawn QR code');
+    await shot(P, 'codes-enrol.png');
+    await P.fill('#codes-first', wrongFor(oldPhone)); await P.click('#btn-codes-check');
+    await P.waitFor('document.getElementById("codes-error").textContent.includes("did not work")', 'a wrong first code is refused');
+    await P.fill('#codes-first', await codeFor(oldPhone)); await P.click('#btn-codes-check');
+    await P.waitFor('document.querySelectorAll("#codes-recovery li").length === 10', 'the recovery codes');
+    const recovery = await P.eval('[...document.querySelectorAll("#codes-recovery code")].map((c) => c.textContent)');
+    assert.ok(recovery.every((c) => /^[A-Z2-7]{5}(-[A-Z2-7]{5}){4}-[A-Z2-7]$/.test(c)) && new Set(recovery).size === 10, 'ten recovery codes written like the Secret Key');
+    await shot(P, 'codes-recovery-codes.png');
+    await P.click('#btn-codes-saved');
+    await statusHasC(P, 'Tick the box', 'the recovery codes must be saved first');
+    await P.click('#codes-saved'); await P.click('#btn-codes-saved');
+    await statusHasC(P, 'Codes are on. New devices will ask for one, and so will each of your other devices, once.', 'codes on');
+    await P.waitFor('document.getElementById("codes-status")?.textContent.includes("10 recovery codes left")', 'the codes section says they are on');
+    const totp = JSON.parse(readFileSync(join(tmp, 'node-codes', 'accounts', cAccount, 'totp.json'), 'utf8'));
+    const stored = JSON.stringify(totp);
+    assert.ok(!stored.includes(oldPhone.replace(/ /g, '')) && recovery.every((c) => !stored.includes(c) && !stored.includes(c.replace(/-/g, ''))), 'the node keeps the secret sealed and the recovery codes hashed');
+    console.log('browser test: codes enrol ok (QR and key shown, a wrong first code refused, a code computed from the shown key turns codes on, 10 recovery codes; node stores neither in the clear)');
+
+    // ---- lost_phone_recovery_code: Q (signed in before) is asked for a code on its next sync, and uses a recovery code ----
+    await prompt(Q, 'Q after codes were turned on');
+    assert.equal(await Q.text('#code-title'), 'Enter the 6-digit code');
+    assert.ok(await Q.eval('document.getElementById("code-remember").checked'), 'Remember this device is ticked');
+    await shot(Q, 'codes-prompt.png');
+    await Q.click('#code-lost');
+    await Q.waitFor('document.getElementById("code-title").textContent === "Use a recovery code" && !document.getElementById("code-none").hidden', 'recovery code mode');
+    assert.match(await Q.text('#code-none'), /Whoever runs your node can turn codes off/);
+    await shot(Q, 'codes-recovery-prompt.png');
+    await answer(Q, 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-F');
+    await Q.waitFor('document.getElementById("code-error").textContent.includes("recovery code did not work")', 'a wrong recovery code is refused');
+    await answer(Q, recovery[0].toLowerCase());
+    await Q.waitFor('document.getElementById("notice-text")?.textContent === "Recovery code used, 9 left. Set up your new phone now."', 'recovery code used');
+    await shot(Q, 'codes-recovery-used.png');
+    await Q.click('#btn-phone-now');
+    // right after its code Q may set up the new phone without typing another
+    await Q.waitFor('document.getElementById("codes-secret") && document.querySelector("#codes-enrol h2").textContent === "Set up a new phone"', 'new phone setup');
+    const newPhone = await Q.text('#codes-secret');
+    assert.notEqual(newPhone, oldPhone);
+    await Q.fill('#codes-first', await codeFor(newPhone)); await Q.click('#btn-codes-check');
+    await Q.waitFor('document.querySelectorAll("#codes-recovery li").length === 10', 'new recovery codes');
+    const recovery2 = await Q.eval('[...document.querySelectorAll("#codes-recovery code")].map((c) => c.textContent)');
+    await Q.click('#codes-saved'); await Q.click('#btn-codes-saved');
+    await statusHasC(Q, 'Your new phone is set up. The old phone and the old recovery codes no longer work.', 'new phone set up');
+    console.log('browser test: codes lost_phone_recovery_code ok (a signed-in device is asked once; a wrong recovery code refused, a right one lets it in with "9 left", and the new phone is set up without a second code)');
+
+    // ---- new_device_asks_code: the Emergency Kit on a new device, codes on ----
+    const K = await newDevice('K');
+    await K.view(1000, 1000);
+    await K.open(baseC + '/');
+    await K.eval(`localStorage.setItem('evd.labs.codes', 'on'); localStorage.setItem('evd.pollMs', '400')`);
+    await kit(K, baseC, cAccount, cSecret, PC);
+    await prompt(K, 'the Kit on a new device');
+    assert.equal(await K.text('#code-title'), 'Your node asks for a code');
+    await shot(K, 'codes-prompt-kit.png');
+    await answer(K, wrongFor(newPhone));
+    await K.waitFor('document.getElementById("code-error").textContent.includes("did not work")', 'a wrong code');
+    await answer(K, await codeFor(oldPhone));
+    await K.waitFor('document.getElementById("code-error").textContent.includes("did not work")', 'the old phone no longer works');
+    await K.click('#code-lost');
+    await answer(K, recovery[1]);
+    await K.waitFor('document.getElementById("code-error").textContent.includes("recovery code did not work")', 'the old recovery codes no longer work');
+    await K.click('#code-lost'); // back to the phone's code
+    await answer(K, await codeFor(newPhone));
+    await K.waitFor(isUnlockedC, 'K opened after its code');
+    await statusHasC(K, '3 failed code attempts since you last signed in.', 'K is told about the failed attempts');
+    console.log('browser test: codes new_device_asks_code ok (the Kit asks for a code; wrong, old-phone and old recovery codes refused; the right one opens the drive and reports 3 failed attempts)');
+
+    // ---- Log out ends the device's access to the node; "Let in" from a signed-in device ----
+    await K.click('#btn-logout');
+    await statusHasC(K, 'Your node will ask this device for a code next time.', 'Log out tells the node');
+    await K.fill('#pass', PC); await K.click('#btn-unlock');
+    await prompt(K, 'after Log out');
+    await K.click('#code-cancel'); // Lock
+    await K.waitFor('document.getElementById("btn-unlock")', 'Lock from the code prompt');
+    await P.click('#btn-devices-back'); await P.waitFor(isUnlockedC, 'P back at the drive');
+    await openDevicesC(P);
+    await P.waitFor('document.querySelectorAll(".needs-code").length === 1 && document.querySelector(".needs-code").closest("tr").querySelector(".dev-letin")', 'K needs a code');
+    await shot(P, 'codes-devices.png');
+    await P.eval('document.querySelector(".needs-code").closest("tr").querySelector(".dev-letin").click()');
+    await prompt(P, 'Let in');
+    assert.match(await P.text('#code-title'), /^Let .+ in$/);
+    await answer(P, await codeFor(newPhone));
+    await statusHasC(P, 'can sync now.', 'K let in');
+    await K.fill('#pass', PC); await K.click('#btn-unlock');
+    await K.waitFor(isUnlockedC, 'K syncs without a code after Let in');
+    await sleepC(800);
+    assert.equal(await K.eval('!!document.getElementById("code-input")'), false, 'no prompt after Let in');
+    console.log('browser test: codes Log out and Let in ok (Log out makes the node ask again; Lock from the prompt; a signed-in device lets it in)');
+
+    // ---- browser_only_shows_note ----
+    const L = await newDevice('LC');
+    await L.view(1000, 1000);
+    await L.open(baseC + '/');
+    await L.eval(`localStorage.setItem('evd.labs.codes', 'on')`);
+    await L.reload();
+    await L.waitFor('document.getElementById("btn-start-local")', 'welcome (codes, local)');
+    await L.click('#btn-start-local');
+    await L.fill('#pass', 'local codes passphrase'); await L.click('#btn-create-local');
+    await L.waitFor('document.getElementById("kit-saved")', 'kit (local)');
+    await L.click('#kit-saved'); await L.click('#btn-kit-continue');
+    await L.waitFor('document.getElementById("btn-signin")', 'the Sign-in button in this-browser mode');
+    assert.equal(await L.eval('!!document.getElementById("btn-logout")'), false, 'no Log out for a browser-only drive (codes need a node)');
+    await L.click('#btn-signin');
+    await L.waitFor('document.getElementById("codes-local")', 'the browser-only note');
+    assert.equal(await L.text('#codes-local'), 'Codes need a node. This drive lives only in this browser, so nothing can check them. Move it to a node first to use them.');
+    assert.equal(await L.eval('!!document.getElementById("remember-mode")'), false, 'no Sign-in setting with only the codes switch on');
+    await shot(L, 'codes-browser-only.png');
+    console.log('browser test: codes browser_only_shows_note ok');
+
+    // ---- a node without --totp: the section says so ----
+    const N = await newDevice('NC');
+    await N.view(1000, 1000);
+    await connect(N, baseN);
+    await N.waitFor(`document.getElementById("node").value === ${JSON.stringify(baseN)}`, 'node address (no codes)');
+    await N.fill('#pass', 'no codes passphrase'); await N.fill('#setup-code', SETUP); await N.click('#btn-create');
+    await N.waitFor('document.getElementById("kit-saved")', 'kit (no codes)');
+    await N.click('#kit-saved'); await N.click('#btn-kit-continue');
+    await N.waitFor(isUnlockedC, 'drive (no codes)');
+    await openDevicesC(N);
+    await N.eval(`document.getElementById('labs-codes').click()`);
+    await N.waitFor('document.getElementById("codes-node")', 'the node does not check codes');
+    assert.equal(await N.text('#codes-node'), 'Your node does not check codes. Whoever runs it can start it with --totp.');
+    await N.click('#btn-devices-back');
+    await N.waitFor('document.getElementById("btn-logout")', 'Log out shown with the codes switch');
+    await N.click('#btn-logout');
+    await statusHasC(N, 'Logged out.', 'Log out against a node without codes');
+    assert.equal(await N.eval('localStorage.getItem("evd.endSession")'), null, 'nothing left to send: the node has no sessions to end');
+    console.log('browser test: codes on a node without --totp ok (the section says so; Log out works)');
+
+    // nothing secret in the page, storage or console; no policy errors
+    for (const d of [P, Q, K]) {
+      const where = await d.eval(`JSON.stringify([document.documentElement.outerHTML, Object.values(localStorage), Object.values(sessionStorage), document.cookie])`);
+      for (const t of [oldPhone.replace(/ /g, ''), newPhone.replace(/ /g, ''), ...recovery, ...recovery2]) {
+        assert.ok(!where.includes(t), `${d.name}: a code secret is in the page or storage`);
+        assert.ok(![...d.logs, ...d.said].some((l) => l.includes(t)), `${d.name}: a code secret is in the console`);
+      }
+    }
+    const cp = devices.flatMap((d) => d.logs.map((l) => `${d.name}: ${l}`)).filter((l) => /Content.Security.Policy|Trusted ?Type|TrustedHTML|TrustedScript|require-trusted-types|Refused to/i.test(l));
+    assert.deepEqual(cp, [], 'CSP or Trusted Types violations (codes)');
+    for (const d of [P, Q, K, L, N]) await d.close();
+    console.log('browser test: codes ok (no code secret in page, storage or console after use; no CSP or Trusted Types errors)');
+  }
+  if (process.env.ONLY === 'codes') throw ONLY_DONE;
 
   // Welcome screen: two choices
   await A.view(1000, 760);

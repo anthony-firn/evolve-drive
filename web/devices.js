@@ -10,6 +10,8 @@
 // use "Remove this device". Revoking stops the device syncing; it keeps the keys it already held.
 //
 // With the Labs switch "stay signed in" on, the screen also has the Sign-in setting (signInSection, see web/auth.js).
+// With the Labs switch "authenticator codes" on, it has the codes section (web/codes.js), and while codes are on a device
+// the node will ask for a code shows "Needs a code" with "Let in" (this device types the code for it).
 
 import { labsOn as rememberOn, settings, effective, describe, origin, sharedNote, UNKNOWN, IDLE_MINUTES } from './auth.js';
 
@@ -35,6 +37,7 @@ export function ago(secs, now = Date.now() / 1000) {
  * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename(), labs, remember }.
  * `rename(label)` asks for and stores this device's own label. `labs`: { on(), set(on) } for the "Change passphrase"
  * test feature, kept on this device only. `remember`: { set(on), apply(settings) } for the "stay signed in" test feature.
+ * `codes`: { on(), set(on), section(), letIn(device, name) } for the "authenticator codes" test feature.
  */
 export async function devicesScreen(api) {
   const { h, show, say } = api;
@@ -58,26 +61,33 @@ export async function devicesScreen(api) {
           h('button', { class: 'dev-revoke-yes danger', onclick: () => doRevoke(d.device, name) }, 'Yes, revoke'),
           h('button', { class: 'dev-revoke-no', onclick: () => { confirming = null; draw(); } }, 'Cancel'));
       } else {
+        if (d.marked === false) actions.push(h('button', { class: 'dev-letin', onclick: () => api.codes.letIn(d.device, name).then(draw, (e) => say(String(e.message || e), true)) }, 'Let in'));
         actions.push(h('button', { class: 'dev-revoke', onclick: () => { confirming = d.device; draw(); } }, 'Revoke'));
       }
       return h('tr', { class: 'dev', 'data-device': d.device },
         h('td', { class: 'dev-name' }, h('span', { class: 'dev-label' }, name), mine ? h('span', { class: 'badge' }, 'This device') : [],
+          d.marked === false && !mine ? h('span', { class: 'badge needs-code' }, 'Needs a code') : [],
           h('div', { class: 'muted' }, `Key ${fingerprint(d.device)}`)),
         h('td', { class: 'dev-times muted' }, `Added ${d.added ? day(d.added) : 'unknown'}`, h('br'), `Last used ${ago(d.last_seen)}`),
         h('td', { class: 'dev-actions' }, actions));
     });
     const signIn = api.remember && rememberOn() ? await signInSection(api) : '';
+    const codes = api.codes && api.codes.on() ? await api.codes.section() : '';
     show(h('section', {},
       h('h2', {}, 'Devices'),
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),
       h('table', { id: 'devices' }, h('tbody', {}, rows)),
       h('p', { class: 'muted' }, 'Revoking a device stops it syncing. Anything it already holds, including the keys, stays with it, so revoke a lost or untrusted device and treat what it could open as exposed. An AI assistant added with evolve-drive-mcp shows up here as "AI assistant (computer name)".'),
       signIn,
+      codes,
       api.labs ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-change-pass', checked: api.labs.on(), onchange: (ev) => api.labs.set(ev.target.checked) }),
         ' Labs: show "Change passphrase" under your drive (still being tested; this device only)')) : '',
       api.remember ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-remember', checked: rememberOn(),
         onchange: (ev) => api.remember.set(ev.target.checked).then(draw, (e) => say(String(e.message || e), true)) }),
         ' Labs: stay signed in on this device, and show "Log out" (still being tested; this browser only)')) : '',
+      api.codes ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-codes', checked: api.codes.on(),
+        onchange: (ev) => { api.codes.set(ev.target.checked); draw().catch((e) => say(String(e.message || e), true)); } }),
+        ' Labs: authenticator codes from your phone, and show "Log out" (still being tested; this device only; your node must run with --totp)')) : '',
       h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => api.back() }, 'Back'))));
   };
   const doRevoke = async (key, name) => {

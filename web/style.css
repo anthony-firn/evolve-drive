@@ -323,3 +323,18 @@ label.palbtn { margin: 0; }
 /* the Sign-in setting (Labs "stay signed in", web/auth.js) */
 #signin { margin: 1rem 0; }
 #signin select { max-width: 100%; }
+
+/* authenticator codes (Labs; web/codes.js) */
+.qr-box { background: #fff; display: inline-block; padding: 0; border-radius: 6px; line-height: 0; }
+.qr-box svg.qr { width: 220px; height: 220px; display: block; }
+#codes-recovery { margin: 0; padding-left: 1.6em; columns: 2; column-gap: 2em; }
+#codes-recovery li { margin: .2em 0; }
+.code-dialog { max-width: 30em; }
+.code-dialog #code-input { font-size: 1.3em; letter-spacing: .12em; width: 100%; }
+.code-dialog #code-error:empty { display: none; }
+button.link { background: none; border: none; padding: 0; color: inherit; text-decoration: underline; cursor: pointer; }
+.badge.needs-code { border-color: var(--danger); color: var(--danger); }
+#code-error, #codes-error { color: var(--danger); }
+#codes-error:empty { display: none; }
+#codes { margin-top: 1.5em; }
+#codes select { margin: .3em 0 .8em; }

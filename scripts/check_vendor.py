@@ -54,7 +54,17 @@ def main():
     problems = []
     patches = tomllib.loads((ROOT / 'Cargo.toml').read_text()).get('patch', {}).get('crates-io', {})
     lock = tomllib.loads((ROOT / 'Cargo.lock').read_text())['package']
-    records = {f'{r["name"]}-{r["version"]}': r for r in json.loads((ROOT / 'THIRD_PARTY.json').read_text())['items']}
+    items = json.loads((ROOT / 'THIRD_PARTY.json').read_text())['items']
+    records = {f'{r["name"]}-{r["version"]}': r for r in items if r['path'].startswith('vendor/')}
+    # files vendored elsewhere (web/qr.js): unchanged from the recorded artefact, with a permissive licence
+    for r in items:
+        if r['path'].startswith('vendor/'):
+            continue
+        f = ROOT / r['path']
+        if not f.is_file() or sha256(f.read_bytes()) != r.get('artefact_sha256'):
+            problems.append(f'{r["path"]}: missing, or not the SHA-256 THIRD_PARTY.json records')
+        if not permissive(r.get('licence', '')):
+            problems.append(f'{r["path"]}: licence {r.get("licence")!r} is not Apache-2.0, MIT, BSD or ISC')
     vendored = {p.name for p in VENDOR.iterdir() if p.is_dir()}
 
     patched = {}
@@ -130,7 +140,7 @@ def main():
     if problems:
         sys.exit(1)
     size = sum(p.stat().st_size for p in VENDOR.rglob('*') if p.is_file())
-    print(f'{len(vendored)} vendored crates ({size / 1e6:.1f} MB) match Cargo.toml, Cargo.lock and THIRD_PARTY.json'
+    print(f'{len(vendored)} vendored crates ({size / 1e6:.1f} MB) and {len(items) - len(records)} vendored file(s) match Cargo.toml, Cargo.lock and THIRD_PARTY.json'
           + (', and their crates.io packages' if registry else ''))
 
 

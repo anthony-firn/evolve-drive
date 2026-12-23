@@ -6,13 +6,14 @@ import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask, closeMenu } from
 import { LocalStore } from './localstore.js';
 import { devicesScreen, signInSection } from './devices.js';
 import * as auth from './auth.js';
-import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor } from './pkg/evolve_drive_wasm.js';
+import * as codes from './codes.js';
+import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor, totpKeyFor, totpSetup } from './pkg/evolve_drive_wasm.js';
 
 const CHUNK = 256 * 1024;
 const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
 // device: this device's keys, device seal v2. secret and state: what earlier versions kept (the device state v1 with the
 // Secret Key in plain text beside it); read only to move a device to v2, see openDevice.
-const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS };
+const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS, endSession: 'evd.endSession' };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 
@@ -66,14 +67,14 @@ const enc = new TextEncoder();
 // Raw call to a node over HTTP(S). Signed unless the endpoint is one of the unauthenticated ones.
 // An error answer carries `status` and the parsed JSON body as `data`. No redirect is followed: these calls carry
 // signatures, the setup code, the recovery token or encrypted data, and a node never redirects its API.
-async function nodeCall(method, path, body, { signed = true, raw = false, headers = {} } = {}) {
+async function nodeCallOnce(method, path, body, { signed = true, raw = false, headers = {} } = {}) {
   const bytes = body == null ? new Uint8Array(0) : body instanceof Uint8Array ? body : enc.encode(JSON.stringify(body));
   const hd = { ...headers };
   if (signed) {
     const a = JSON.parse(engine.sign(method, path, bytes, Math.floor(Date.now() / 1000)));
     Object.assign(hd, { 'x-evd-account': a.account, 'x-evd-device': a.device, 'x-evd-time': a.time, 'x-evd-sig': a.sig });
   }
-  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || method === 'DELETE' ? undefined : bytes, redirect: 'error', signal: aborter.signal });
+  const res = await fetch(node + path, { method, headers: hd, body: method === 'GET' || (method === 'DELETE' && body == null) ? undefined : bytes, redirect: 'error', signal: aborter.signal });
   if (!res.ok) {
     let msg = res.status, data = null;
     try { data = await res.json(); msg = (data && data.error) || msg; } catch { /* not json */ }
@@ -83,6 +84,17 @@ async function nodeCall(method, path, body, { signed = true, raw = false, header
     throw e;
   }
   return raw ? new Uint8Array(await res.arrayBuffer()) : res.json();
+}
+// A node with authenticator codes on asks a device without a mark for a code (401 "code required"): the code prompt
+// opens (one for every call waiting), and once the node takes the code the call is made again. `noCode`: the caller
+// handles it.
+const codeNeeded = (e) => !!e && e.status === 401 && !!e.data && e.data.error === 'code required';
+async function nodeCall(method, path, body, opts = {}) {
+  try { return await nodeCallOnce(method, path, body, opts); } catch (e) {
+    if (!codeNeeded(e) || opts.signed === false || opts.noCode || !engine) throw e;
+    await codeRequired();
+    return nodeCallOnce(method, path, body, opts);
+  }
 }
 // All sync traffic goes through here. In "this browser" mode the same endpoints are answered by IndexedDB.
 async function call(method, path, body, opts = {}) {
@@ -258,6 +270,7 @@ async function opened(withPassphrase, t = 0) {
   const here = sameScreen();
   openedAt = t || Date.now();
   if (mode === 'local') local = await LocalStore.open(engine.accountId());
+  await endSessionLeft();
   await restorePending();
   if (auth.labsOn()) {
     const e = await rememberMode();
@@ -303,8 +316,9 @@ function dropKeys(seal) {
   closeMenu();
   for (const d of document.querySelectorAll('.shade')) d.remove();
   auth.stopIdle();
-  aborter.abort();
+  aborter.abort(); // also closes a code prompt (its promise rejects)
   aborter = new AbortController();
+  codeAsk = null;
   const old = engine;
   engine = null;
   if (old) { if (seal) seal(old); old.free(); }
@@ -328,11 +342,29 @@ async function lockNow(here, why = '') {
   if (lost) say('Some changes had not been sent yet and could not be kept for the next unlock.', true);
 }
 const idleLock = () => guarded(() => lockNow(true, 'Locked after a time without use.'));
-// Log out, from the drive or the lock screen.
+// Log out, from the drive or the lock screen. With codes (Labs) the node is told too, so it asks this device for a code
+// next time; a Log out it cannot hear now (no node, or Drive locked) is sent first at the next unlock.
+const showLogOut = () => auth.labsOn() || (mode !== 'local' && codes.labsOn());
 async function logOut() {
+  let told = '';
+  if (mode !== 'local' && codes.labsOn()) {
+    localStorage.setItem(LS.endSession, engine ? engine.accountId() : 'next');
+    told = engine ? await endSessionLeft() : 'kept';
+  }
   if (engine) await lockNow(true); else await auth.lockAll().catch(() => {});
   await auth.wipe();
-  say('Logged out. This browser no longer keeps you signed in.');
+  say([auth.labsOn() ? 'Logged out. This browser no longer keeps you signed in.' : 'Logged out.',
+    told === 'ended' ? 'Your node will ask this device for a code next time.' : told === 'kept' ? 'Your node will ask this device for a code after the next unlock.' : ''].join(' ').trim());
+}
+/** Sends a Log out the node has not heard yet. 'ended', 'kept' (no answer: sent at the next unlock), 'none' (the node has no codes) or ''. */
+async function endSessionLeft() {
+  const left = localStorage.getItem(LS.endSession);
+  if (!left || mode === 'local' || (left !== 'next' && left !== engine.accountId())) return '';
+  let r = 'ended';
+  try { await nodeCallOnce('POST', `/v2/accounts/${engine.accountId()}/sessions/end`, {}); }
+  catch (e) { if (!e.status || e.status >= 500) return 'kept'; r = 'none'; } // 404: a node without --totp
+  localStorage.removeItem(LS.endSession);
+  return r;
 }
 // Remove this device in another tab: believed only once this device's keys are really gone. The message can arrive
 // before this tab sees them go, so their removal is heard too.
@@ -376,7 +408,8 @@ async function applySignIn(s) {
 const rememberApi = () => ({ set: setRemember, apply: applySignIn });
 function signInScreen() {
   clearInterval(pollTimer);
-  return guarded(async () => show(h('section', {}, await signInSection({ h, say, remember: rememberApi() }),
+  return guarded(async () => show(h('section', {}, auth.labsOn() ? await signInSection({ h, say, remember: rememberApi() }) : '',
+    codes.labsOn() ? h('div', { id: 'codes' }, h('h3', {}, 'Authenticator codes'), h('p', { id: 'codes-local' }, codes.BROWSER_ONLY)) : '',
     h('div', {}, h('button', { id: 'btn-signin-back', onclick: () => driveScreen() }, 'Back')))));
 }
 
@@ -524,7 +557,7 @@ function unlockScreen() {
         : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
       if (confirm(msg)) { forgetDevice().catch(() => {}); node = ''; welcomeScreen(); }
     } }, 'Remove this device'),
-    auth.labsOn() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : '')));
+    showLogOut() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : '')));
 }
 
 function recoverScreen() {
@@ -540,17 +573,126 @@ function recoverScreen() {
       const secret = document.getElementById('rec-secret').value;
       const pass = document.getElementById('rec-pass').value;
       say('Opening keyring...');
-      // The node hands out the sealed keyring only against a token derived from the Secret Key.
+      // The node hands out the sealed keyring only against a token derived from the Secret Key; with codes on, also
+      // against a grant for one keyring read and one device add, which a code buys (kitCode).
       const token = recoveryTokenFor(secret);
-      const sealed = await nodeCall('GET', `/v1/accounts/${acc}/keyring`, null, { signed: false, headers: { 'x-evd-recovery': token } });
-      engine = Engine.recover(acc, JSON.stringify(sealed), pass, secret); openedAt = Date.now();
+      const at = `${node} ${acc} ${token}`;
+      if (!kitHeld || kitHeld.at !== at) kitHeld = { at, sealed: null, grant: '', code: null };
+      const held = kitHeld;
+      const kitHeaders = () => ({ 'x-evd-recovery': token, ...(held.grant ? { 'x-evd-grant': held.grant } : {}) });
+      const kitCall = async (method, path, body) => {
+        try { return await nodeCall(method, path, body, { signed: false, headers: kitHeaders() }); } catch (e) {
+          if (!codeNeeded(e)) throw e;
+          say('');
+          const r = await kitCode(acc, token, secret);
+          if (!r) throw new Error('Your node asks for a code from your authenticator app before it lets a new device in.');
+          held.grant = r.grant; held.code = r;
+          return nodeCall(method, path, body, { signed: false, headers: kitHeaders() });
+        }
+      };
+      // after a code, a mistyped passphrase does not cost another code: the keyring read is kept for the next try
+      held.sealed = held.sealed || await kitCall('GET', `/v1/accounts/${acc}/keyring`, null);
+      engine = Engine.recover(acc, JSON.stringify(held.sealed), pass, secret); openedAt = Date.now();
       const d = JSON.parse(engine.recoveredDeviceJson());
-      await nodeCall('POST', `/v1/accounts/${acc}/devices`, d, { signed: false, headers: { 'x-evd-recovery': engine.recoveryToken() } });
+      await kitCall('POST', `/v1/accounts/${acc}/devices`, d);
+      kitHeld = null;
       saveDevice(pass);
       say('');
       await driveScreen();
+      if (held.code) afterCode(held.code);
     }) }, 'Sign in'), h('button', { onclick: nodeScreen }, 'Back'))));
 }
+
+// The Emergency Kit sign-in in progress: { at (node, account, token), sealed keyring, grant, code reply }.
+let kitHeld = null;
+/** The code prompt of an Emergency Kit sign-in: resolves to the node's reply (with the grant), or null for Back. */
+function kitCode(acc, token, secret) {
+  return codes.askCode(h, { title: 'Your node asks for a code', intro: 'Codes are on for this drive. Type the 6-digit code from your authenticator app.', remember: true, cancel: 'Back', signal: aborter.signal,
+    submit: (code, remember) => nodeCallOnce('POST', `/v2/accounts/${acc}/totp/verify`, { key: totpKeyFor(secret), code, remember }, { signed: false, headers: { 'x-evd-recovery': token } }) });
+}
+
+// ---- authenticator codes (Labs; web/codes.js, docs/DESIGN.md "Signing in") ----
+let codeAsk = null; // the code prompt open now: every call that meets "code required" waits for this one
+function codeRequired() {
+  codeAsk = codeAsk || promptCode().finally(() => { codeAsk = null; });
+  return codeAsk;
+}
+const totpPath = () => `/v2/accounts/${engine.accountId()}/totp`;
+const verify = (body) => nodeCallOnce('POST', `${totpPath()}/verify`, { key: engine.totpKey(), ...body });
+async function promptCode() {
+  const ep = epoch;
+  const r = await codes.askCode(h, { title: 'Enter the 6-digit code', intro: 'Your node asks this device for the code from your authenticator app before it syncs.', remember: true, cancel: 'Lock', signal: aborter.signal,
+    submit: (code, remember) => verify({ code, remember }) });
+  if (!r) {
+    if (ep === epoch) { if (auth.labsOn()) await lockNow(true); else { dropKeys(); unlockScreen(); } }
+    throw new Error('Locked.');
+  }
+  afterCode(r);
+}
+/** After a code was taken: wrong codes typed since the last right one, and a used recovery code's next step. */
+function afterCode(r) {
+  if (r.failed) say(codes.failedNote(r.failed), true);
+  if (!r.recovery) return;
+  const text = `Recovery code used, ${r.codes_left ? r.codes_left : 'none'} left. Set up your new phone now.`;
+  codes.notice(h, text, [{ id: 'btn-phone-later', label: 'Later' }, { id: 'btn-phone-now', label: 'Set up my new phone', primary: true }])
+    .then((b) => { if (b === 'btn-phone-now' && engine) guarded(() => enrolCodes(true)); });
+}
+/**
+ * Replacing or turning off codes needs this device to have typed a code in the last 10 minutes (the node's "fresh"):
+ * if it has not, a code is asked for here first. `force`: ask even if the node said fresh (its answer just said no).
+ */
+async function ensureFresh(force = false) {
+  const s = await nodeCall('GET', totpPath());
+  if (s.fresh && !force) return;
+  const r = await codes.askCode(h, { title: 'Enter the 6-digit code', intro: 'To change your codes, type the code your authenticator app shows now, or a recovery code.', signal: aborter.signal,
+    submit: (code) => verify({ code, remember: s.remembered !== false }) });
+  if (!r) throw new Error('Nothing was changed.');
+  if (r.failed) say(codes.failedNote(r.failed), true);
+}
+async function withFresh(fn) {
+  try { return await fn(); } catch (e) { if (!codeNeeded(e)) throw e; }
+  await ensureFresh(true);
+  return fn();
+}
+async function enrolCodes(replacing) {
+  if (replacing) await ensureFresh();
+  const host = new URL(node).host;
+  clearInterval(pollTimer);
+  codes.enrolScreen({ h, show, say, guarded, host, replacing, setup: totpSetup(host),
+    send: (b) => withFresh(() => nodeCall('PUT', totpPath(), { key: engine.totpKey(), ...b }, { noCode: true })),
+    done: (msg) => showDevices().then(() => { if (msg) say(msg); }) });
+}
+const codesApi = () => ({
+  on: codes.labsOn, set: codes.setLabs,
+  section: async () => {
+    const info = await probeNode(node);
+    return codes.codesSection({ h, checks: !!(info && Array.isArray(info.auth) && info.auth.includes('totp-1')),
+      status: () => nodeCall('GET', totpPath()),
+      enrol: (replacing) => guarded(() => enrolCodes(replacing)),
+      setAsk: (ask) => guarded(async () => {
+        await ensureFresh();
+        await withFresh(() => nodeCall('PUT', totpPath(), { key: engine.totpKey(), ask }, { noCode: true }));
+        say('Saved.');
+      }).then(() => showDevices()),
+      signOutOthers: () => guarded(async () => {
+        await nodeCall('POST', `/v2/accounts/${engine.accountId()}/sessions/end`, { others: true });
+        await showDevices();
+        say('Signed out. Your other devices ask for a code before they sync again.');
+      }),
+      turnOff: () => guarded(async () => {
+        if (!confirm('Turn off codes? Your node stops asking for them, and your recovery codes stop working.')) return;
+        await ensureFresh();
+        await withFresh(() => nodeCall('DELETE', totpPath(), { key: engine.totpKey() }, { noCode: true }));
+        await showDevices();
+        say('Codes are off.');
+      }) });
+  },
+  letIn: async (device, name) => {
+    const r = await codes.askCode(h, { title: `Let ${name} in`, intro: 'Type the code your authenticator app shows now. That device can then sync without typing one.', signal: aborter.signal,
+      submit: (code) => verify({ code, device }) });
+    if (r) say(`${name} can sync now.`);
+  },
+});
 
 // ---- pairing a new device (PAKE, see docs/DESIGN.md) ----
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -835,12 +977,12 @@ function render() {
     h('section', { class: 'foot' },
       mode === 'local'
         ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.'),
-          auth.labsOn() ? h('button', { id: 'btn-signin', onclick: signInScreen }, 'Sign-in') : '']
+          auth.labsOn() || codes.labsOn() ? h('button', { id: 'btn-signin', onclick: signInScreen }, 'Sign-in') : '']
         : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices'),
           labsPass() ? h('button', { id: 'btn-change-pass', onclick: changePassScreen }, 'Change passphrase') : ''],
       h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await syncRender(); say('Synced.'); }) }, 'Sync now'),
       h('button', { id: 'btn-lock', onclick: () => { if (auth.labsOn()) return guarded(() => lockNow(true)); dropKeys(); unlockScreen(); } }, 'Lock'),
-      auth.labsOn() ? h('button', { id: 'btn-logout', onclick: () => guarded(logOut) }, 'Log out') : ''));
+      showLogOut() ? h('button', { id: 'btn-logout', onclick: () => guarded(logOut) }, 'Log out') : ''));
 }
 
 async function upload(files) {
@@ -889,7 +1031,7 @@ function showDevices() {
   closeSheet();
   pushRoute('#/'); // Back in the browser returns to where you were
   return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice,
-    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) }, remember: rememberApi() }));
+    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) }, remember: rememberApi(), codes: codesApi() }));
 }
 
 // ---- change passphrase (Labs: shown only when ticked on the Devices screen; node mode only) ----
@@ -947,7 +1089,9 @@ async function changePassphrase() {
 async function readKeyring() {
   let res, sealed;
   try {
-    res = await fetch(`${node}${acct()}/keyring`, { headers: { 'x-evd-recovery': engine.recoveryToken() }, redirect: 'error', cache: 'no-store', signal: aborter.signal });
+    const a = JSON.parse(engine.sign('GET', `${acct()}/keyring`, new Uint8Array(0), Math.floor(Date.now() / 1000)));
+    const signedBy = { 'x-evd-account': a.account, 'x-evd-device': a.device, 'x-evd-time': a.time, 'x-evd-sig': a.sig };
+    res = await fetch(`${node}${acct()}/keyring`, { headers: { 'x-evd-recovery': engine.recoveryToken(), ...signedBy }, redirect: 'error', cache: 'no-store', signal: aborter.signal });
     sealed = await res.text();
   } catch { return null; }
   if (!res.ok) throw new Error(`Your node did not send the keyring (${res.status}). ${NOTHING}`);
