@@ -144,9 +144,14 @@ impl World {
     }
     /// ... and starts it again on the same address with the same data.
     fn start_node(&mut self) {
+        self.start_node_with(false);
+    }
+    /// The same, checking authenticator codes (`--totp`) or not.
+    fn start_node_with(&mut self, totp: bool) {
         let mut cfg = Config::new(self.node_dir.path().to_path_buf());
         cfg.setup_code = Some(SETUP.into());
         cfg.max_accounts = 10;
+        cfg.totp = totp;
         let addr = self.url.trim_start_matches("http://").parse().unwrap();
         self.node = Some(spawn(cfg, addr).unwrap());
     }
@@ -457,6 +462,41 @@ fn demo_node() {
     while !out.join("stop").exists() {
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// Codes turned on from another device: this program's device must type one (`code`), and until then a tool says how.
+#[test]
+fn a_node_with_codes_asks_and_the_code_command_answers() {
+    use evolve_drive_core::totp;
+    let mut w = world();
+    w.stop_node();
+    w.start_node_with(true);
+    let secret = totp::new_secret();
+    let (recovery, hashes) = totp::recovery_codes();
+    let step = state::now_secs() / totp::PERIOD;
+    w.client.totp_enable(&w.a, &secret, &totp::code_at(&*secret, step), &hashes).unwrap();
+
+    let mut s = Server::start(&w.dir(), &[]);
+    let e = s.tool("drive_make_folder", json!({ "path": "/Blocked" })).and_then(|_| s.tool("drive_list", json!({}))).unwrap_err();
+    assert!(e.contains("evolve-drive-mcp code") && e.contains("Let in"), "{e}");
+    s.stop();
+
+    let code = |typed: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_evolve-drive-mcp")).args(["--state-dir", w.dir().to_str().unwrap(), "code"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(format!("{typed}\n").as_bytes()).unwrap();
+        let o = child.wait_with_output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
+    };
+    let (ok, out) = code(&totp::code_at(&*secret, step)); // the code codes were turned on with: used
+    assert!(!ok && out.contains("did not take that code"), "{out}");
+    let (ok, out) = code(&recovery[0]);
+    assert!(ok && out.contains("can sync again") && out.contains("1 failed code attempt") && out.contains("Recovery code used, 9 left"), "{out}");
+
+    let mut s = Server::start(&w.dir(), &[]);
+    s.tool("drive_make_folder", json!({ "path": "/Allowed" })).unwrap();
+    s.stop();
+    w.client.sync(&mut w.a).unwrap();
+    assert!(w.a.list(None).unwrap().iter().any(|e| e.name == "Allowed"));
 }
 
 fn run_bin(dir: &std::path::Path, args: &[&str]) -> std::process::Output {

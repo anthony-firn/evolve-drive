@@ -12,6 +12,8 @@ USAGE
                                                    node URL is https://, or http:// only to this computer (localhost)
   evolve-drive-mcp status [--check]                show the paired account, node and last sync (--check asks the node)
   evolve-drive-mcp unpair [--local-only]           revoke this device on the node, then move the local state aside
+  evolve-drive-mcp code                            type a code from your authenticator app (or a recovery code) when
+                                                   your node asks this device for one (codes on, node run with --totp)
   evolve-drive-mcp [serve] [options]               run the MCP server on stdin/stdout (what AI clients start)
 
 SERVE OPTIONS
@@ -71,7 +73,7 @@ fn parse() -> Result<Args, String> {
             "--older-app" => a.older_app = true,
             "--timeout-secs" => a.timeout = val("--timeout-secs")?.parse().map_err(|_| "--timeout-secs needs a number".to_string())?,
             s if s.starts_with("--") => return Err(format!("unknown option {s} (see --help)")),
-            s if a.cmd.is_empty() && matches!(s, "pair" | "status" | "unpair" | "serve") => a.cmd = s.to_string(),
+            s if a.cmd.is_empty() && matches!(s, "pair" | "status" | "unpair" | "code" | "serve") => a.cmd = s.to_string(),
             s => a.pos.push(s.to_string()),
         }
     }
@@ -156,6 +158,38 @@ fn status(a: &Args, dir: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// `code`: asks for a code on the terminal and sends it, so the node lets this device sync (it answered "code required").
+/// Not taken as an argument, so it stays out of the shell's history.
+fn code(dir: &PathBuf) -> Result<(), String> {
+    use std::io::BufRead;
+    let (m, d) = state::load(dir)?;
+    let c = Client::new(&m.node)?;
+    println!("Your node asks this device for a code. Type the 6-digit code from your authenticator app,");
+    println!("or one of your recovery codes if you lost your phone, then press Enter:");
+    let mut line = String::new(); // a code works once: the node takes it, or it was wrong
+    std::io::stdin().lock().read_line(&mut line).map_err(|e| format!("cannot read the code: {e}"))?;
+    let typed = line.trim();
+    if typed.is_empty() {
+        return Err("no code typed; nothing was sent".into());
+    }
+    match c.totp_verify(&d, typed, None) {
+        Ok((failed, left)) => {
+            println!("The node took the code: this device can sync again.");
+            if failed > 0 {
+                println!("{failed} failed code attempt(s) since you last signed in.");
+            }
+            if !evolve_drive_core::totp::is_code(typed) {
+                println!("Recovery code used, {left} left. Set up your new phone now (web app: Devices, Set up a new phone).");
+            }
+            Ok(())
+        }
+        Err(e) if e.contains("wrong code") => Err("the node did not take that code (wrong, or used before). Wait for the next code and run this again.".into()),
+        Err(e) if e.starts_with("429") && e.contains("wrong codes") => Err("too many wrong codes, so the node waits before it takes another. Try again later.".into()),
+        Err(e) if e.starts_with("409") || e.starts_with("404") => Err("this device's node does not ask for codes (codes are off, or it does not run with --totp).".into()),
+        Err(e) => Err(evolve_drive_mcp::session::node_error("cannot send the code", &e)),
+    }
+}
+
 fn unpair(a: &Args, dir: &PathBuf) -> Result<(), String> {
     if !state::exists(dir) {
         return Err(format!("no paired device in {}", dir.display()));
@@ -222,6 +256,7 @@ fn main() {
             "pair" => pair(&a, &dir),
             "status" => status(&a, &dir),
             "unpair" => unpair(&a, &dir),
+            "code" => code(&dir),
             _ => serve(&a, &dir),
         }
     });

@@ -343,5 +343,8 @@ The node must be running whenever the AI works. Keep the Emergency Kit safe as u
   drive key, so the whole history is not downloaded again on every start. If that file ever cannot be opened it is moved
   aside (`drive.cache.unreadable-<time>`) and the drive is fetched again from the node; anything not yet uploaded that was
   only in that file is lost.
+- *"the node asks this device for a code from your authenticator app"*: your drive has authenticator codes on (a node
+  run with `--totp`). Run `evolve-drive-mcp code` in a terminal and type the code from your phone (or a recovery
+  code), or choose **Let in** beside the AI device on the web app's Devices screen. Then call the tool again.
 - *"another evolve-drive-mcp is already using ..."*: a second server, `pair` or `unpair` is running on the same state
   folder. Stop the other one, or give each its own `--state-dir`.

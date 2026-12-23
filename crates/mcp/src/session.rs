@@ -12,6 +12,7 @@ use std::path::PathBuf;
 pub fn node_error(what: &str, err: &str) -> String {
     eprintln!("evolve-drive-mcp: {what}: {err}");
     let why = match status_of(err) {
+        Some(401) if err.contains("code required") => "the node asks this device for a code from your authenticator app: run `evolve-drive-mcp code` in a terminal, or choose \"Let in\" beside this device on the web app's Devices screen".to_string(),
         Some(403) => "the node answered with HTTP status 403 (it does not accept this device: was it revoked?)".to_string(),
         Some(429) => "the node answered with HTTP status 429 (too many requests: try again in a minute)".to_string(),
         Some(507) => "the node answered with HTTP status 507 (the account's storage on the node is full)".to_string(),
