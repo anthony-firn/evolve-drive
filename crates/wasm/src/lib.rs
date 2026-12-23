@@ -136,10 +136,11 @@ impl Engine {
         Ok(json(&js(self.d.seal_device(passphrase, KdfParams::DEFAULT))?))
     }
     /// D (32 bytes), once this engine was opened or sealed with device seal v2, for the page to wrap under its
-    /// non-extractable key. The page zeroes the array right after.
+    /// non-extractable key. The page zeroes the array right after. Copied from the key's own memory (zeroed when the
+    /// engine is freed) straight into a JS array: no Rust copy is made, so none is left in freed memory.
     #[wasm_bindgen(js_name = deviceKey)]
-    pub fn device_key(&self) -> Option<Vec<u8>> {
-        self.d.device_key().map(|k| k.0.to_vec())
+    pub fn device_key(&self) -> Option<js_sys::Uint8Array> {
+        self.d.device_key().map(|k| js_sys::Uint8Array::from(&k.0[..]))
     }
     #[wasm_bindgen(js_name = accountId)]
     pub fn account_id(&self) -> String {

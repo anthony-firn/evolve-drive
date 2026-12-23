@@ -1030,6 +1030,7 @@ name = "evolve-drive-wasm"
 version = "0.1.0"
 dependencies = [
  "evolve-drive-core",
+ "js-sys",
  "serde",
  "serde_json",
  "wasm-bindgen",
