@@ -16,6 +16,8 @@ jobs:
         run: cargo test --workspace --locked --features xlsx
       - name: Licences of dependencies
         run: python3 scripts/licenses.py
+      - name: Vendored crates match crates.io
+        run: python3 -I scripts/check_vendor.py --registry
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 60

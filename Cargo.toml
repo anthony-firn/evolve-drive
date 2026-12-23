@@ -1,13 +1,24 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/node", "crates/wasm", "crates/mcp", "crates/script"]
-exclude = ["spikes"]
+exclude = ["spikes", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
+
+# Vendored crates: built from the copies in vendor/, which scripts/check_vendor.py compares with the crates.io packages
+# pinned in THIRD_PARTY.json. Only the code that is compiled is vendored: ML-KEM (libcrux, for pairing v3 and the
+# post-quantum TLS group) and its libcrux dependencies.
+[patch.crates-io]
+libcrux-ml-kem = { path = "vendor/libcrux-ml-kem-0.0.13" }
+libcrux-sha3 = { path = "vendor/libcrux-sha3-0.0.13" }
+libcrux-intrinsics = { path = "vendor/libcrux-intrinsics-0.0.11" }
+libcrux-platform = { path = "vendor/libcrux-platform-0.0.5" }
+libcrux-secrets = { path = "vendor/libcrux-secrets-0.0.9" }
+libcrux-traits = { path = "vendor/libcrux-traits-0.0.11" }
 
 [profile.release]
 opt-level = "s"

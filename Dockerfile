@@ -9,6 +9,7 @@ RUN rustup target add wasm32-unknown-unknown \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY vendor ./vendor
 COPY crates ./crates
 COPY web ./web
 COPY scripts ./scripts

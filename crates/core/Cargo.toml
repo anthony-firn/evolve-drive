@@ -7,6 +7,9 @@ publish.workspace = true
 description = "Keys, encryption, chunking and the folder-tree CRDT for Evolve Drive"
 
 [dependencies]
+# ML-KEM-1024 for pairing v3 (FIPS 203; libcrux, verified with hax and F*). Vendored: see [patch.crates-io] in the
+# workspace Cargo.toml and scripts/check_vendor.py.
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 blake3 = { version = "1", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
