@@ -84,6 +84,8 @@ const downloads = join(tmp, 'downloads');
 const SHIFT = 8, CTRL = 2;
 
 const devices = [];
+// The status line of every other device, for timeout messages: a pairing stuck on one device failed on the other.
+const othersSay = async (me) => (await Promise.all(devices.filter((d) => d !== me).map((d) => d.eval('document.getElementById("status")?.textContent ?? ""').then((t) => ` ${d.name}="${t}"`, () => '')))).join('');
 // A new browser profile (an isolated context), or with `browserContextId` another tab of an existing one.
 async function newDevice(name, browserContextId) {
   if (!browserContextId) {
@@ -112,7 +114,7 @@ async function newDevice(name, browserContextId) {
     ctx: browserContextId,
     close: () => cdp.send('Target.closeTarget', { targetId }),
     async eval(expr) { const r = await s('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception?.description || r.exceptionDetails.text) + `\n  in ${name}: ${expr.slice(0, 160)}`); return r.result.value; },
-    async waitFor(expr, what, ms = 60000) { const t = Date.now(); for (;;) { const v = await dev.eval(`(() => { try { return ${expr}; } catch { return false; } })()`); if (v) return v; if (Date.now() - t > ms) throw new Error(`${name}: timed out waiting for ${what}. status="${await dev.eval('document.getElementById("status").textContent')}"`); await new Promise((r) => setTimeout(r, 150)); } },
+    async waitFor(expr, what, ms = 60000) { const t = Date.now(); for (;;) { const v = await dev.eval(`(() => { try { return ${expr}; } catch { return false; } })()`); if (v) return v; if (Date.now() - t > ms) throw new Error(`${name}: timed out waiting for ${what}. status="${await dev.eval('document.getElementById("status").textContent')}"${await othersSay(dev)}`); await new Promise((r) => setTimeout(r, 150)); } },
     click: (sel) => dev.eval(`document.querySelector(${JSON.stringify(sel)}).click()`),
     async fill(sel, v) { await dev.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); e.value = ${JSON.stringify(v)}; e.dispatchEvent(new Event('input', { bubbles: true })); })()`); },
     text: (sel) => dev.eval(`document.querySelector(${JSON.stringify(sel)})?.textContent ?? null`),
@@ -1994,7 +1996,7 @@ try {
     cdp.listeners.push((d) => {
       if (d.method === 'Network.requestWillBeSent') net.push(d.params.request.url);
       if (d.method === 'Target.attachedToTarget' && d.params.targetInfo.type === 'worker') {
-        cdp.send('Network.enable', {}, d.params.sessionId).then(() => cdp.send('Runtime.runIfWaitingForDebugger', {}, d.params.sessionId));
+        cdp.send('Network.enable', {}, d.params.sessionId).then(() => cdp.send('Runtime.runIfWaitingForDebugger', {}, d.params.sessionId)).catch(() => {}); // a worker stopped at once is gone
       }
     });
     await cdp.send('Network.enable', {}, A.session);
@@ -2411,8 +2413,18 @@ try {
     await C.click('#btn-pair-new');
     await C.waitFor('document.getElementById("pair-code")', 'pairing code on C');
     const ccode = await C.text('#pair-code');
+    // Hold the next sync request of A's poll (every 400 ms) until Add a device is open, then let it finish: that
+    // late tick must not draw the drive list over the Add a device screen (it once did, and pairing stalled).
+    await A.eval(`(() => { const f = window.fetch; let release; window.syncHeld = false; window.inFlight = 0;
+      const hold = new Promise((r) => { release = r; }); window.releaseSync = () => release();
+      window.fetch = async (u, o) => { window.inFlight++; try { if (!window.syncHeld && !String(u).includes('/v2/pair/')) { window.syncHeld = true; await hold; } return await f(u, o); } finally { window.inFlight--; } }; })()`);
+    await A.waitFor('window.syncHeld', 'a poll tick waiting for sync');
     await A.click('#btn-add-device');
     await A.waitFor('document.getElementById("approve-code")', 'approve screen');
+    await A.eval('window.releaseSync()');
+    await A.waitFor('window.inFlight === 0', 'the held tick done');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.ok(await A.eval('!!document.getElementById("approve-code")'), 'a late poll tick replaced the Add a device screen');
     await A.fill('#approve-code', ccode); await A.click('#btn-approve-lookup');
     await C.waitFor('document.getElementById("pair-pass")', 'grant opened on C');
     assert.match(await C.eval('document.getElementById("pair-label").value'), /^Browser/, 'a default name is offered');

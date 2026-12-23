@@ -12,6 +12,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Tests
         run: cargo test --workspace --locked
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24' # bundles OpenSSL 3.5, which has X25519MLKEM768
+      - name: TLS interop with OpenSSL (the MCP binary against hybrid-only, classical and AES-128-only servers)
+        run: |
+          cargo build --locked -p evolve-drive-mcp
+          TLS_INTEROP_REQUIRED=1 node tests/tls-interop.mjs
       - name: Tests with xlsx import and export
         run: cargo test --workspace --locked --features xlsx
       - name: Licences of dependencies

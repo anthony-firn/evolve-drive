@@ -3,6 +3,7 @@
 // hybrid can finish the handshake only if both sides compute the same shares and secret in the same order.
 // Needs: Node 22+ built with OpenSSL 3.5+ (else it skips and says why) and the MCP binary
 // (cargo build -p evolve-drive-mcp; or MCP=path). Run: node tests/tls-interop.mjs
+// With TLS_INTEROP_REQUIRED=1 (CI) a missing requirement fails instead of skipping.
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:https';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -12,13 +13,14 @@ import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const skip = (why) => {
+  if (process.env.TLS_INTEROP_REQUIRED === '1') { console.error(`tls interop: FAILED, ${why}`); process.exit(1); }
+  console.log(`tls interop: skipped, ${why}`); process.exit(0);
+};
 const [major, minor] = process.versions.openssl.split('.').map(Number);
-if (major < 3 || (major === 3 && minor < 5)) {
-  console.log(`tls interop: skipped, this Node uses OpenSSL ${process.versions.openssl} (X25519MLKEM768 needs 3.5 or newer; Node 22.20+ or 24 has it)`);
-  process.exit(0);
-}
+if (major < 3 || (major === 3 && minor < 5)) skip(`this Node uses OpenSSL ${process.versions.openssl} (X25519MLKEM768 needs 3.5 or newer; Node 22.20+ or 24 has it)`);
 const mcp = process.env.MCP || join(root, 'target/debug/evolve-drive-mcp');
-if (!existsSync(mcp)) { console.log(`tls interop: skipped, no MCP binary at ${mcp} (cargo build -p evolve-drive-mcp)`); process.exit(0); }
+if (!existsSync(mcp)) skip(`no MCP binary at ${mcp} (cargo build -p evolve-drive-mcp)`);
 const certs = join(root, 'crates/node/tests/tls');
 const tmp = mkdtempSync(join(tmpdir(), 'evd-tls-interop-'));
 process.on('exit', () => rmSync(tmp, { recursive: true, force: true }));

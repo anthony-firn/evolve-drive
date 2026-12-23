@@ -40,7 +40,12 @@ function h(tag, attrs = {}, ...kids) {
   for (const c of kids.flat()) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
 }
-function show(...nodes) { $app.replaceChildren(...nodes); }
+// Each new screen bumps `screen`; the drive list redrawing itself (render) does not. An async step that draws when it
+// is done takes sameScreen() before its first await and draws only if that screen is still up, so a late poll tick
+// or sync never replaces a screen opened meanwhile (Add a device, Devices...).
+let screen = 0;
+const sameScreen = () => { const s = screen; return () => s === screen; };
+function show(...nodes) { screen++; $app.replaceChildren(...nodes); }
 let sayTimer = 0;
 function say(msg, isError = false) {
   $status.textContent = msg; $status.className = isError ? 'error' : '';
@@ -230,6 +235,7 @@ addEventListener('pageshow', (ev) => { if (ev.persisted) recheck(); });
 
 /** Opens this device from a remembered sign-in, if a valid one is kept. True when it did. */
 async function resumeSaved() {
+  const here = sameScreen();
   const sealed = localStorage.getItem(LS.device);
   let account = '';
   try { account = JSON.parse(sealed).account; } catch { return false; }
@@ -238,6 +244,7 @@ async function resumeSaved() {
   const t0 = Date.now();
   const key = await auth.recall(account, e);
   if (!key) return false;
+  if (!here()) { key.fill(0); return false; } // another screen opened meanwhile: it stays
   try { engine = Engine.resume(sealed, key); }
   catch { await auth.forget(); return false; }
   finally { key.fill(0); }
@@ -248,6 +255,7 @@ async function resumeSaved() {
 
 /** After the keys are open, with the passphrase or a remembered sign-in. */
 async function opened(withPassphrase, t = 0) {
+  const here = sameScreen();
   openedAt = t || Date.now();
   if (mode === 'local') local = await LocalStore.open(engine.accountId());
   await restorePending();
@@ -260,7 +268,7 @@ async function opened(withPassphrase, t = 0) {
     }
     auth.watchIdle(e.idleMs, idleLock, withPassphrase);
   }
-  await driveScreen();
+  if (here()) await driveScreen(); // not over a screen opened meanwhile (a lock in another tab, a removal)
 }
 
 /** Keeps (or drops) the remembered sign-in for the current choice. D leaves the engine only as bytes, zeroed after. */
@@ -340,9 +348,10 @@ function listen() {
     if (t === 'removed') removedElsewhere();
     else if (t === 'settings') {
       if (!engine) return;
+      const here = sameScreen();
       if (auth.labsOn()) auth.watchIdle((await rememberMode()).idleMs, idleLock); else auth.stopIdle();
       // the drive's buttons show or hide Log out
-      if (!activeSheet && document.getElementById('btn-lock') && !document.querySelector('[data-editing], .menu, .shade')) render();
+      if (here() && !activeSheet && document.getElementById('btn-lock') && !document.querySelector('[data-editing], .menu, .shade')) render();
     } else if (!auth.labsOn()) {
       // switch off: lock messages and lock times are ignored (another app on a shared address can send them)
     } else if (t === 'lock') { if (engine) await lockNow(false, 'Locked in another tab.'); else auth.forgetTab(); }
@@ -701,7 +710,9 @@ addEventListener('popstate', () => { if (engine && !document.getElementById('ask
 async function driveScreen({ newSheet = false } = {}) {
   clearInterval(pollTimer);
   closeSheet();
+  const here = sameScreen();
   await guarded(sync);
+  if (!here()) return;
   if (newSheet) {
     // the first-run "New spreadsheet": land in a blank sheet; "Drive" in its bar goes to the list
     await guarded(async () => { const sid = engine.newSheet(undefined, 'Untitled spreadsheet'); await sync(); openSheetEntry(JSON.parse(engine.get(sid))); });
@@ -712,7 +723,9 @@ async function driveScreen({ newSheet = false } = {}) {
 function startPoll() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => guarded(async () => {
+    const here = sameScreen(); // clearInterval does not stop a tick already waiting for sync
     await sync();
+    if (!here()) return;
     if (activeSheet) activeSheet.refresh();
     else if (missing) { if (routeResolves()) showRoute(); } // the item may have synced since
     else if (!document.querySelector('[data-editing], .menu')) render();
@@ -754,14 +767,14 @@ const fmtDate = (ms) => (ms ? new Date(ms).toLocaleDateString(undefined, { year:
 const doRename = (e) => guarded(async () => {
   const n = await ask(`Rename ${e.kind === 'folder' ? 'folder' : 'item'}`, e.name, 'Rename');
   if (n == null || !n.trim() || n === e.name) return;
-  engine.rename(e.id, n); await sync(); render();
+  engine.rename(e.id, n); await syncRender();
 });
-const doDelete = (e) => guarded(async () => { if (confirm(`Delete ${e.name}?`)) { engine.remove(e.id); await sync(); render(); } });
-const doMove = (e, to) => guarded(async () => { engine.move(e.id, to || undefined); await sync(); render(); });
+const doDelete = (e) => guarded(async () => { if (confirm(`Delete ${e.name}?`)) { engine.remove(e.id); await syncRender(); } });
+const doMove = (e, to) => guarded(async () => { engine.move(e.id, to || undefined); await syncRender(); });
 const doOpen = (e) => { if (e.kind === 'folder') goFolder(e.id); else if (e.kind === 'sheet') openSheetEntry(e); else guarded(() => download(e)); };
 const doNewFolder = () => guarded(async () => {
   const n = await ask('New folder', '', 'Create'); if (n == null) return;
-  engine.mkdir(cwd || undefined, n); await sync(); render();
+  engine.mkdir(cwd || undefined, n); await syncRender();
 });
 const doNewSheet = () => guarded(async () => {
   const n = await ask('New spreadsheet', 'Untitled spreadsheet', 'Create'); if (n == null) return;
@@ -798,6 +811,8 @@ function row(e) {
     h('td', { class: 'ac' }, more));
 }
 
+async function syncRender() { const here = sameScreen(); await sync(); if (here()) render(); }
+
 function render() {
   const entries = JSON.parse(engine.list(cwd || undefined));
   const byId = (tr) => { const id = tr && tr.dataset.id; return id ? entries.find((x) => x.id === id) : null; };
@@ -812,7 +827,7 @@ function render() {
     else if (e && ev.key === 'F2') { ev.preventDefault(); doRename(e); }
   });
   const newBtn = h('button', { id: 'btn-new', type: 'button', class: 'primary', 'aria-haspopup': 'menu', onclick: () => openMenuAt(newBtn, newItems()) }, icon('plus'), 'New');
-  show(
+  $app.replaceChildren( // not show(): redrawing the list is not a new screen
     h('section', {},
       h('div', { class: 'dbar' }, crumbs(), newBtn),
       h('input', { type: 'file', id: 'file-input', multiple: true, hidden: true, onchange: (ev) => guarded(() => upload(ev.target.files)) }),
@@ -823,12 +838,13 @@ function render() {
           auth.labsOn() ? h('button', { id: 'btn-signin', onclick: signInScreen }, 'Sign-in') : '']
         : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices'),
           labsPass() ? h('button', { id: 'btn-change-pass', onclick: changePassScreen }, 'Change passphrase') : ''],
-      h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await sync(); render(); say('Synced.'); }) }, 'Sync now'),
+      h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await syncRender(); say('Synced.'); }) }, 'Sync now'),
       h('button', { id: 'btn-lock', onclick: () => { if (auth.labsOn()) return guarded(() => lockNow(true)); dropKeys(); unlockScreen(); } }, 'Lock'),
       auth.labsOn() ? h('button', { id: 'btn-logout', onclick: () => guarded(logOut) }, 'Log out') : ''));
 }
 
 async function upload(files) {
+  const here = sameScreen();
   for (const f of files) {
     say(`Encrypting ${f.name}...`);
     const up = new Upload();
@@ -840,7 +856,7 @@ async function upload(files) {
     await sync();
   }
   say(`Uploaded ${files.length} file(s).`);
-  render();
+  if (here()) render();
 }
 
 async function download(e) {
@@ -1000,14 +1016,15 @@ async function approveLookup() {
   }
   if (req.v == null) { // an older app: nothing is answered unless chosen
     result.replaceChildren(h('p', { class: 'warn', id: 'approve-older' }, PAIR_OLDER),
-      h('div', {}, h('button', { id: 'btn-approve-older', onclick: () => guarded(() => approveAnswer(code, np, req, true)) }, PAIR_OLDER_OK)));
+      h('div', {}, h('button', { id: 'btn-approve-older', onclick: () => guarded(() => approveAnswer(code, np, req, true, result)) }, PAIR_OLDER_OK)));
     return;
   }
-  await approveAnswer(code, np, req, false);
+  await approveAnswer(code, np, req, false, result);
 }
 
-async function approveAnswer(code, np, req, older) {
-  const result = document.getElementById('approve-result');
+// `result`: the Add a device screen's result area, taken before any await (the screen may be gone by now).
+async function approveAnswer(code, np, req, older, result) {
+  const here = sameScreen();
   const approval = older ? engine.beginPairingOlder(code, JSON.stringify(req), Date.now()) : engine.beginPairing(code, JSON.stringify(req));
   await call('PUT', `/v2/pair/${np}/response`, JSON.parse(approval.responseJson()));
   result.replaceChildren(h('p', { id: 'approve-wait', class: 'muted' }, 'Checking the code with the new device...'));
@@ -1022,12 +1039,12 @@ async function approveAnswer(code, np, req, older) {
       break;
     } catch (e) {
       if (e.status === 410) throw new Error('The new device did not accept the code. Nothing was shared. Start again with a new code.');
-      if (e.status !== 404) throw e;
+      if (e.status !== 404) { await burn(); throw e; } // any other error burns the slot too: the new device stops at once
     }
     await sleep(1000);
   }
   say('Device added.');
-  await driveScreen();
+  if (here()) await driveScreen();
 }
 
 // ---- move this browser's drive to a node ----

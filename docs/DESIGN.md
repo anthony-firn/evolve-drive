@@ -138,7 +138,8 @@ The hybrid's shares and secret follow draft-ietf-tls-ecdhe-mlkem, ML-KEM first. 
 from OpenSSL 3.5 (`crates/node/tests/vectors/x25519mlkem768.json`, made by `scripts/x25519mlkem768_vector.mjs`), and
 `node tests/tls-interop.mjs` runs the real `evolve-drive-mcp` against OpenSSL 3.5 servers: one that accepts only
 X25519MLKEM768 (the handshake works only if both sides agree on every byte), a classical one (warned), one that offers
-only AES-128-GCM (refused) and an untrusted certificate. It skips, saying why, without Node built on OpenSSL 3.5+.
+only AES-128-GCM (refused) and an untrusted certificate. It skips, saying why, without Node built on OpenSSL 3.5+;
+CI runs it on Node 24 with `TLS_INTEROP_REQUIRED=1`, which turns a skip into a failure.
 
 Before this, the client had no TLS at all: an `https://` node failed with "cannot make HTTPS request because no TLS
 backend is configured", and `http://` to any host was used as given, in clear.
