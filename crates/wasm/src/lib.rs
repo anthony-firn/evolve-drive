@@ -70,22 +70,45 @@ pub fn recovery_token_for(secret_key: &str) -> Result<String, JsError> {
 }
 
 /// totp_key (hex) for a typed Secret Key: sent with an authenticator code, so the node can open the sealed secret. For
-/// an Emergency Kit sign-in, before the keyring is open (an open drive has `Engine.totpKey`).
+/// an Emergency Kit sign-in, before the keyring is open (an open drive has `Engine.totpKey`). Handed to the page as a JS
+/// string from memory that is wiped here; the page's copy is a JS string, which nothing can wipe.
 #[wasm_bindgen(js_name = totpKeyFor)]
-pub fn totp_key_for(secret_key: &str) -> Result<String, JsError> {
-    Ok(js(core::totp::key_hex_for(secret_key))?.to_string())
+pub fn totp_key_for(secret_key: &str) -> Result<JsValue, JsError> {
+    Ok(JsValue::from_str(&js(core::totp::key_hex_for(secret_key))?))
 }
 
 /// A new authenticator setup, JSON: `secret` (hex, for the node, which seals it), `text` (the secret to type by hand),
 /// `uri` (the otpauth URI the QR code holds, labelled with the node's `host`), `recovery` (10 recovery codes to show
-/// once) and `hashes` (what the node keeps of them).
+/// once) and `hashes` (what the node keeps of them). Written straight into memory that is wiped here (every part is hex,
+/// base32, dashes or a percent-encoded URI, so nothing needs escaping) and copied once into a JS string; the page's copy
+/// cannot be wiped (a JS string), and it drops it after the setup screens.
 #[wasm_bindgen(js_name = totpSetup)]
-pub fn totp_setup(host: &str) -> String {
+pub fn totp_setup(host: &str) -> JsValue {
+    use std::fmt::Write;
     let s = core::totp::new_secret();
     let (shown, hashes) = core::totp::recovery_codes();
-    let hex: String = s.iter().map(|b| format!("{b:02x}")).collect();
-    let shown: Vec<&str> = shown.iter().map(|c| c.as_str()).collect();
-    serde_json::json!({ "secret": hex, "text": core::totp::secret_text(&*s).as_str(), "uri": core::totp::otpauth_uri(&*s, host).as_str(), "recovery": shown, "hashes": hashes }).to_string()
+    let mut out = core::zeroize::Zeroizing::new(String::with_capacity(2048 + 3 * host.len())); // sized once: no regrowth
+    let list = |out: &mut String, items: &mut dyn Iterator<Item = &str>| {
+        for (i, x) in items.enumerate() {
+            out.push_str(if i == 0 { "\"" } else { ",\"" });
+            out.push_str(x);
+            out.push('"');
+        }
+    };
+    out.push_str("{\"secret\":\"");
+    for b in s.iter() {
+        let _ = write!(out, "{b:02x}");
+    }
+    out.push_str("\",\"text\":\"");
+    out.push_str(&core::totp::secret_text(&*s));
+    out.push_str("\",\"uri\":\"");
+    out.push_str(&core::totp::otpauth_uri(&*s, host));
+    out.push_str("\",\"recovery\":[");
+    list(&mut out, &mut shown.iter().map(|c| c.as_str()));
+    out.push_str("],\"hashes\":[");
+    list(&mut out, &mut hashes.iter().map(|c| c.as_str()));
+    out.push_str("]}");
+    JsValue::from_str(&out)
 }
 
 /// The public slot name inside a pairing code (also validates the code's shape).
@@ -177,10 +200,10 @@ impl Engine {
     pub fn recovery_token(&self) -> String {
         self.d.recovery_token()
     }
-    /// totp_key (hex), sent with each authenticator code (core `totp`).
+    /// totp_key (hex), sent with each authenticator code (core `totp`): a JS string made from memory that is wiped here.
     #[wasm_bindgen(js_name = totpKey)]
-    pub fn totp_key(&self) -> String {
-        self.d.totp_key().to_string()
+    pub fn totp_key(&self) -> JsValue {
+        JsValue::from_str(&self.d.totp_key())
     }
 
     /// Passphrase change (Evolve account spec 4.6): seals the keyring the node holds again under `new_passphrase`.

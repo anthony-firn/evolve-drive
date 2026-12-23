@@ -6,9 +6,11 @@
 //! and checked against the FIPS 180 and RFC 2202, 4226 and 6238 vectors, so no crate is added for it.
 //!
 //! The node keeps the secret sealed (XChaCha20-Poly1305) under `key_for(Secret Key)`, which devices send with each code:
-//! a copy of the node's disk cannot read it, while the running node learns the key when a code arrives (it could skip
-//! the check anyway). Recovery codes are 128 random bits each, written like the Secret Key; the node stores only a
-//! BLAKE3 derivation of each (random codes need no slow hash).
+//! a copy of the node's disk alone cannot read it, while the running node learns the key when a code arrives (it could
+//! skip the check anyway). The Secret Key opens it, so whoever has the Emergency Kit and a copy of the node's disk (a
+//! backup) can make codes; setting up a new phone makes a new secret but does not change `key_for`, so a later copy of
+//! the disk opens with the same Kit. Recovery codes are 128 random bits each, written like the Secret Key; the node
+//! stores only a BLAKE3 derivation of each (random codes need no slow hash).
 
 use crate::crypto::{base32, ct_eq, derive, group, normalize_code, open, random, seal, unbase32};
 use crate::error::Result;
@@ -80,8 +82,10 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     } else {
         k[..key.len()].copy_from_slice(key);
     }
+    // sized once, so no growth leaves an unwiped copy of the keyed pad behind
     let pad = |x: u8, tail: &[u8]| {
-        let mut v = Zeroizing::new(k.iter().map(|b| b ^ x).collect::<Vec<u8>>());
+        let mut v = Zeroizing::new(Vec::with_capacity(64 + tail.len()));
+        v.extend(k.iter().map(|b| b ^ x));
         v.extend_from_slice(tail);
         v
     };
@@ -109,9 +113,28 @@ fn six_digits(typed: &str) -> Option<Zeroizing<String>> {
     (d.len() == 6 && d.bytes().all(|b| b.is_ascii_digit())).then_some(d)
 }
 
-/// Whether `typed` has the shape of a 6-digit code (otherwise a node takes it as a recovery code).
+/// Whether `typed` has the shape of a 6-digit code (spaces and dashes ignored).
 pub fn is_code(typed: &str) -> bool {
     six_digits(typed).is_some()
+}
+
+/// A typed recovery code as 26 base32 letters: case, spaces and dashes ignored, and the digits people read for the
+/// letters they look like taken as those letters (0 as O, 1 as I, 8 as B; base32 has none of those digits).
+fn recovery_letters(typed: &str) -> Option<Zeroizing<String>> {
+    let n = Zeroizing::new(normalize_code(typed));
+    let n = Zeroizing::new(n.chars().map(|c| match c { '0' => 'O', '1' => 'I', '8' => 'B', c => c }).collect::<String>());
+    (n.len() == 26 && n.bytes().all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))).then_some(n)
+}
+
+/// Whether `typed` has the shape of a recovery code.
+pub fn is_recovery(typed: &str) -> bool {
+    recovery_letters(typed).is_some()
+}
+
+/// Whether `typed` is a code or a recovery code by its shape. Anything else is a typing slip: a node answers it without
+/// trying it, so it costs no try.
+pub fn well_formed(typed: &str) -> bool {
+    is_code(typed) || is_recovery(typed)
 }
 
 /// The step a 6-digit code was made for, when it is the code of step T-1, T or T+1 at `now` (seconds since 1970) and
@@ -187,13 +210,10 @@ pub fn recovery_codes() -> (Vec<Zeroizing<String>>, Vec<String>) {
         .unzip()
 }
 
-/// What the node stores for a recovery code as typed (case, spaces and dashes ignored): hex of BLAKE3
+/// What the node stores for a recovery code as typed (as `is_recovery` reads it): hex of BLAKE3
 /// derive("evolve-drive v2 recovery code", its 16 bytes). None if it cannot be one.
 pub fn recovery_hash(typed: &str) -> Option<String> {
-    let n = Zeroizing::new(normalize_code(typed));
-    if n.len() != 26 {
-        return None;
-    }
+    let n = recovery_letters(typed)?;
     let bytes = Zeroizing::new(unbase32(&n).ok()?);
     (bytes.len() == 16).then(|| hex::encode(derive(RECOVERY_CONTEXT, &bytes)))
 }
@@ -291,11 +311,20 @@ mod tests {
             let bytes = unbase32(c).unwrap();
             assert_ne!(*h, crate::crypto::blake3_hex(&bytes));
             assert_ne!(*h, crate::crypto::blake3_hex(c.as_bytes()));
-            assert!(!is_code(c));
+            assert!(!is_code(c) && is_recovery(c) && well_formed(c));
+            // read as the letters they look like: 0 as O, 1 as I, 8 as B
+            let misread = c.replace('O', "0").replace('I', "1").replace('B', "8");
+            assert_eq!(recovery_hash(&misread).as_ref(), Some(h), "{misread}");
         }
-        for bad in ["", "123456", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-ZZ", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-1"] {
+        for bad in ["", "123456", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-ZZ", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-9", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-?"] {
             assert_eq!(recovery_hash(bad), None, "{bad:?}");
+            assert!(!is_recovery(bad), "{bad:?}");
         }
+        // anything else is a slip, not a try
+        for slip in ["", "12345", "1234567", "12a456", "hello", "ABCDE-FGHIJ", &"A".repeat(27)] {
+            assert!(!well_formed(slip), "{slip:?}");
+        }
+        assert!(well_formed("123 456") && well_formed("123-456"));
     }
 
     #[test]

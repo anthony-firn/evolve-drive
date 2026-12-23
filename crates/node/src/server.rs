@@ -1,11 +1,11 @@
-use crate::store::{valid_id, valid_rid, AccountFile, Added, Claimed, Created, Mark, Replaced, RootPut, Store, TotpFile, MAX_ROOT_VERSION, ROOT_SLOTS_PER_OWNER, SETUP_OWNER};
+use crate::store::{valid_id, valid_rid, AccountFile, Added, Claimed, Created, Mark, Replaced, RootPut, Store, TotpFile, Tries, MAX_ROOT_VERSION, ROOT_SLOTS_PER_OWNER, SETUP_OWNER};
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::handler::Handler;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{any, delete, get, post, put, MethodRouter};
 use axum::{Json, Router};
 use base64::Engine as _;
 use evolve_drive_core::crypto::{normalize_code, random, NONCE_LEN, TAG_LEN};
@@ -24,7 +24,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The policy the pages run under in production (also what the hosted site sends).
 pub const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; worker-src 'self'; manifest-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types evolve-script-worker";
@@ -67,15 +67,19 @@ const MAX_CLAIM_BODY: usize = 1024;
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// The authenticator code routes read at most this many bytes (a setup is under 1 KiB).
 const TOTP_BODY: usize = 4096;
-/// A Kit grant (Emergency Kit sign-in with a code) lasts this many seconds, held in memory only; at most this many at once.
+/// A Kit grant (Emergency Kit sign-in with a code) lasts this many seconds, held in memory only; at most this many at
+/// once, and this many for one account.
 const GRANT_TTL: u64 = 600;
 const MAX_GRANTS: usize = 256;
+const GRANTS_PER_ACCOUNT: usize = 4;
 /// A device that typed a code this many seconds ago or less may replace or turn off codes without typing another.
 const FRESH: u64 = 600;
 /// "Remember this device" unticked: the mark lasts this many seconds.
 const SHORT_MARK: u64 = 12 * 3600;
 const CODE_REQUIRED: &str = "code required";
 const WRONG_CODE: &str = "wrong code";
+/// Neither six digits nor a recovery code: a typing slip, answered without a try and not counted.
+const NOT_A_CODE: &str = "not a code";
 /// How often a device needs a new code (`TotpFile::ask`): once, every 30 days, every day.
 const ASK: [&str; 3] = ["once", "30d", "1d"];
 
@@ -207,13 +211,35 @@ struct App {
     grants: Mutex<HashMap<String, Grant>>,
 }
 
-/// What an Emergency Kit sign-in may do after its code: one keyring read and one device add, within `GRANT_TTL`.
+/// What an Emergency Kit sign-in may do after its code: one keyring read and one device add, within `GRANT_TTL`, while
+/// the account's codes are the ones it was given under (`secret`, the sealed secret). Taken (`held`) before its code is
+/// tried, so a code is never spent when no grant can be given.
 struct Grant {
     aid: String,
     at: u64,
     read: bool,
     add: bool,
     remember: bool,
+    held: bool,
+    secret: String,
+}
+
+/// A grant's place, held while its code is tried: given back when dropped (a wrong code, an error, the client gone)
+/// unless `App::fill` gave the grant.
+struct Seat {
+    app: Arc<App>,
+    id: String,
+    token: String,
+    kept: bool,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.app.grants.lock().unwrap().remove(&self.id);
+        }
+        self.token.zeroize();
+    }
 }
 
 type S = State<Arc<App>>;
@@ -418,10 +444,8 @@ impl App {
     /// (`read`) or device add it uses up, or for a keyring read a marked device's signature. `Some(remember)` when a grant
     /// was used.
     fn kit_allowed(&self, aid: &str, h: &HeaderMap, m: &Method, uri: &Uri, read: bool) -> R<Option<bool>> {
-        if !self.cfg.totp || self.store.totp(aid)?.is_none() {
-            return Ok(None);
-        }
-        if let Some(remember) = self.use_grant(aid, h, read) {
+        let Some(t) = (if self.cfg.totp { self.store.totp(aid)? } else { None }) else { return Ok(None) };
+        if let Some(remember) = self.use_grant(aid, h, read, &t.secret) {
             return Ok(Some(remember));
         }
         if read && h.contains_key("x-evd-sig") {
@@ -431,23 +455,41 @@ impl App {
         bad(401, CODE_REQUIRED)
     }
 
-    fn new_grant(&self, aid: &str, remember: bool, now: u64) -> R<String> {
+    /// Holds a place for a Kit grant of account `aid` before its code is tried: 429 when `MAX_GRANTS` are held, or
+    /// `GRANTS_PER_ACCOUNT` for this account.
+    fn seat(self: &Arc<Self>, aid: &str, now: u64) -> R<Seat> {
         let token = hex::encode(random::<32>());
+        let id = hex::encode(blake3::hash(token.as_bytes()).as_bytes());
         let mut g = self.grants.lock().unwrap();
-        g.retain(|_, x| now.saturating_sub(x.at) < GRANT_TTL && (x.read || x.add));
-        if g.len() >= MAX_GRANTS {
-            return bad(429, "too many requests, slow down");
+        g.retain(|_, x| now.saturating_sub(x.at) < GRANT_TTL && (x.held || x.read || x.add));
+        if g.len() >= MAX_GRANTS || g.values().filter(|x| x.aid == aid).count() >= GRANTS_PER_ACCOUNT {
+            return bad(429, "too many Emergency Kit sign-ins at once");
         }
-        g.insert(hex::encode(blake3::hash(token.as_bytes()).as_bytes()), Grant { aid: aid.to_string(), at: now, read: true, add: true, remember });
-        Ok(token)
+        g.insert(id.clone(), Grant { aid: aid.to_string(), at: now, read: false, add: false, remember: false, held: true, secret: String::new() });
+        Ok(Seat { app: self.clone(), id, token, kept: false })
     }
 
-    /// Uses up the keyring read (`read`) or the device add of the live grant for `aid` in `x-evd-grant`.
-    fn use_grant(&self, aid: &str, h: &HeaderMap, read: bool) -> Option<bool> {
+    /// The grant in `seat`, now that its code was right: its token, or None if the account's grants were dropped meanwhile.
+    fn fill(&self, mut seat: Seat, remember: bool, secret: String) -> Option<String> {
+        let mut g = self.grants.lock().unwrap();
+        let x = g.get_mut(&seat.id)?;
+        (x.read, x.add, x.remember, x.held, x.secret) = (true, true, remember, false, secret);
+        seat.kept = true;
+        Some(std::mem::take(&mut seat.token))
+    }
+
+    /// Drops every Kit grant of account `aid` (a new phone, codes off, "Sign out other devices").
+    fn drop_grants(&self, aid: &str) {
+        self.grants.lock().unwrap().retain(|_, x| x.aid != aid);
+    }
+
+    /// Uses up the keyring read (`read`) or the device add of the live grant for `aid` in `x-evd-grant`, given under the
+    /// account's codes now (`secret`).
+    fn use_grant(&self, aid: &str, h: &HeaderMap, read: bool, secret: &str) -> Option<bool> {
         let id = hex::encode(blake3::hash(hdr(h, "x-evd-grant")?.as_bytes()).as_bytes());
         let now = (self.cfg.totp_clock)();
         let mut g = self.grants.lock().unwrap();
-        let x = g.get_mut(&id).filter(|x| x.aid == aid && now.saturating_sub(x.at) < GRANT_TTL)?;
+        let x = g.get_mut(&id).filter(|x| x.aid == aid && !x.held && x.secret == secret && now.saturating_sub(x.at) < GRANT_TTL)?;
         let left = if read { &mut x.read } else { &mut x.add };
         std::mem::replace(left, false).then_some(x.remember)
     }
@@ -794,7 +836,7 @@ async fn add_device_recovery(State(app): S, Path(aid): Path<String>, h: HeaderMa
     add_device(&app, &aid, d.device_pub, d.cert).await?;
     if let Some(remember) = granted {
         let now = (app.cfg.totp_clock)();
-        let mark = Mark { at: now, until: if remember { 0 } else { now + SHORT_MARK }, own: true };
+        let mark = Mark { at: now, until: if remember { 0 } else { now + SHORT_MARK }, own: true, out: None };
         blk(&app, move |st| st.mark(&aid, &dev, mark)).await??;
     }
     Ok(Json(json!({ "ok": true })))
@@ -827,8 +869,12 @@ async fn revoke_device(State(app): S, Path((aid, dev)): Path<(String, String)>, 
     if !valid_id(&dev) || app.store.device_cert(&aid, &dev).is_none() {
         return bad(404, "no such device");
     }
-    let aid2 = aid.clone();
-    blk(&app, move |st| st.remove_device(&aid2, &dev)).await??;
+    let (aid2, dev2) = (aid.clone(), dev.clone());
+    blk(&app, move |st| st.remove_device(&aid2, &dev2)).await??;
+    if app.cfg.totp {
+        // its wrong-code count goes with it (writes nothing when codes are off)
+        blk(&app, move |st| st.totp_update(&aid, |t| t.as_mut().map(|t| t.tries.remove(&dev)))).await??;
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1073,7 +1119,8 @@ async fn pair_burn(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pa
 
 // ---- authenticator codes (--totp; docs/DESIGN.md "Signing in") ----
 // Statuses: 401 `code required` (no live mark, or no proof where one is needed), 403 `wrong code` (a wrong code, a wrong
-// totp_key and a used code alike), 429 with `retry_after` while the account is blocked, 409 when codes are off.
+// totp_key and a used code alike), 400 `not a code` (neither six digits nor a recovery code: not counted), 429 with
+// `retry_after` while the device (or the Emergency Kit path) is blocked, 409 when codes are off.
 
 /// A live mark: not past its own end, nor (account choice `ask`) older than 30 days or a day.
 fn mark_live(m: &Mark, t: &TotpFile, now: u64) -> bool {
@@ -1085,10 +1132,29 @@ fn mark_live(m: &Mark, t: &TotpFile, now: u64) -> bool {
     (m.until == 0 || now < m.until) && period.is_none_or(|p| now < m.at.saturating_add(p))
 }
 
-/// A JSON object body as `T` (serde also reads a struct from an array: only objects are taken).
-fn object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
-    serde_json::from_slice::<serde_json::Value>(body).ok().filter(|v| v.is_object())?;
-    serde_json::from_slice(body).ok()
+/// A JSON object body as `T` (serde also reads a struct from an array: only objects are taken). Read straight into
+/// `T`, with no copy of the text in between; then the body's bytes are wiped (`wipe`).
+fn object<T: serde::de::DeserializeOwned>(body: Bytes) -> Option<T> {
+    let r = if body.trim_ascii_start().first() == Some(&b'{') { serde_json::from_slice(&body).ok() } else { None };
+    wipe(body);
+    r
+}
+
+/// Zeroes a body that held a code or a key, when nothing else holds its bytes (otherwise they are left as they are: the
+/// HTTP layer may still share them).
+fn wipe(body: Bytes) {
+    if let Ok(mut b) = body.try_into_mut() {
+        b.as_mut().zeroize();
+    }
+}
+
+/// A string field of a request that is wiped when dropped (a code, a key, a secret).
+fn wiped<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
+}
+
+fn wiped_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Zeroizing<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(|s| s.map(Zeroizing::new))
 }
 
 /// 32 bytes as 64 lowercase hex characters (totp_key, a new secret).
@@ -1119,13 +1185,41 @@ fn denied(d: Denied, now: u64) -> Response {
     }
 }
 
-/// Tries `code` (six digits, or a recovery code) against the account's codes opened with `key`. A right one resets the
-/// count of wrong ones (returned, for "N failed code attempts") and uses up its step or its recovery code; a wrong one
-/// counts, and every 5 in a row block tries for 15 minutes, doubling up to a day. A wrong key does the same work as a
-/// right one and answers alike. Under the account lock (`Store::totp_update`).
-fn try_code(t: &mut TotpFile, aid: &str, key: &[u8; 32], code: &str, now: u64) -> Result<(u32, usize), Denied> {
-    if now < t.until {
-        return Err(Denied::Blocked(t.until));
+/// Whose wrong codes a try counts with: the signing device's own, or the Emergency Kit path's (the recovery token).
+enum By {
+    Device(String),
+    Kit,
+}
+
+impl By {
+    fn tries(&self, t: &TotpFile) -> Tries {
+        match self {
+            By::Device(d) => t.tries.get(d).copied().unwrap_or_default(),
+            By::Kit => t.kit,
+        }
+    }
+    /// The wrong codes not yet followed by a right one, counted by every other device and the Kit.
+    fn elsewhere(&self, t: &TotpFile) -> u32 {
+        let kit = if matches!(self, By::Kit) { 0 } else { t.kit.fails };
+        t.tries.iter().filter(|(d, _)| !matches!(self, By::Device(me) if me == *d)).fold(kit, |n, (_, x)| n.saturating_add(x.fails))
+    }
+}
+
+/// What a right code returns: `by`'s wrong codes before it, everyone else's, and the recovery codes left.
+struct Taken {
+    failed: u32,
+    elsewhere: u32,
+    left: usize,
+}
+
+/// Tries `code` (six digits, or a recovery code: `shaped`) against the account's codes opened with `key`, counted with
+/// `by`'s wrong codes only. A right one resets those and uses up its step or its recovery code; a wrong one counts, and
+/// every 5 in a row block `by`'s tries for 15 minutes, doubling up to a day. A wrong key does the same work as a right
+/// one and answers alike. Under the account lock (`Store::totp_update`).
+fn try_code(t: &mut TotpFile, aid: &str, key: &[u8; 32], code: &str, by: &By, now: u64) -> Result<Taken, Denied> {
+    let until = by.tries(t).until;
+    if now < until {
+        return Err(Denied::Blocked(until));
     }
     let opened = totp::open_secret(key, aid, &t.secret);
     let key_ok = opened.is_some();
@@ -1150,33 +1244,42 @@ fn try_code(t: &mut TotpFile, aid: &str, key: &[u8; 32], code: &str, now: u64) -
         }
     };
     if ok {
-        let failed = std::mem::take(&mut t.fails);
-        t.until = 0;
-        return Ok((failed, t.codes.len()));
+        let failed = match by {
+            By::Device(d) => t.tries.remove(d).unwrap_or_default().fails,
+            By::Kit => std::mem::take(&mut t.kit).fails,
+        };
+        return Ok(Taken { failed, elsewhere: by.elsewhere(t), left: t.codes.len() });
     }
-    t.fails = t.fails.saturating_add(1);
-    if t.fails % 5 == 0 {
-        t.until = now + (900u64 << (t.fails / 5 - 1).min(7)).min(86_400);
+    let x = match by {
+        By::Device(d) => t.tries.entry(d.clone()).or_default(),
+        By::Kit => &mut t.kit,
+    };
+    x.fails = x.fails.saturating_add(1);
+    if x.fails % 5 == 0 {
+        x.until = now + (900u64 << (x.fails / 5 - 1).min(7)).min(86_400);
     }
     Err(Denied::Wrong)
 }
 
 /// What replacing or turning off codes needs: a current code or a recovery code (`current`, which counts like any code),
 /// or a code this device typed itself in the last `FRESH` seconds (`fresh`) with a key that opens the stored secret.
-fn proof(t: &mut TotpFile, aid: &str, key: &[u8; 32], current: Option<&str>, fresh: bool, now: u64) -> Result<(), Denied> {
-    if now < t.until {
-        return Err(Denied::Blocked(t.until));
+fn proof(t: &mut TotpFile, aid: &str, key: &[u8; 32], current: Option<&str>, by: &By, fresh: bool, now: u64) -> Result<(), Denied> {
+    let until = by.tries(t).until;
+    if now < until {
+        return Err(Denied::Blocked(until));
     }
     match current {
-        Some(c) => try_code(t, aid, key, c, now).map(|_| ()),
+        Some(c) => try_code(t, aid, key, c, by, now).map(|_| ()),
         None if fresh && totp::open_secret(key, aid, &t.secret).is_some() => Ok(()),
         None if fresh => Err(Denied::Wrong),
         None => Err(Denied::Required),
     }
 }
 
-fn code_ok(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64
+/// A code the node tries: six digits or a recovery code (core `totp::well_formed`), at most 64 characters as typed.
+/// Anything else is answered 400 `not a code` and costs no try.
+fn shaped(s: &str) -> bool {
+    s.len() <= 64 && totp::well_formed(s)
 }
 
 /// Whether device `dev` typed a code itself within the last `FRESH` seconds.
@@ -1191,8 +1294,10 @@ fn yes() -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifyBody {
-    key: String,
-    code: String,
+    #[serde(deserialize_with = "wiped")]
+    key: Zeroizing<String>,
+    #[serde(deserialize_with = "wiped")]
+    code: Zeroizing<String>,
     #[serde(default = "yes")]
     remember: bool,
     #[serde(default)]
@@ -1201,9 +1306,11 @@ struct VerifyBody {
 
 /// `POST /v2/accounts/:aid/totp/verify` `{key, code, remember?, device?}`: a code (six digits, or a recovery code) with
 /// totp_key. Signed by a registered device (marked or not): marks it, or (`device`) another device of the account, which
-/// needs the signer marked. With the recovery token instead (Emergency Kit sign-in): a grant for one keyring read and one
-/// device add, the new device starting marked. Checked in this order: rate (20 a minute per client), size, who asks, the
-/// body, then under the account lock the lockout and the code. `remember` false: the mark lasts 12 hours.
+/// needs the signer marked; the try counts with the signer's wrong codes. With the recovery token instead (Emergency Kit
+/// sign-in): a grant for one keyring read and one device add, the new device starting marked; its place is held before
+/// the code is tried (429 when the account has `GRANTS_PER_ACCOUNT` already), and the try counts with the Kit's wrong
+/// codes. Checked in this order: rate (20 a minute per client), size, who asks, the body, the code's shape (400 `not a
+/// code`, not counted), then under the account lock the lockout and the code. `remember` false: the mark lasts 12 hours.
 async fn totp_verify(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Response> {
     app.rate(&client_key(peer, &h), "totp", 20)?;
     let body = within(body, TOTP_BODY)?;
@@ -1216,7 +1323,7 @@ async fn totp_verify(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, 
         None
     };
     let bad_body = || ApiError(StatusCode::BAD_REQUEST, "bad code request");
-    let b: VerifyBody = object(&body).filter(|b: &VerifyBody| code_ok(&b.code)).ok_or_else(bad_body)?;
+    let b: VerifyBody = object(body).ok_or_else(bad_body)?;
     let key = key_of(&b.key).ok_or_else(bad_body)?;
     let target = match (&signer, b.device) {
         (None, None) => None,
@@ -1231,23 +1338,29 @@ async fn totp_verify(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, 
             Some(d)
         }
     };
+    if !shaped(&b.code) {
+        return bad(400, NOT_A_CODE);
+    }
     let now = (app.cfg.totp_clock)();
-    let (a2, code) = (aid.clone(), Zeroizing::new(b.code));
-    let tried = blk(&app, move |st| st.totp_update(&a2, |t| t.as_mut().map(|t| try_code(t, &a2, &key, &code, now)))).await??;
-    let (failed, left) = match tried {
+    let seat = if signer.is_none() { Some(app.seat(&aid, now)?) } else { None };
+    let by = signer.clone().map_or(By::Kit, By::Device);
+    let (a2, code) = (aid.clone(), b.code);
+    let tried = blk(&app, move |st| st.totp_update(&a2, |t| t.as_mut().map(|t| try_code(t, &a2, &key, &code, &by, now).map(|x| (x, t.secret.clone()))))).await??;
+    let (taken, secret) = match tried {
         None => return bad(409, "codes are off for this account"),
         Some(Err(d)) => return Ok(denied(d, now)),
         Some(Ok(r)) => r,
     };
-    let mut reply = json!({ "ok": true, "failed": failed, "codes_left": left });
-    match target {
-        Some(dev) => {
-            let mark = Mark { at: now, until: if b.remember { 0 } else { now + SHORT_MARK }, own: Some(&dev) == signer.as_ref() };
+    let mut reply = json!({ "ok": true, "failed": taken.failed, "elsewhere": taken.elsewhere, "codes_left": taken.left });
+    match (target, seat) {
+        (Some(dev), _) => {
+            let mark = Mark { at: now, until: if b.remember { 0 } else { now + SHORT_MARK }, own: Some(&dev) == signer.as_ref(), out: None };
             if !blk(&app, move |st| st.mark(&aid, &dev, mark)).await?? {
                 return bad(403, "unknown device");
             }
         }
-        None => reply["grant"] = json!(app.new_grant(&aid, b.remember, now)?),
+        (None, Some(seat)) => reply["grant"] = json!(app.fill(seat, b.remember, secret).ok_or(ApiError(StatusCode::CONFLICT, "codes changed meanwhile; try again"))?),
+        (None, None) => return Err(bad_body()),
     }
     Ok(Json(reply).into_response())
 }
@@ -1255,13 +1368,14 @@ async fn totp_verify(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TotpPut {
-    key: String,
-    #[serde(default)]
-    current: Option<String>,
-    #[serde(default)]
-    secret: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
+    #[serde(deserialize_with = "wiped")]
+    key: Zeroizing<String>,
+    #[serde(default, deserialize_with = "wiped_opt")]
+    current: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "wiped_opt")]
+    secret: Option<Zeroizing<String>>,
+    #[serde(default, deserialize_with = "wiped_opt")]
+    code: Option<Zeroizing<String>>,
     #[serde(default)]
     recovery: Option<Vec<String>>,
     #[serde(default)]
@@ -1271,8 +1385,8 @@ struct TotpPut {
 enum Put {
     /// Codes were off and are on now.
     Enrolled,
-    /// Replaced or changed; recovery codes left.
-    Changed(usize),
+    /// Replaced or changed: recovery codes left, and whether the phone was replaced.
+    Changed(usize, bool),
     Denied(Denied),
     /// A change of settings only, with codes off.
     Off,
@@ -1283,14 +1397,14 @@ enum Put {
 /// `ask` is "once", "30d" or "1d". With codes off this turns them on (the new phone is needed), marks this device and
 /// takes every other mark away, so each device types a code once. With codes on it replaces the phone and the recovery
 /// codes, or changes `ask`, given a proof (`proof`). The code for a new secret is checked first and a wrong one is not
-/// counted (the device made that secret).
+/// counted (the device made that secret). A new phone, or codes turned on, ends every Kit grant of the account.
 async fn totp_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Response> {
     app.rate(&client_key(peer, &h), "totp", 20)?;
     let body = within(body, TOTP_BODY)?;
     let a = app.authenticate(&aid, &h, &m, &uri, &body)?;
     app.not_replayed(&a.account, &a.sig)?;
     let bad_body = || ApiError(StatusCode::BAD_REQUEST, "bad codes setup");
-    let b: TotpPut = object(&body).ok_or_else(bad_body)?;
+    let b: TotpPut = object(body).ok_or_else(bad_body)?;
     let key = key_of(&b.key).ok_or_else(bad_body)?;
     let now = (app.cfg.totp_clock)();
     let phone = match (&b.secret, &b.code, &b.recovery) {
@@ -1298,52 +1412,66 @@ async fn totp_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pat
         (Some(s), Some(c), Some(r)) => {
             let secret = key_of(s).ok_or_else(bad_body)?;
             let distinct: std::collections::HashSet<&String> = r.iter().collect();
-            if r.len() != totp::RECOVERY_CODES || distinct.len() != r.len() || !r.iter().all(|c| valid_id(c)) || !code_ok(c) {
+            if r.len() != totp::RECOVERY_CODES || distinct.len() != r.len() || !r.iter().all(|c| valid_id(c)) {
                 return Err(bad_body());
+            }
+            if c.len() > 64 || !totp::is_code(c) {
+                return bad(400, NOT_A_CODE);
             }
             let Some(step) = totp::check(&*secret, c, now, 0) else { return bad(403, WRONG_CODE) };
             Some((secret, step, r.clone()))
         }
         _ => return Err(bad_body()),
     };
-    if b.ask.as_deref().is_some_and(|x| !ASK.contains(&x)) || (phone.is_none() && b.ask.is_none()) || b.current.as_deref().is_some_and(|c| !code_ok(c)) {
+    if b.ask.as_deref().is_some_and(|x| !ASK.contains(&x)) || (phone.is_none() && b.ask.is_none()) {
         return Err(bad_body());
     }
+    if b.current.as_deref().is_some_and(|c| !shaped(c)) {
+        return bad(400, NOT_A_CODE);
+    }
     let fresh = fresh_mark(&app, &aid, &a.device, now);
-    let (a2, current, ask) = (aid.clone(), b.current.map(Zeroizing::new), b.ask);
+    let (a2, current, ask, dev) = (aid.clone(), b.current, b.ask, a.device.clone());
     let r = blk(&app, move |st| {
         st.totp_update(&a2, |t| match t {
             None => match phone {
                 Some((secret, step, codes)) => {
-                    *t = Some(TotpFile { v: 1, secret: totp::seal_secret(&key, &a2, &secret), step, fails: 0, until: 0, codes, ask: ask.unwrap_or_else(|| "once".into()) });
+                    let seal = totp::seal_secret(&key, &a2, &secret);
+                    *t = Some(TotpFile { v: 1, secret: seal, step, tries: Default::default(), kit: Tries::default(), codes, ask: ask.unwrap_or_else(|| "once".into()), by: dev, on: now });
                     Put::Enrolled
                 }
                 None => Put::Off,
             },
             Some(cur) => {
-                if let Err(d) = proof(cur, &a2, &key, current.as_deref().map(|c| c.as_str()), fresh, now) {
+                if let Err(d) = proof(cur, &a2, &key, current.as_deref().map(|c| c.as_str()), &By::Device(dev), fresh, now) {
                     return Put::Denied(d);
                 }
+                let new_phone = phone.is_some();
                 if let Some((secret, step, codes)) = phone {
                     (cur.secret, cur.step, cur.codes) = (totp::seal_secret(&key, &a2, &secret), step, codes);
                 }
                 if let Some(x) = ask {
                     cur.ask = x;
                 }
-                Put::Changed(cur.codes.len())
+                Put::Changed(cur.codes.len(), new_phone)
             }
         })
     })
     .await??;
     match r {
         Put::Enrolled => {
+            app.drop_grants(&aid);
             let (a2, dev) = (aid.clone(), a.device.clone());
             blk(&app, move |st| st.unmark_all_but(&a2, Some(&dev))).await??;
             let dev = a.device;
-            blk(&app, move |st| st.mark(&aid, &dev, Mark { at: now, until: 0, own: true })).await??;
+            blk(&app, move |st| st.mark(&aid, &dev, Mark { at: now, until: 0, own: true, out: None })).await??;
             Ok(Json(json!({ "ok": true, "codes_left": totp::RECOVERY_CODES })).into_response())
         }
-        Put::Changed(left) => Ok(Json(json!({ "ok": true, "codes_left": left })).into_response()),
+        Put::Changed(left, new_phone) => {
+            if new_phone {
+                app.drop_grants(&aid);
+            }
+            Ok(Json(json!({ "ok": true, "codes_left": left })).into_response())
+        }
         Put::Denied(d) => Ok(denied(d, now)),
         Put::Off => bad(409, "codes are off for this account"),
     }
@@ -1352,53 +1480,61 @@ async fn totp_put(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Pat
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TotpOff {
-    key: String,
-    #[serde(default)]
-    current: Option<String>,
+    #[serde(deserialize_with = "wiped")]
+    key: Zeroizing<String>,
+    #[serde(default, deserialize_with = "wiped_opt")]
+    current: Option<Zeroizing<String>>,
 }
 
 /// `DELETE /v2/accounts/:aid/totp` `{key, current?}`, signed by a marked device: turns codes off, with a proof (`proof`).
-/// Every device mark goes too.
+/// Every device mark and Kit grant goes too.
 async fn totp_delete(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Response> {
     app.rate(&client_key(peer, &h), "totp", 20)?;
     let body = within(body, TOTP_BODY)?;
     let a = app.authenticate(&aid, &h, &m, &uri, &body)?;
     app.not_replayed(&a.account, &a.sig)?;
     let bad_body = || ApiError(StatusCode::BAD_REQUEST, "bad codes request");
-    let b: TotpOff = object(&body).filter(|b: &TotpOff| b.current.as_deref().is_none_or(code_ok)).ok_or_else(bad_body)?;
+    let b: TotpOff = object(body).ok_or_else(bad_body)?;
     let key = key_of(&b.key).ok_or_else(bad_body)?;
+    if b.current.as_deref().is_some_and(|c| !shaped(c)) {
+        return bad(400, NOT_A_CODE);
+    }
     let now = (app.cfg.totp_clock)();
     let fresh = fresh_mark(&app, &aid, &a.device, now);
-    let current = b.current.map(Zeroizing::new);
+    let (a2, current, by) = (aid.clone(), b.current, By::Device(a.device));
     let r = blk(&app, move |st| {
-        st.totp_update(&aid, |t| {
+        st.totp_update(&a2, |t| {
             let cur = t.as_mut().ok_or(None)?;
-            proof(cur, &aid, &key, current.as_deref().map(|c| c.as_str()), fresh, now).map_err(Some)?;
+            proof(cur, &a2, &key, current.as_deref().map(|c| c.as_str()), &by, fresh, now).map_err(Some)?;
             *t = None;
             Ok(())
         })
     })
     .await??;
     match r {
-        Ok(()) => Ok(Json(json!({ "ok": true })).into_response()),
+        Ok(()) => {
+            app.drop_grants(&aid);
+            Ok(Json(json!({ "ok": true })).into_response())
+        }
         Err(Some(d)) => Ok(denied(d, now)),
         Err(None) => bad(409, "codes are off for this account"),
     }
 }
 
-/// `GET /v2/accounts/:aid/totp`, signed by a marked device: `{on}`, and with codes on `ask`, `codes_left`, `failed` (wrong
-/// codes since the last right one), `blocked_until` (0 when not blocked), `fresh` (this device may change codes without
-/// typing another) and `remembered` (its mark lasts until Log out, not 12 hours).
+/// `GET /v2/accounts/:aid/totp`, signed by a registered device. Codes off: `{on: false}`. A marked device: `{on, marked,
+/// ask, codes_left, failed, blocked_until, fresh, remembered}`: `failed` counts the wrong codes not yet followed by a
+/// right one from every device and the Emergency Kit, `blocked_until` is this device's block (0 for none), `fresh` says
+/// it may change codes without typing another, `remembered` that its mark lasts until Log out, not 12 hours. A device
+/// without a live mark gets only `{on, marked: false, by, since}`: which device turned codes on and when, for its prompt.
 async fn totp_status(State(app): S, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri) -> R<Json<serde_json::Value>> {
-    let a = app.authenticate(&aid, &h, &m, &uri, b"")?;
+    let a = app.signed_by_device(&aid, &h, &m, &uri, b"")?;
     let now = (app.cfg.totp_clock)();
-    Ok(Json(match app.store.totp(&aid)? {
-        None => json!({ "on": false }),
-        Some(t) => {
-            let remembered = app.store.mark_of(&aid, &a.device).is_some_and(|m| m.until == 0);
-            json!({ "on": true, "ask": t.ask, "codes_left": t.codes.len(), "failed": t.fails, "blocked_until": if now < t.until { t.until } else { 0 }, "fresh": fresh_mark(&app, &aid, &a.device, now), "remembered": remembered })
-        }
-    }))
+    let Some(t) = app.store.totp(&aid)? else { return Ok(Json(json!({ "on": false }))) };
+    let mark = app.store.mark_of(&aid, &a.device).filter(|m| mark_live(m, &t, now));
+    let Some(mark) = mark else { return Ok(Json(json!({ "on": true, "marked": false, "by": t.by, "since": t.on }))) };
+    let failed = By::Kit.elsewhere(&t).saturating_add(t.kit.fails);
+    let until = By::Device(a.device.clone()).tries(&t).until;
+    Ok(Json(json!({ "on": true, "marked": true, "ask": t.ask, "codes_left": t.codes.len(), "failed": failed, "blocked_until": if now < until { until } else { 0 }, "fresh": fresh_mark(&app, &aid, &a.device, now), "remembered": mark.until == 0 })))
 }
 
 #[derive(Deserialize, Default)]
@@ -1406,22 +1542,88 @@ async fn totp_status(State(app): S, Path(aid): Path<String>, h: HeaderMap, m: Me
 struct EndBody {
     #[serde(default)]
     others: bool,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default, deserialize_with = "wiped_opt")]
+    token: Option<Zeroizing<String>>,
 }
 
-/// `POST /v2/accounts/:aid/sessions/end` (empty, `{}` or `{"others": true}`), signed by a registered device: Log out takes
-/// this device's mark away, so the node asks it for a code next time. `others` ("Sign out other devices") takes every
-/// other device's mark away instead, and needs this device marked.
-async fn sessions_end(State(app): S, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
+/// `POST /v2/accounts/:aid/sessions/end`. Signed by a registered device, empty, `{}` or `{"others": true}`: Log out takes
+/// this device's mark away, so the node asks it for a code next time; `others` ("Sign out other devices") takes every
+/// other device's mark and the account's Kit grants away instead, and needs this device marked. Unsigned, `{device,
+/// token}`: the lock screen's Log out, where the keys are not open to sign, with the logout token that device registered
+/// (`sessions_token`). It ends that one device's mark and nothing else; 403 `wrong token` when the mark holds another
+/// token or none, `{ok}` when there is no mark to end. Rate-limited like a code.
+async fn sessions_end(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
+    let bad_body = || ApiError(StatusCode::BAD_REQUEST, "bad body");
+    if !h.contains_key("x-evd-sig") {
+        app.rate(&client_key(peer, &h), "totp", 20)?;
+        let body = within(body, TOTP_BODY)?;
+        if !valid_id(&aid) {
+            return bad(400, "bad account id");
+        }
+        let b: EndBody = object(body).ok_or_else(bad_body)?;
+        let (Some(dev), Some(token), false) = (b.device, b.token, b.others) else { return Err(bad_body()) };
+        if !valid_id(&dev) || key_of(&token).is_none() {
+            return Err(bad_body());
+        }
+        if app.store.device_cert(&aid, &dev).is_none() {
+            return Ok(Json(json!({ "ok": true }))); // no such device: nothing to end
+        }
+        let hash = hex::encode(blake3::hash(token.as_bytes()).as_bytes());
+        let ended = blk(&app, move |st| {
+            st.mark_update(&aid, &dev, |mk| match mk {
+                None => true,
+                Some(x) if x.out.as_deref().is_some_and(|o| ct_eq(o, &hash)) => {
+                    *mk = None;
+                    true
+                }
+                Some(_) => false,
+            })
+        })
+        .await??;
+        return if ended { Ok(Json(json!({ "ok": true }))) } else { bad(403, "wrong token") };
+    }
     let body = within(body, TOTP_BODY)?;
     let a = app.signed_by_device(&aid, &h, &m, &uri, &body)?;
     app.not_replayed(&a.account, &a.sig)?;
-    let b: EndBody = if body.is_empty() { EndBody::default() } else { object(&body).ok_or(ApiError(StatusCode::BAD_REQUEST, "bad body"))? };
+    let b: EndBody = if body.is_empty() { EndBody::default() } else { object(body).ok_or_else(bad_body)? };
+    if b.device.is_some() || b.token.is_some() {
+        return Err(bad_body());
+    }
     let dev = a.device;
     if b.others {
         app.gate(&aid, &dev)?;
+        app.drop_grants(&aid);
         blk(&app, move |st| st.unmark_all_but(&aid, Some(&dev))).await??;
     } else {
         blk(&app, move |st| st.unmark(&aid, &dev)).await??;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenBody {
+    #[serde(deserialize_with = "wiped")]
+    token: Zeroizing<String>,
+}
+
+/// `PUT /v2/accounts/:aid/sessions/token` `{token}` (32 random bytes, hex), signed by a marked device: its logout token,
+/// which the web app registers at each unlock and keeps for the lock screen's Log out (`sessions_end`). The node keeps
+/// only its BLAKE3 hash, in the device's mark; a new one replaces it, and the mark's end ends it. 409 with codes off.
+async fn sessions_token(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
+    app.rate(&client_key(peer, &h), "totp", 20)?;
+    let body = within(body, TOTP_BODY)?;
+    let a = app.authenticate(&aid, &h, &m, &uri, &body)?;
+    app.not_replayed(&a.account, &a.sig)?;
+    let b: TokenBody = object(body).filter(|b: &TokenBody| key_of(&b.token).is_some()).ok_or(ApiError(StatusCode::BAD_REQUEST, "bad body"))?;
+    if app.store.totp(&aid)?.is_none() {
+        return bad(409, "codes are off for this account");
+    }
+    let (hash, dev) = (hex::encode(blake3::hash(b.token.as_bytes()).as_bytes()), a.device);
+    if !blk(&app, move |st| st.mark_update(&aid, &dev, |mk| mk.as_mut().map(|x| x.out = Some(hash)).is_some())).await?? {
+        return bad(401, CODE_REQUIRED);
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -1457,11 +1659,73 @@ async fn guard(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: a
     next.run(req).await
 }
 
-fn router(app: Arc<App>) -> Router {
-    let health = app.clone();
-    let mut r = Router::new()
-        .route(
-            "/v1/health",
+/// Who may call a route. tests/totp.rs sends every `Signed` route from a device without a code and expects the gate's
+/// 401: every route is in `ROUTES` and the router is built from it, so a new signed route cannot miss that test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    /// No device signature: health, registration (setup code), the new device's side of pairing (its owner token), root
+    /// slots (each slot's token), and the 404 below the keyring.
+    Open,
+    /// A registered device's signature and, with codes on, a live mark (`App::authenticate`). A pairing burn also takes
+    /// the new device's owner token instead, and a root claim the setup code.
+    Signed,
+    /// A registered device's signature without the mark, on purpose: the code itself (totp/verify), Log out (sessions/end,
+    /// also unsigned with a logout token), and the code status (without a mark: only who turned codes on and when).
+    Unmarked,
+    /// The recovery token and, with codes on, a Kit grant (for the keyring read also a marked device's signature).
+    Kit,
+}
+
+/// When a route exists: always, with `--totp`, with `--roots`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    Always,
+    Totp,
+    Roots,
+}
+
+/// Every route the node serves: path, method ("ANY" for every method), who may call it, when it exists.
+pub const ROUTES: &[(&str, &str, Who, When)] = &[
+    ("/v1/health", "GET", Who::Open, When::Always),
+    ("/v1/accounts/:aid", "PUT", Who::Open, When::Always),
+    ("/v1/accounts/:aid/keyring", "GET", Who::Kit, When::Always),
+    ("/v1/accounts/:aid/keyring", "PUT", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/keyring/*rest", "ANY", Who::Open, When::Always),
+    ("/v1/accounts/:aid/devices", "GET", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/devices", "POST", Who::Kit, When::Always),
+    ("/v1/accounts/:aid/devices/:dev", "DELETE", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/blobs/:id", "PUT", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/blobs/:id", "GET", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/updates", "POST", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/updates", "GET", Who::Signed, When::Always),
+    ("/v1/accounts/:aid/updates/head", "GET", Who::Signed, When::Always),
+    ("/v2/pair/:np", "PUT", Who::Open, When::Always),
+    ("/v2/pair/:np", "GET", Who::Open, When::Always),
+    ("/v2/pair/:np", "DELETE", Who::Signed, When::Always),
+    ("/v2/pair/:np/response", "PUT", Who::Signed, When::Always),
+    ("/v2/pair/:np/response", "GET", Who::Open, When::Always),
+    ("/v2/pair/:np/confirm", "PUT", Who::Open, When::Always),
+    ("/v2/pair/:np/confirm", "GET", Who::Open, When::Always),
+    ("/v2/pair/:np/grant", "PUT", Who::Signed, When::Always),
+    ("/v2/pair/:np/grant", "GET", Who::Open, When::Always),
+    ("/v2/accounts/:aid/totp", "GET", Who::Unmarked, When::Totp),
+    ("/v2/accounts/:aid/totp", "PUT", Who::Signed, When::Totp),
+    ("/v2/accounts/:aid/totp", "DELETE", Who::Signed, When::Totp),
+    ("/v2/accounts/:aid/totp/verify", "POST", Who::Unmarked, When::Totp),
+    ("/v2/accounts/:aid/sessions/end", "POST", Who::Unmarked, When::Totp),
+    ("/v2/accounts/:aid/sessions/token", "PUT", Who::Signed, When::Totp),
+    ("/v1/roots/:rid", "GET", Who::Open, When::Roots),
+    ("/v1/roots/:rid", "PUT", Who::Open, When::Roots),
+    ("/v1/roots/:rid", "DELETE", Who::Open, When::Roots),
+    ("/v1/roots/:rid/claim", "POST", Who::Signed, When::Roots),
+];
+
+/// The handler of one entry of `ROUTES`.
+fn handler(app: &Arc<App>, path: &str, method: &str) -> MethodRouter<Arc<App>> {
+    let codes = || DefaultBodyLimit::max(TOTP_BODY);
+    match (path, method) {
+        ("/v1/health", "GET") => {
+            let health = app.clone();
             get(move || {
                 let open = health.cfg.setup_code.is_some() && health.store.account_count() < health.cfg.max_accounts;
                 let mut info = json!({ "ok": true, "app": "evolve-drive-node", "pairing": evolve_drive_core::pair::PROTOCOL, "registration": if open { "setup-code" } else { "closed" } });
@@ -1469,33 +1733,70 @@ fn router(app: Arc<App>) -> Router {
                     info["auth"] = json!(["totp-1"]);
                 }
                 async move { Json(info) }
-            }),
-        )
-        .route("/v1/accounts/:aid", put(register))
-        .route("/v1/accounts/:aid/keyring", get(get_keyring).put(put_keyring.layer(DefaultBodyLimit::max(MAX_KEYRING_BODY))))
-        .route("/v1/accounts/:aid/keyring/*rest", axum::routing::any(nothing_below))
-        .route("/v1/accounts/:aid/devices", get(list_devices).post(add_device_recovery))
-        .route("/v1/accounts/:aid/devices/:dev", axum::routing::delete(revoke_device))
-        .route("/v1/accounts/:aid/blobs/:id", put(put_blob).get(get_blob))
-        .route("/v1/accounts/:aid/updates", post(post_update).get(get_updates))
-        .route("/v1/accounts/:aid/updates/head", get(updates_head))
-        .route("/v2/pair/:np", put(pair_put).get(pair_get).delete(pair_burn))
-        .route("/v2/pair/:np/response", put(response_put).get(response_get))
-        .route("/v2/pair/:np/confirm", put(confirm_put).get(confirm_get))
-        .route("/v2/pair/:np/grant", put(grant_put).get(grant_get));
-    if app.cfg.totp {
-        let limit = || DefaultBodyLimit::max(TOTP_BODY);
-        r = r
-            .route("/v2/accounts/:aid/totp", get(totp_status).put(totp_put.layer(limit())).delete(totp_delete.layer(limit())))
-            .route("/v2/accounts/:aid/totp/verify", post(totp_verify.layer(limit())))
-            .route("/v2/accounts/:aid/sessions/end", post(sessions_end.layer(limit())));
+            })
+        }
+        ("/v1/accounts/:aid", "PUT") => put(register),
+        ("/v1/accounts/:aid/keyring", "GET") => get(get_keyring),
+        ("/v1/accounts/:aid/keyring", "PUT") => put(put_keyring.layer(DefaultBodyLimit::max(MAX_KEYRING_BODY))),
+        ("/v1/accounts/:aid/keyring/*rest", "ANY") => any(nothing_below),
+        ("/v1/accounts/:aid/devices", "GET") => get(list_devices),
+        ("/v1/accounts/:aid/devices", "POST") => post(add_device_recovery),
+        ("/v1/accounts/:aid/devices/:dev", "DELETE") => delete(revoke_device),
+        ("/v1/accounts/:aid/blobs/:id", "PUT") => put(put_blob),
+        ("/v1/accounts/:aid/blobs/:id", "GET") => get(get_blob),
+        ("/v1/accounts/:aid/updates", "POST") => post(post_update),
+        ("/v1/accounts/:aid/updates", "GET") => get(get_updates),
+        ("/v1/accounts/:aid/updates/head", "GET") => get(updates_head),
+        ("/v2/pair/:np", "PUT") => put(pair_put),
+        ("/v2/pair/:np", "GET") => get(pair_get),
+        ("/v2/pair/:np", "DELETE") => delete(pair_burn),
+        ("/v2/pair/:np/response", "PUT") => put(response_put),
+        ("/v2/pair/:np/response", "GET") => get(response_get),
+        ("/v2/pair/:np/confirm", "PUT") => put(confirm_put),
+        ("/v2/pair/:np/confirm", "GET") => get(confirm_get),
+        ("/v2/pair/:np/grant", "PUT") => put(grant_put),
+        ("/v2/pair/:np/grant", "GET") => get(grant_get),
+        ("/v2/accounts/:aid/totp", "GET") => get(totp_status),
+        ("/v2/accounts/:aid/totp", "PUT") => put(totp_put.layer(codes())),
+        ("/v2/accounts/:aid/totp", "DELETE") => delete(totp_delete.layer(codes())),
+        ("/v2/accounts/:aid/totp/verify", "POST") => post(totp_verify.layer(codes())),
+        ("/v2/accounts/:aid/sessions/end", "POST") => post(sessions_end.layer(codes())),
+        ("/v2/accounts/:aid/sessions/token", "PUT") => put(sessions_token.layer(codes())),
+        ("/v1/roots/:rid", "GET") => get(get_root),
+        ("/v1/roots/:rid", "PUT") => put(put_root.layer(DefaultBodyLimit::max(MAX_ROOT_ENVELOPE))),
+        ("/v1/roots/:rid", "DELETE") => delete(delete_root),
+        ("/v1/roots/:rid/claim", "POST") => post(claim_root.layer(DefaultBodyLimit::max(MAX_CLAIM_BODY))),
+        _ => unreachable!("{method} {path} is in ROUTES without a handler"),
+    }
+}
+
+fn router(app: Arc<App>) -> Router {
+    let on = |w: When| match w {
+        When::Always => true,
+        When::Totp => app.cfg.totp,
+        When::Roots => app.cfg.roots,
+    };
+    let mut r = Router::new();
+    let mut done: Vec<&str> = Vec::new();
+    for &(path, ..) in ROUTES {
+        if done.contains(&path) {
+            continue;
+        }
+        done.push(path);
+        let methods = ROUTES.iter().filter(|x| x.0 == path && on(x.3)).fold(None, |mr: Option<MethodRouter<Arc<App>>>, x| {
+            let h = handler(&app, path, x.1);
+            Some(match mr {
+                Some(mr) => mr.merge(h),
+                None => h,
+            })
+        });
+        if let Some(methods) = methods {
+            r = r.route(path, methods);
+        }
     }
     let web = app.cfg.web_dir.as_ref().map(ServeDir::new);
     if app.cfg.roots {
-        r = r
-            .route("/v1/roots/:rid", get(get_root).put(put_root.layer(DefaultBodyLimit::max(MAX_ROOT_ENVELOPE))).delete(delete_root))
-            .route("/v1/roots/:rid/claim", post(claim_root.layer(DefaultBodyLimit::max(MAX_CLAIM_BODY))))
-            .fallback(move |req: axum::extract::Request| unknown_path(web.clone(), req));
+        r = r.fallback(move |req: axum::extract::Request| unknown_path(web.clone(), req));
     } else if let Some(web) = web {
         r = r.fallback_service(web);
     }

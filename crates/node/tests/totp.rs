@@ -4,6 +4,7 @@ use evolve_drive_core::crypto::blake3_hex;
 use evolve_drive_core::keys::KdfParams;
 use evolve_drive_core::{pair, totp, Drive, NewDevice};
 use evolve_drive_node::client::Client;
+use evolve_drive_node::server::{When, Who, ROUTES};
 use evolve_drive_node::{spawn, Config, NodeHandle};
 use std::fs;
 use std::path::PathBuf;
@@ -229,9 +230,14 @@ fn off_by_default_routes_unknown() {
     let b = kit_device(&n, &a);
     let aid = a.account_id();
     let unknown = n.signed(&a, "POST", &format!("/v2/accounts/{aid}/nothing-here"), b"{}");
-    for (method, path) in [("GET", "/totp"), ("PUT", "/totp"), ("DELETE", "/totp"), ("POST", "/totp/verify"), ("POST", "/sessions/end")] {
-        let r = n.signed(&a, method, &format!("/v2/accounts/{aid}{path}"), br#"{"key":"00","code":"123456"}"#);
+    let totp_routes: Vec<_> = ROUTES.iter().filter(|r| r.3 == When::Totp).collect();
+    assert_eq!(totp_routes.len(), 6);
+    for &&(path, method, ..) in &totp_routes {
+        let path = path.replace(":aid", &aid);
+        let r = n.signed(&a, method, &path, br#"{"key":"00","code":"123456"}"#);
         assert_eq!((r.status, r.body.as_str()), (unknown.status, unknown.body.as_str()), "{method} {path}");
+        let r = n.raw("POST", &path, &[], br#"{"device":"00","token":"00"}"#);
+        assert_eq!(r.status, unknown.status, "unsigned {path}");
     }
     let health = n.raw("GET", "/v1/health", &[], b"").json();
     assert!(health.get("auth").is_none(), "{health}");
@@ -385,6 +391,7 @@ fn lockout_escalates_and_survives_restart() {
     let mut n = Node::start(true);
     let a = account(&n);
     let b = kit_device(&n, &a);
+    let c = kit_device(&n, &a);
     let p = enrol(&n, &a);
     let wrong = |n: &Node, k: usize| {
         for i in 0..k {
@@ -423,8 +430,10 @@ fn lockout_escalates_and_survives_restart() {
         want *= 2;
     }
     assert_eq!(blocked(&n), 86_400);
-    // a marked device keeps working while the account is blocked
+    // only this device is blocked: a marked device keeps working, another device can still type a code
     assert_eq!(n.sync_status(&a).status, 200);
+    assert!(n.sync_status(&c).is(401, "code required"));
+    assert_eq!(n.verify(&c, &p.code(n.step())).status, 200);
 }
 
 #[test]
@@ -446,7 +455,7 @@ fn wrong_key_answers_like_wrong_code() {
     for r in &replies {
         assert_eq!((r.status, r.body.as_str()), (403, r#"{"error":"wrong code"}"#));
     }
-    // all five counted (5 in a row: 15 minutes); neither the right code with a wrong key nor the recovery code was used up
+    // all five counted (5 in a row: 15 minutes for this device); neither the right code with a wrong key nor the recovery code was used up
     assert!(n.verify(&b, &p.code(t + 1)).is(429, "too many wrong codes; try again later"));
     n.advance(900);
     let r = n.verify(&b, &p.code(n.step()));
@@ -492,38 +501,41 @@ fn unmarked_device_401_on_every_gated_route() {
     let blob = vec![5u8; 300];
     let bid = blake3_hex(&blob);
     let np = NewDevice::begin().nameplate();
-    // (method, path, body) of every route a registered device signs; the gate answers before any body is looked at
     let rid = "0123456789abcdef0123456789abcdef";
-    let routes: Vec<(&str, String, Vec<u8>)> = vec![
-        ("GET", format!("/v1/accounts/{aid}/devices"), vec![]),
-        ("DELETE", format!("/v1/accounts/{aid}/devices/{}", other.device_pub()), vec![]),
-        ("PUT", format!("/v1/accounts/{aid}/blobs/{bid}"), blob.clone()),
-        ("GET", format!("/v1/accounts/{aid}/blobs/{bid}"), vec![]),
-        ("POST", format!("/v1/accounts/{aid}/updates"), vec![1u8; 300]),
-        ("GET", format!("/v1/accounts/{aid}/updates?after=0"), vec![]),
-        ("GET", format!("/v1/accounts/{aid}/updates/head"), vec![]),
-        ("PUT", format!("/v1/accounts/{aid}/keyring"), b"{}".to_vec()),
-        ("GET", format!("/v1/accounts/{aid}/keyring"), vec![]),
-        ("PUT", format!("/v2/pair/{np}/response"), b"{}".to_vec()),
-        ("PUT", format!("/v2/pair/{np}/grant"), b"{}".to_vec()),
-        ("DELETE", format!("/v2/pair/{np}"), vec![]),
-        ("GET", format!("/v2/accounts/{aid}/totp"), vec![]),
-        ("PUT", format!("/v2/accounts/{aid}/totp"), b"{}".to_vec()),
-        ("DELETE", format!("/v2/accounts/{aid}/totp"), b"{}".to_vec()),
-        ("POST", format!("/v2/accounts/{aid}/sessions/end"), br#"{"others":true}"#.to_vec()),
-        ("POST", format!("/v1/roots/{rid}/claim"), format!(r#"{{"token_sha256":"{}"}}"#, "a".repeat(64)).into_bytes()),
-    ];
+    // Every route a registered device signs, from the node's own route list (the router is built from it, so a new
+    // signed route is checked here without editing this test). The gate answers before any body is looked at.
+    let routes: Vec<(&str, String, Vec<u8>)> = ROUTES
+        .iter()
+        .filter(|r| r.2 == Who::Signed)
+        .map(|&(path, method, ..)| {
+            let concrete = path.replace(":aid", &aid).replace(":dev", &other.device_pub()).replace(":id", &bid).replace(":np", &np).replace(":rid", rid);
+            let body = match (method, path) {
+                ("PUT", "/v1/accounts/:aid/blobs/:id") => blob.clone(),
+                ("POST", "/v1/accounts/:aid/updates") => vec![1u8; 300],
+                ("POST", "/v1/roots/:rid/claim") => format!(r#"{{"token_sha256":"{}"}}"#, "a".repeat(64)).into_bytes(),
+                ("GET", _) | ("DELETE", "/v1/accounts/:aid/devices/:dev") | ("DELETE", "/v2/pair/:np") => vec![],
+                _ => b"{}".to_vec(),
+            };
+            (method, concrete, body)
+        })
+        .collect();
+    assert_eq!(routes.len(), 15, "{routes:?}");
+    // the Kit routes: the keyring read also carries a device signature (Change passphrase)
+    let kit: Vec<(&str, &str)> = ROUTES.iter().filter(|r| r.2 == Who::Kit).map(|r| (r.0, r.1)).collect();
+    assert_eq!(kit, [("/v1/accounts/:aid/keyring", "GET"), ("/v1/accounts/:aid/devices", "POST")]);
     let with_recovery = |d: &Drive, method: &str, path: &str, body: &[u8]| {
         let mut h: Vec<(&str, String)> = d.sign(method, path, body, real_now()).headers().into_iter().collect();
         h.push(("x-evd-recovery", a.recovery_token()));
         n.raw(method, path, &h, body)
     };
+    let keyring = format!("/v1/accounts/{aid}/keyring");
     for (method, path, body) in &routes {
-        let r = if path.ends_with("/keyring") && *method == "GET" { with_recovery(&b, method, path, body) } else { n.signed(&b, method, path, body) };
+        let r = n.signed(&b, method, path, body);
         assert_eq!((r.status, r.body.as_str()), (401, r#"{"error":"code required"}"#), "{method} {path}");
     }
+    assert!(with_recovery(&b, "GET", &keyring, b"").is(401, "code required"));
     // the recovery-token routes without a grant
-    let kr = n.raw("GET", &format!("/v1/accounts/{aid}/keyring"), &[("x-evd-recovery", a.recovery_token())], b"");
+    let kr = n.raw("GET", &keyring, &[("x-evd-recovery", a.recovery_token())], b"");
     assert!(kr.is(401, "code required"), "{kr:?}");
     let sealed = n.client().fetch_keyring(&aid, &a.recovery_token()).unwrap_err();
     assert!(sealed.starts_with("401"), "{sealed}");
@@ -531,15 +543,21 @@ fn unmarked_device_401_on_every_gated_route() {
     let (_, dev, cert) = Drive::recover(&aid, &sealed_before, PASS, &a.secret_key_display()).unwrap();
     let add = n.raw("POST", &format!("/v1/accounts/{aid}/devices"), &[("x-evd-recovery", a.recovery_token())], serde_json::json!({ "device_pub": dev, "cert": cert }).to_string().as_bytes());
     assert!(add.is(401, "code required"), "{add:?}");
-    // the two routes an unmarked device may use
+    // the routes an unmarked device may use, on purpose: the code, Log out, and the status (who turned codes on, when)
+    let unmarked: Vec<(&str, &str)> = ROUTES.iter().filter(|r| r.2 == Who::Unmarked).map(|r| (r.0, r.1)).collect();
+    assert_eq!(unmarked, [("/v2/accounts/:aid/totp", "GET"), ("/v2/accounts/:aid/totp/verify", "POST"), ("/v2/accounts/:aid/sessions/end", "POST")]);
+    let s = n.signed(&b, "GET", &format!("/v2/accounts/{aid}/totp"), b"").json();
+    assert_eq!(s, serde_json::json!({ "on": true, "marked": false, "by": a.device_pub(), "since": T0 }), "only who and when");
     assert!(n.verify(&b, &p.wrong(n.step())).is(403, "wrong code"));
     assert_eq!(n.signed(&b, "POST", &format!("/v2/accounts/{aid}/sessions/end"), b"{}").status, 200);
     // marked, none of them answers "code required" any more
     assert_eq!(n.verify(&b, &p.code(n.step())).status, 200);
     for (method, path, body) in &routes {
-        let r = if path.ends_with("/keyring") && *method == "GET" { with_recovery(&b, method, path, body) } else { n.signed(&b, method, path, body) };
+        let r = n.signed(&b, method, path, body);
         assert!(!r.is(401, "code required"), "{method} {path}: {r:?}");
     }
+    assert_eq!(with_recovery(&b, "GET", &keyring, b"").status, 200);
+    assert_eq!(n.signed(&b, "GET", &format!("/v2/accounts/{aid}/totp"), b"").json()["marked"], true);
     // a pairing: only a marked approver answers, and the new device asks for a code on its first sync
     let c = n.client();
     let nb = pair_through(&c, &b, &mut NewDevice::begin()).unwrap();
@@ -745,7 +763,6 @@ fn hostile_bodies() {
         s(serde_json::json!({ "key": key.to_uppercase(), "ask": "1d" })),
         s(serde_json::json!({ "key": &key[..63], "ask": "1d" })),
         s(serde_json::json!({ "key": 5, "ask": "1d" })),
-        s(serde_json::json!({ "key": key, "ask": "1d", "current": "1".repeat(65) })),
         s(serde_json::json!({ "key": key })),
     ];
     // 9 codes, 11, a repeat, one not hex
@@ -767,8 +784,6 @@ fn hostile_bodies() {
         b"{}".to_vec(),
         vec![0xff],
         s(serde_json::json!({ "key": key })),
-        s(serde_json::json!({ "key": key, "code": "" })),
-        s(serde_json::json!({ "key": key, "code": "1".repeat(65) })),
         s(serde_json::json!({ "key": key, "code": 123456 })),
         s(serde_json::json!({ "key": key, "code": "123456", "remember": "yes" })),
         s(serde_json::json!({ "key": "nothex", "code": "123456" })),
@@ -778,15 +793,24 @@ fn hostile_bodies() {
         let r = n.signed(&b, "POST", &format!("/v2/accounts/{aid}/totp/verify"), body);
         assert!(r.is(400, "bad code request"), "{}: {r:?}", String::from_utf8_lossy(body));
     }
-    for body in [b"[]".to_vec(), b"{\"others\":1}".to_vec(), b"{\"x\":true}".to_vec()] {
+    for body in [b"[]".to_vec(), b"{\"others\":1}".to_vec(), b"{\"x\":true}".to_vec(), s(serde_json::json!({ "device": b.device_pub(), "token": "a".repeat(64) }))] {
         assert!(n.signed(&a, "POST", &format!("/v2/accounts/{aid}/sessions/end"), &body).is(400, "bad body"));
+    }
+    // unsigned (a logout token): only {device, token}, both well formed
+    let tok = "a".repeat(64);
+    for body in [b"".to_vec(), b"{}".to_vec(), s(serde_json::json!({ "device": b.device_pub() })), s(serde_json::json!({ "token": tok })), s(serde_json::json!({ "device": b.device_pub(), "token": &tok[..63] })),
+        s(serde_json::json!({ "device": b.device_pub(), "token": tok.to_uppercase() })), s(serde_json::json!({ "device": "x", "token": tok })), s(serde_json::json!({ "device": b.device_pub(), "token": tok, "others": true }))] {
+        assert!(n.raw("POST", &format!("/v2/accounts/{aid}/sessions/end"), &[], &body).is(400, "bad body"), "{}", String::from_utf8_lossy(&body));
+    }
+    for body in [b"[]".to_vec(), b"{}".to_vec(), s(serde_json::json!({ "token": "a".repeat(63) })), s(serde_json::json!({ "token": "a".repeat(64), "x": 1 }))] {
+        assert!(n.signed(&a, "PUT", &format!("/v2/accounts/{aid}/sessions/token"), &body).is(400, "bad body"), "{}", String::from_utf8_lossy(&body));
     }
     for body in [b"[]".to_vec(), s(serde_json::json!({ "key": key, "current": 1 })), s(serde_json::json!({ "key": key, "x": 1 }))] {
         assert!(n.signed(&a, "DELETE", &format!("/v2/accounts/{aid}/totp"), &body).is(400, "bad codes request"));
     }
     // too large: refused before it is parsed
     let big = vec![b' '; 5000];
-    for (method, path) in [("PUT", "/totp"), ("POST", "/totp/verify"), ("DELETE", "/totp"), ("POST", "/sessions/end")] {
+    for (method, path) in [("PUT", "/totp"), ("POST", "/totp/verify"), ("DELETE", "/totp"), ("POST", "/sessions/end"), ("PUT", "/sessions/token")] {
         let r = n.signed(&a, method, &format!("/v2/accounts/{aid}{path}"), &big);
         assert_eq!(r.status, 413, "{method} {path}: {r:?}");
     }
@@ -824,4 +848,197 @@ fn hostile_bodies() {
     fs::write(n.account_dir(&a).join("totp.json"), b"{not json").unwrap();
     assert!(n.sync_status(&b).is(500, "storage error"));
     assert!(n.verify(&b, "123456").is(500, "storage error"));
+}
+
+/// A code with the recovery token (Emergency Kit sign-in), as from one address.
+fn kit_verify(n: &Node, a: &Drive, code: &str) -> Reply {
+    n.raw("POST", &format!("/v2/accounts/{}/totp/verify", a.account_id()), &[("x-evd-recovery", a.recovery_token())], serde_json::json!({ "key": a.totp_key().as_str(), "code": code }).to_string().as_bytes())
+}
+
+#[test]
+fn lockout_is_per_device_and_kit() {
+    let n = Node::start(true);
+    let a = account(&n);
+    let mine = kit_device(&n, &a); // the owner's device that logged out
+    let stolen = kit_device(&n, &a); // a stolen device that logged out
+    let p = enrol(&n, &a);
+    let blocked = |r: &Reply| r.is(429, "too many wrong codes; try again later");
+    // the stolen device and someone with the Kit each type 5 wrong codes
+    for _ in 0..5 {
+        assert!(n.verify(&stolen, &p.wrong(n.step())).is(403, "wrong code"));
+        assert!(kit_verify(&n, &a, &p.wrong(n.step())).is(403, "wrong code"));
+    }
+    assert!(blocked(&n.verify(&stolen, &p.code(n.step()))), "the stolen device is blocked");
+    assert!(blocked(&kit_verify(&n, &a, &p.code(n.step()))), "the Kit path is blocked");
+    // neither blocks the owner's own devices: the right code works, and the node says what was typed elsewhere
+    let r = n.verify(&mine, &p.code(n.step()));
+    assert_eq!((r.status, r.json()["failed"].as_u64(), r.json()["elsewhere"].as_u64()), (200, Some(0), Some(10)), "{r:?}");
+    assert_eq!(n.sync_status(&mine).status, 200);
+    // a marked device sees all of them and its own block (none)
+    let s = n.signed(&a, "GET", &format!("/v2/accounts/{}/totp", a.account_id()), b"").json();
+    assert_eq!((s["failed"].as_u64(), s["blocked_until"].as_u64()), (Some(10), Some(0)), "{s}");
+    // a block is that device's alone, on disk, and lasts past a restart
+    let mut n = n;
+    n.restart(true);
+    n.advance(totp::PERIOD);
+    assert!(blocked(&n.verify(&stolen, &p.code(n.step()))));
+    let file: serde_json::Value = serde_json::from_str(&n.totp_file(&a)).unwrap();
+    assert_eq!(file["tries"][stolen.device_pub()]["fails"], 5);
+    assert_eq!(file["kit"]["fails"], 5);
+    assert!(file["tries"].get(mine.device_pub()).is_none(), "a right code clears the device's count");
+    // revoking the stolen device drops its count
+    n.client().revoke_device(&a, &stolen.device_pub()).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&n.totp_file(&a)).unwrap();
+    assert!(file["tries"].get(stolen.device_pub()).is_none(), "{file}");
+    // the Kit's block ends on its schedule, and a right Kit code then resets only the Kit's count
+    n.advance(900);
+    let r = kit_verify(&n, &a, &p.code(n.step()));
+    assert_eq!((r.status, r.json()["failed"].as_u64()), (200, Some(5)), "{r:?}");
+}
+
+#[test]
+fn malformed_input_not_counted() {
+    let n = Node::start(true);
+    let a = account(&n);
+    let b = kit_device(&n, &a);
+    let p = enrol(&n, &a);
+    let aid = a.account_id();
+    let slips = ["", "12345", "1234567", "12a456", "hello", "ABCDE-FGHIJ", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-ZZ", "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-9", "123456!", &"1".repeat(65)];
+    // a dozen slips from the device and the Kit: each 400, none counted, nothing blocked
+    for _ in 0..2 {
+        for slip in slips {
+            assert!(n.verify(&b, slip).is(400, "not a code"), "{slip:?}");
+            assert!(kit_verify(&n, &a, slip).is(400, "not a code"), "kit {slip:?}");
+        }
+    }
+    let file: serde_json::Value = serde_json::from_str(&n.totp_file(&a)).unwrap();
+    assert_eq!((file["tries"].as_object().map(|t| t.len()), file["kit"]["fails"].as_u64()), (Some(0), Some(0)), "{file}");
+    // a slip in a proof or a new phone's code is refused the same way
+    let (p2, h2) = Phone::new();
+    let mut body = p2.setup(&a, &h2, n.step());
+    body["code"] = "12345".into();
+    assert!(n.put_totp(&a, body).is(400, "not a code"));
+    assert!(n.put_totp(&a, serde_json::json!({ "key": a.totp_key().as_str(), "ask": "1d", "current": "12345" })).is(400, "not a code"));
+    let off = n.signed(&a, "DELETE", &format!("/v2/accounts/{aid}/totp"), serde_json::json!({ "key": a.totp_key().as_str(), "current": "abc" }).to_string().as_bytes());
+    assert!(off.is(400, "not a code"));
+    // the right code still works at once, with nothing counted
+    let r = n.verify(&b, &p.code(n.step()));
+    assert_eq!((r.status, r.json()["failed"].as_u64(), r.json()["elsewhere"].as_u64()), (200, Some(0), Some(0)), "{r:?}");
+    // a recovery code read with 0, 1 and 8 for O, I and B, in lower case with spaces, is taken
+    let misread = p.recovery[0].replace('O', "0").replace('I', "1").replace('B', "8").to_lowercase().replace('-', " ");
+    let r = n.verify(&a, &misread);
+    assert_eq!((r.status, r.json()["codes_left"].as_u64()), (200, Some(9)), "{misread}: {r:?}");
+    // six digits typed with spaces or a dash are a code
+    n.advance(totp::PERIOD);
+    let c = p.code(n.step());
+    assert_eq!(n.verify(&b, &format!("{} {}", &c[..3], &c[3..])).status, 200);
+}
+
+#[test]
+fn kit_grant_cap_and_room() {
+    let n = Node::start(true);
+    let a = account(&n);
+    let aid = a.account_id();
+    let p = enrol(&n, &a);
+    let read = |grant: &str| n.raw("GET", &format!("/v1/accounts/{aid}/keyring"), &[("x-evd-recovery", a.recovery_token()), ("x-evd-grant", grant.to_string())], b"");
+    let grant_of = |r: &Reply| r.json()["grant"].as_str().unwrap_or_default().to_string();
+    // four grants for one account, with recovery codes (each works once)
+    let grants: Vec<String> = (0..4).map(|i| {
+        let r = kit_verify(&n, &a, &p.recovery[i]);
+        assert_eq!(r.status, 200, "{r:?}");
+        grant_of(&r)
+    }).collect();
+    // a fifth: refused before the code is tried, so the recovery code is not spent
+    let r = kit_verify(&n, &a, &p.recovery[4]);
+    assert!(r.is(429, "too many Emergency Kit sign-ins at once"), "{r:?}");
+    let s = n.signed(&a, "GET", &format!("/v2/accounts/{aid}/totp"), b"").json();
+    assert_eq!(s["codes_left"].as_u64(), Some(6), "the fifth recovery code was not used up: {s}");
+    // the cap is per account: another account's Kit sign-in still gets one
+    let other = account(&n);
+    let po = enrol(&n, &other);
+    assert_eq!(kit_verify(&n, &other, &po.recovery[0]).status, 200);
+    // a used-up grant (its read and its add) makes room again
+    assert_eq!(read(&grants[0]).status, 200);
+    let sealed: evolve_drive_core::Sealed = serde_json::from_str(&read(&grants[1]).body).unwrap();
+    let (_, dev, cert) = Drive::recover(&aid, &sealed, PASS, &a.secret_key_display()).unwrap();
+    let add = n.raw("POST", &format!("/v1/accounts/{aid}/devices"), &[("x-evd-recovery", a.recovery_token()), ("x-evd-grant", grants[0].clone())], serde_json::json!({ "device_pub": dev, "cert": cert }).to_string().as_bytes());
+    assert_eq!(add.status, 200, "{add:?}");
+    let r = kit_verify(&n, &a, &p.recovery[4]);
+    assert_eq!((r.status, r.json()["codes_left"].as_u64()), (200, Some(5)), "{r:?}");
+    let fresh = grant_of(&r);
+    // "Sign out other devices" ends every Kit grant of the account
+    n.client().end_session(&a, true).unwrap();
+    for g in [&grants[2], &grants[3], &fresh] {
+        assert!(read(g).is(401, "code required"), "signed out");
+    }
+    // so does a new phone (and the old grant would not open the new codes anyway)
+    let g = grant_of(&kit_verify(&n, &a, &p.recovery[5]));
+    let (p2, h2) = Phone::new();
+    let mut body = p2.setup(&a, &h2, n.step());
+    body["current"] = p.recovery[6].as_str().into();
+    assert_eq!(n.put_totp(&a, body).status, 200);
+    assert!(read(&g).is(401, "code required"), "new phone");
+    // and codes off; turned on again later, a grant from before does not come back
+    n.advance(totp::PERIOD);
+    let g = grant_of(&kit_verify(&n, &a, &p2.recovery[0]));
+    let r = n.signed(&a, "DELETE", &format!("/v2/accounts/{aid}/totp"), serde_json::json!({ "key": a.totp_key().as_str(), "current": p2.recovery[1].as_str() }).to_string().as_bytes());
+    assert_eq!(r.status, 200, "{r:?}");
+    let _p3 = enrol(&n, &a);
+    assert!(read(&g).is(401, "code required"), "codes off and on again");
+    // a grant from before an operator's `totp off` and a new setup does not open the new codes either
+    let g = grant_of(&kit_verify(&n, &a, &_p3.recovery[0]));
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_evolve-drive-node")).args(["totp", "off", &aid, "--dir"]).arg(&n.dir).output().unwrap();
+    assert!(o.status.success());
+    let _p4 = enrol(&n, &a);
+    assert!(read(&g).is(401, "code required"), "operator off, then on again");
+}
+
+#[test]
+fn lock_screen_logout_token() {
+    let n = Node::start(true);
+    let a = account(&n);
+    let b = kit_device(&n, &a);
+    let p = enrol(&n, &a);
+    let aid = a.account_id();
+    let token = |d: &Drive, t: &str| n.signed(d, "PUT", &format!("/v2/accounts/{aid}/sessions/token"), &n.body(serde_json::json!({ "token": t })));
+    let end = |dev: &str, t: &str| n.raw("POST", &format!("/v2/accounts/{aid}/sessions/end"), &[], serde_json::json!({ "device": dev, "token": t }).to_string().as_bytes());
+    let (t1, t2) = (hex::encode([1u8; 32]), hex::encode([2u8; 32]));
+    // registering needs a mark
+    assert!(token(&b, &t1).is(401, "code required"));
+    assert_eq!(n.verify(&b, &p.code(n.step())).status, 200);
+    assert_eq!(token(&b, &t1).status, 200);
+    // the node keeps only its hash, in the device's mark
+    let mark = fs::read_to_string(n.account_dir(&a).join("verified").join(b.device_pub())).unwrap();
+    assert!(!mark.contains(&t1) && mark.contains(&blake3_hex(t1.as_bytes())), "{mark}");
+    // a new one replaces it; a code typed again keeps it
+    assert_eq!(token(&b, &t2).status, 200);
+    n.advance(totp::PERIOD);
+    assert_eq!(n.verify(&b, &p.code(n.step())).status, 200);
+    // the token ends only this device's session: not with another token, not another device's
+    assert!(end(&b.device_pub(), &t1).is(403, "wrong token"), "the replaced token");
+    assert!(end(&a.device_pub(), &t2).is(403, "wrong token"), "another device");
+    assert_eq!(n.sync_status(&a).status, 200);
+    assert_eq!(n.sync_status(&b).status, 200);
+    // with the right one (no signature: the keys are closed on the lock screen) the mark goes
+    let r = end(&b.device_pub(), &t2);
+    assert_eq!(r.json(), serde_json::json!({ "ok": true }));
+    assert!(n.sync_status(&b).is(401, "code required"));
+    assert_eq!(end(&b.device_pub(), &t2).status, 200, "nothing left to end");
+    // it opens nothing: not as a grant, not as a recovery token
+    let kr = n.raw("GET", &format!("/v1/accounts/{aid}/keyring"), &[("x-evd-recovery", t2.clone()), ("x-evd-grant", t2.clone())], b"");
+    assert!(kr.is(403, "bad recovery token"), "{kr:?}");
+    // an unknown device or account: nothing to end, and nothing stored
+    assert_eq!(end(&"ab".repeat(32), &t2).status, 200);
+    // unsigned tries are limited like codes: 20 a minute per client
+    let ip = n.next_ip();
+    for _ in 0..20 {
+        let r = n.raw_from(&ip, "POST", &format!("/v2/accounts/{aid}/sessions/end"), &[], serde_json::json!({ "device": a.device_pub(), "token": t1 }).to_string().as_bytes());
+        assert!(r.is(403, "wrong token"), "{r:?}");
+    }
+    let r = n.raw_from(&ip, "POST", &format!("/v2/accounts/{aid}/sessions/end"), &[], serde_json::json!({ "device": a.device_pub(), "token": t1 }).to_string().as_bytes());
+    assert!(r.is(429, "too many requests, slow down"), "{r:?}");
+    // codes off: nothing to register
+    let r = n.signed(&a, "DELETE", &format!("/v2/accounts/{aid}/totp"), serde_json::json!({ "key": a.totp_key().as_str(), "current": p.recovery[0].as_str() }).to_string().as_bytes());
+    assert_eq!(r.status, 200, "{r:?}");
+    assert!(token(&a, &t1).is(409, "codes are off for this account"));
 }

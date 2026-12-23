@@ -16,6 +16,8 @@ pub mod totp;
 
 pub use drive::{DeviceKey, DeviceSeal, Drive, Entry, KeyringUpdate, Registration};
 pub use error::{Error, Result};
+/// For the programs built on this crate (memory that holds a code or a key is wiped when dropped).
+pub use zeroize;
 pub use files::{Blob, FileEncryptor, FileReader, CHUNK};
 pub use keys::{KdfParams, RequestAuth, Sealed};
 pub use pair::{Approval, NewDevice, PairGrant, PairRequest, PairResponse};

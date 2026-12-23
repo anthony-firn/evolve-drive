@@ -221,14 +221,16 @@ impl Client {
     /// Sends an authenticator code, or a recovery code, so the node lets this device in (it answered `401: code
     /// required`); with `device`, another device of the account instead, which needs this one let in already. Returns the
     /// wrong codes typed since the last right one, and the recovery codes left.
-    pub fn totp_verify(&self, d: &Drive, code: &str, device: Option<&str>) -> Res<(u64, u64)> {
+    /// Sends a code: `(failed, elsewhere, codes_left)`, this device's wrong codes before it, those typed on other devices
+    /// or with the Emergency Kit, and the recovery codes left.
+    pub fn totp_verify(&self, d: &Drive, code: &str, device: Option<&str>) -> Res<(u64, u64, u64)> {
         let mut body = serde_json::json!({ "key": d.totp_key().as_str(), "code": code });
         if let Some(dev) = device {
             body["device"] = dev.into();
         }
         let body = zeroize::Zeroizing::new(body.to_string());
         let j: serde_json::Value = serde_json::from_slice(&self.signed(d, "POST", &format!("/v2/accounts/{}/totp/verify", d.account_id()), body.as_bytes())?).map_err(|_| bad_reply())?;
-        Ok((j["failed"].as_u64().ok_or_else(bad_reply)?, j["codes_left"].as_u64().ok_or_else(bad_reply)?))
+        Ok((j["failed"].as_u64().ok_or_else(bad_reply)?, j["elsewhere"].as_u64().unwrap_or(0), j["codes_left"].as_u64().ok_or_else(bad_reply)?))
     }
 
     /// Turns authenticator codes on (they were off): `secret` is the new phone's secret, `code` its current code and

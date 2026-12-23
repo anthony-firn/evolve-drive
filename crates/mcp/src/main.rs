@@ -159,24 +159,28 @@ fn status(a: &Args, dir: &PathBuf) -> Result<(), String> {
 }
 
 /// `code`: asks for a code on the terminal and sends it, so the node lets this device sync (it answered "code required").
-/// Not taken as an argument, so it stays out of the shell's history.
+/// Not taken as an argument, so it stays out of the shell's history, and not shown as it is typed (`read_hidden`).
 fn code(dir: &PathBuf) -> Result<(), String> {
-    use std::io::BufRead;
     let (m, d) = state::load(dir)?;
     let c = Client::new(&m.node)?;
     println!("Your node asks this device for a code. Type the 6-digit code from your authenticator app,");
-    println!("or one of your recovery codes if you lost your phone, then press Enter:");
-    let mut line = String::new(); // a code works once: the node takes it, or it was wrong
-    std::io::stdin().lock().read_line(&mut line).map_err(|e| format!("cannot read the code: {e}"))?;
+    println!("or one of your recovery codes if you lost your phone, then press Enter{}:", if cfg!(unix) { " (it is not shown as you type)" } else { "" });
+    let line = read_hidden().map_err(|e| format!("cannot read the code: {e}"))?;
     let typed = line.trim();
     if typed.is_empty() {
         return Err("no code typed; nothing was sent".into());
     }
+    if !evolve_drive_core::totp::well_formed(typed) {
+        return Err("that is not a code: type the 6 digits the app shows, or a recovery code (26 letters and digits). Nothing was sent.".into());
+    }
     match c.totp_verify(&d, typed, None) {
-        Ok((failed, left)) => {
+        Ok((failed, elsewhere, left)) => {
             println!("The node took the code: this device can sync again.");
             if failed > 0 {
                 println!("{failed} failed code attempt(s) since you last signed in.");
+            }
+            if elsewhere > 0 {
+                println!("{elsewhere} wrong code(s) typed on another device or with your Emergency Kit. If that was not you, check Devices in the web app.");
             }
             if !evolve_drive_core::totp::is_code(typed) {
                 println!("Recovery code used, {left} left. Set up your new phone now (web app: Devices, Set up a new phone).");
@@ -187,6 +191,55 @@ fn code(dir: &PathBuf) -> Result<(), String> {
         Err(e) if e.starts_with("429") && e.contains("wrong codes") => Err("too many wrong codes, so the node waits before it takes another. Try again later.".into()),
         Err(e) if e.starts_with("409") || e.starts_with("404") => Err("this device's node does not ask for codes (codes are off, or it does not run with --totp).".into()),
         Err(e) => Err(evolve_drive_mcp::session::node_error("cannot send the code", &e)),
+    }
+}
+
+/// One line from standard input, in memory that is wiped, without the terminal showing it: a recovery code is a secret
+/// that lasts, unlike a 6-digit code. Echo comes back before this returns, also on an error. From a pipe, or off unix,
+/// the line is read as it comes. Standard input's own buffer keeps its copy until later input overwrites it: that buffer
+/// is not ours to wipe.
+fn read_hidden() -> std::io::Result<evolve_drive_core::zeroize::Zeroizing<String>> {
+    use std::io::BufRead;
+    #[cfg(unix)]
+    let _echo = EchoOff::new();
+    let mut line = evolve_drive_core::zeroize::Zeroizing::new(String::with_capacity(256)); // a code is far shorter: no regrowth
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line)
+}
+
+/// The terminal's echo off while this lives (standard input only, and only when it is a terminal).
+#[cfg(unix)]
+struct EchoOff(Option<libc::termios>);
+
+#[cfg(unix)]
+impl EchoOff {
+    fn new() -> EchoOff {
+        // SAFETY: isatty, tcgetattr and tcsetattr on file descriptor 0, with a termios owned here.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
+                return EchoOff(None);
+            }
+            let old = t;
+            t.c_lflag &= !libc::ECHO;
+            t.c_lflag |= libc::ECHONL; // the Enter still moves to a new line
+            if libc::tcsetattr(0, libc::TCSANOW, &t) != 0 {
+                return EchoOff(None);
+            }
+            EchoOff(Some(old))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some(t) = self.0 {
+            // SAFETY: as in `new`, restoring the settings read there.
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
     }
 }
 

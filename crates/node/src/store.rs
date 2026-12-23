@@ -17,7 +17,7 @@
 //! users (by an older version) is made private when the store opens.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -304,19 +304,33 @@ pub struct TotpFile {
     pub secret: String,
     /// The last step accepted: a code for it or an earlier one is refused.
     pub step: u64,
-    /// Wrong codes since the last right one (the lockout, and "N failed code attempts").
-    pub fails: u32,
-    /// No code is tried before this time (seconds since 1970); 0 for none.
-    pub until: u64,
+    /// The wrong codes of each device that signed its tries, by device id: they block that device only, so a stolen
+    /// device that logged out cannot lock the owner's other devices out.
+    pub tries: BTreeMap<String, Tries>,
+    /// The wrong codes sent with the recovery token (Emergency Kit sign-in), counted apart from every device's.
+    pub kit: Tries,
     /// Recovery codes not used yet, each as hex of derive("evolve-drive v2 recovery code", code).
     pub codes: Vec<String>,
     /// How often a device needs a new code: "once", "30d" or "1d".
     pub ask: String,
+    /// The device that turned codes on, and when (seconds since 1970): the other devices' code prompts say so.
+    pub by: String,
+    pub on: u64,
+}
+
+/// Wrong codes in a row from one device or from the Emergency Kit, and the block they set.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tries {
+    /// Wrong codes since the last right one (the lockout, and "N failed code attempts").
+    pub fails: u32,
+    /// No code is tried before this time (seconds since 1970); 0 for none.
+    pub until: u64,
 }
 
 /// `<account>/verified/<device>`: the device typed a code (or a marked device typed one for it, or it signed in with
 /// the Emergency Kit and a code). Times in seconds since 1970.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Mark {
     pub at: u64,
@@ -324,6 +338,10 @@ pub struct Mark {
     pub until: u64,
     /// This device typed the code itself.
     pub own: bool,
+    /// Hex of BLAKE3 of the device's logout token: whoever holds the token can end this mark, and nothing else (the
+    /// lock screen's Log out, where the keys are not open to sign).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out: Option<String>,
 }
 
 /// Opens `path` (0600) and takes its lock. `create`: the node makes it; `totp off` only opens one the node made.
@@ -839,12 +857,16 @@ impl Store {
     }
 
     /// Marks device `dev` (it typed a code). Under the account lock, which a revoke takes too, and only while the device
-    /// is registered: `Ok(false)` if it is not (any more).
-    pub fn mark(&self, aid: &str, dev: &str, m: Mark) -> Res<bool> {
+    /// is registered: `Ok(false)` if it is not (any more). A logout token of the mark it replaces stays (the same page
+    /// still holds it).
+    pub fn mark(&self, aid: &str, dev: &str, mut m: Mark) -> Res<bool> {
         let l = self.lock_of(aid);
         let _g = l.lock().unwrap();
         if self.device_cert(aid, dev).is_none() {
             return Ok(false);
+        }
+        if m.out.is_none() {
+            m.out = self.mark_of(aid, dev).and_then(|old| old.out);
         }
         let d = self.dir(aid).join("verified");
         private_dir(&d)?;
@@ -887,6 +909,27 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Runs `f` on device `dev`'s mark under the account lock, then stores what it left if that changed (`None` removes
+    /// it). A mark never comes back for a device that was revoked meanwhile: a revoke removes it under the same lock.
+    pub fn mark_update<T>(&self, aid: &str, dev: &str, f: impl FnOnce(&mut Option<Mark>) -> T) -> Res<T> {
+        let l = self.lock_of(aid);
+        let _g = l.lock().unwrap();
+        let before = self.mark_of(aid, dev);
+        let mut m = before.clone();
+        let r = f(&mut m);
+        if m != before {
+            let p = self.dir(aid).join("verified").join(dev);
+            match &m {
+                Some(m) => Self::write_atomic(&p, &serde_json::to_vec(m)?)?,
+                None => match fs::remove_file(p) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                },
+            }
+        }
+        Ok(r)
     }
 
     /// Removes device `dev`'s mark (Log out).
