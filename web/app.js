@@ -376,15 +376,17 @@ async function endWithToken() {
   return endCall(`/v2/accounts/${t.account}/sessions/end`, { device: t.device, token: t.token }, false);
 }
 /**
- * One Log out call. 'ended'; 'none' (404 or 405: a node without --totp); otherwise 'kept': no answer, 408, 429, a 5xx,
- * or any other refusal (such as a token the node no longer holds), so evd.endSession stays and the next unlock sends it
- * signed. Only 'ended' and 'none' clear it, and the logout token with it.
+ * One Log out call. 'ended'; 'none' (404 or 405: a node without --totp); otherwise 'kept': no answer, 408, 429, a 5xx
+ * or any other refusal, so evd.endSession stays and the next unlock sends it signed. Signed, 'ended' and 'none' clear
+ * it, and the logout token with it. Unsigned (the token), the node answers {ok} whether or not it ended a session, so
+ * that the answer does not tell who is signed in: the token is used up, but evd.endSession stays and the next unlock
+ * sends the signed Log out too (harmless when there is nothing left to end).
  */
 async function endCall(path, body, signed) {
   let r = 'ended';
   try { await nodeCallOnce('POST', path, body, { signed }); }
   catch (e) { if (!e || (e.status !== 404 && e.status !== 405)) return 'kept'; r = 'none'; }
-  localStorage.removeItem(LS.endSession);
+  if (signed || r === 'none') localStorage.removeItem(LS.endSession);
   localStorage.removeItem(LS.endToken);
   return r;
 }
@@ -402,11 +404,12 @@ function endToken() {
 }
 async function registerOut() {
   if (mode === 'local' || !engine) return;
-  const ep = epoch, account = engine.accountId(), device = engine.devicePub();
+  const account = engine.accountId(), device = engine.devicePub();
   const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
   try { await nodeCallOnce('PUT', `/v2/accounts/${account}/sessions/token`, { token }); }
   catch (e) { if (e && (e.status === 409 || e.status === 404)) localStorage.removeItem(LS.endToken); return; } // codes off, or no --totp
-  if (ep === epoch) localStorage.setItem(LS.endToken, JSON.stringify({ account, device, token }));
+  // the node now holds this one: kept even if Drive locked meanwhile (the lock screen needs it), unless the device is gone
+  if (localStorage.getItem(LS.device) || localStorage.getItem(LS.state)) localStorage.setItem(LS.endToken, JSON.stringify({ account, device, token }));
 }
 // Remove this device in another tab: believed only once this device's keys are really gone. The message can arrive
 // before this tab sees them go, so their removal is heard too.
@@ -658,11 +661,13 @@ function kitCode(acc, token, secret) {
 // (BroadcastChannel) when one asks for a code and when the node took it: a tab that meets "code required" while another
 // asks waits for that answer, and a prompt already open closes once another tab's code was taken (its calls are then
 // made again). Two tabs that start asking at once: the earlier keeps its prompt, the other closes its own and waits. A
-// code typed in two tabs at once is taken once; the other tab sees the refusal right after the take and goes on.
+// waiting tab offers "Type it here instead" (the asking tab may be closed, frozen or out of sight): its prompt then takes
+// over, and one open elsewhere closes. A code typed in two tabs at once is taken once; the other tab sees the refusal
+// right after the take and goes on.
 const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel('evd-codes') : null;
 let askedElsewhere = 0; // when another tab last said it asks (0: none now)
 let takenElsewhere = 0; // when another tab's code was last taken
-let asking = null; // this tab's prompt: { at, id, yielded, close }
+let asking = null; // this tab's prompt: { at, id, take, yielded, close }
 const tabWaiters = new Set(); // called with true (taken) or false (closed) at another tab's answer
 if (tabs) tabs.onmessage = (ev) => {
   const m = ev.data || {};
@@ -670,11 +675,12 @@ if (tabs) tabs.onmessage = (ev) => {
   if (m.t === 'asking') {
     askedElsewhere = Date.now();
     if (!asking || asking.yielded) return;
-    if (m.at < asking.at || (m.at === asking.at && m.id < asking.id)) {
+    const theirs = m.take ? 1 : 0, mine = asking.take ? 1 : 0; // a prompt that took over comes first
+    if (theirs > mine || (theirs === mine && (m.at < asking.at || (m.at === asking.at && m.id < asking.id)))) {
       asking.yielded = true;
       tellTabs('closed');
       if (asking.close) asking.close();
-    } else tellTabs('asking', { at: asking.at, id: asking.id }); // a tab opened since did not hear this one ask
+    } else tellTabs('asking', { at: asking.at, id: asking.id, take: asking.take }); // a tab opened since did not hear this one ask
     return;
   }
   askedElsewhere = 0;
@@ -683,13 +689,24 @@ if (tabs) tabs.onmessage = (ev) => {
 };
 const tellTabs = (t, more = {}) => { if (tabs && engine) tabs.postMessage({ t, account: engine.accountId(), ...more }); };
 addEventListener('pagehide', () => { if (asking && !asking.yielded) tellTabs('closed'); });
-/** Resolves true when another tab's code is taken, false when its prompt closed or after 10 minutes; rejects on a lock. */
+/**
+ * Waits for the tab that asks for the code, in a dialog that says so: 'taken' when its code was taken, 'closed' when its
+ * prompt closed (or after 10 minutes), 'here' for "Type it here instead"; rejects on a lock.
+ */
 function otherTab() {
   return new Promise((resolve, reject) => {
     const sig = aborter.signal;
-    const end = () => { tabWaiters.delete(done); clearTimeout(timer); sig.removeEventListener('abort', locked); };
-    const done = (taken) => { end(); resolve(taken); };
+    const shade = h('div', { class: 'shade', 'data-editing': true, id: 'code-elsewhere' });
+    const end = (r) => { tabWaiters.delete(done); clearTimeout(timer); sig.removeEventListener('abort', locked); shade.remove(); return r; };
+    const done = (taken) => resolve(end(taken ? 'taken' : 'closed'));
     const locked = () => { end(); reject(new Error('Locked.')); };
+    const here = h('button', { type: 'button', id: 'btn-code-here', onclick: () => resolve(end('here')) }, 'Type it here instead');
+    shade.append(h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true' },
+      h('p', { id: 'code-elsewhere-text' }, 'Type the code in the other Drive tab that asks for it.'),
+      h('p', { class: 'muted' }, 'Closed that tab, or cannot find it? Type the code here instead.'),
+      h('div', { class: 'dlg-actions' }, here)));
+    document.body.append(shade);
+    here.focus();
     const timer = setTimeout(() => done(false), 600000);
     tabWaiters.add(done);
     sig.addEventListener('abort', locked, { once: true });
@@ -703,13 +720,13 @@ function codeRequired() {
 }
 async function askOnce() {
   for (;;) {
+    let take = false;
     if (askedElsewhere && Date.now() - askedElsewhere < 600000) {
-      say('Type the code in the other Drive tab that asks for it.');
-      const taken = await otherTab();
-      say('');
-      if (taken) return;
+      const r = await otherTab();
+      if (r === 'taken') return;
+      take = r === 'here';
     }
-    if (await promptCode() !== 'yielded') return;
+    if (await promptCode(take) !== 'yielded') return;
   }
 }
 const totpPath = () => `/v2/accounts/${engine.accountId()}/totp`;
@@ -726,13 +743,13 @@ async function promptIntro() {
     return `${codes.turnedOn(s, name)} ${ASKS}`.trim();
   } catch { return ASKS; }
 }
-/** This tab's code prompt. Resolves once the node took a code (here or in another tab), or 'yielded' when another tab that
- * started asking first keeps the prompt; rejects (and locks, for Lock) otherwise. */
-async function promptCode() {
+/** This tab's code prompt (`take`: it takes over from another tab's). Resolves once the node took a code (here or in
+ * another tab), or 'yielded' when another tab's prompt comes first; rejects (and locks, for Lock) otherwise. */
+async function promptCode(take = false) {
   const ep = epoch, opened = Date.now();
-  const me = { at: opened, id: Math.random(), yielded: false, close: null };
+  const me = { at: opened, id: Math.random(), take, yielded: false, close: null };
   asking = me;
-  tellTabs('asking', { at: me.at, id: me.id });
+  tellTabs('asking', { at: me.at, id: me.id, take });
   try {
     const intro = await promptIntro();
     if (ep !== epoch) throw new Error('Locked.');

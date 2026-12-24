@@ -1552,8 +1552,9 @@ struct EndBody {
 /// this device's mark away, so the node asks it for a code next time; `others` ("Sign out other devices") takes every
 /// other device's mark and the account's Kit grants away instead, and needs this device marked. Unsigned, `{device,
 /// token}`: the lock screen's Log out, where the keys are not open to sign, with the logout token that device registered
-/// (`sessions_token`). It ends that one device's mark and nothing else; 403 `wrong token` when the mark holds another
-/// token or none, `{ok}` when there is no mark to end. Rate-limited like a code.
+/// (`sessions_token`). It ends that one device's mark and nothing else. The answer is `{ok}` whether or not a mark was
+/// ended (another token, no token, no mark, no such device or account), after the same reads, so it does not tell who is
+/// signed in. Rate-limited like a code.
 async fn sessions_end(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(aid): Path<String>, h: HeaderMap, m: Method, uri: Uri, body: Result<Bytes, BytesRejection>) -> R<Json<serde_json::Value>> {
     let bad_body = || ApiError(StatusCode::BAD_REQUEST, "bad body");
     if !h.contains_key("x-evd-sig") {
@@ -1567,22 +1568,20 @@ async fn sessions_end(State(app): S, ConnectInfo(peer): ConnectInfo<SocketAddr>,
         if !valid_id(&dev) || key_of(&token).is_none() {
             return Err(bad_body());
         }
-        if app.store.device_cert(&aid, &dev).is_none() {
-            return Ok(Json(json!({ "ok": true }))); // no such device: nothing to end
-        }
         let hash = hex::encode(blake3::hash(token.as_bytes()).as_bytes());
-        let ended = blk(&app, move |st| {
-            st.mark_update(&aid, &dev, |mk| match mk {
-                None => true,
-                Some(x) if x.out.as_deref().is_some_and(|o| ct_eq(o, &hash)) => {
+        blk(&app, move |st| {
+            if st.device_cert(&aid, &dev).is_none() {
+                let _ = st.mark_of(&aid, &dev); // the same reads, and no account lock kept for an id nobody registered
+                return Ok(());
+            }
+            st.mark_update(&aid, &dev, |mk| {
+                if mk.as_ref().is_some_and(|x| x.out.as_deref().is_some_and(|o| ct_eq(o, &hash))) {
                     *mk = None;
-                    true
                 }
-                Some(_) => false,
             })
         })
         .await??;
-        return if ended { Ok(Json(json!({ "ok": true }))) } else { bad(403, "wrong token") };
+        return Ok(Json(json!({ "ok": true }))); // the same whether or not a mark was ended
     }
     let body = within(body, TOTP_BODY)?;
     let a = app.signed_by_device(&aid, &h, &m, &uri, &body)?;

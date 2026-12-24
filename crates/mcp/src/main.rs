@@ -207,26 +207,69 @@ fn read_hidden() -> std::io::Result<evolve_drive_core::zeroize::Zeroizing<String
     Ok(line)
 }
 
-/// The terminal's echo off while this lives (standard input only, and only when it is a terminal).
+/// The terminal's echo off while this lives (standard input only, and only when it is a terminal). Echo comes back when
+/// it is dropped (every return, an error included), and also when the process is stopped by Ctrl+C or another signal
+/// that ends it (SIGINT, SIGTERM, SIGHUP, SIGQUIT), or panics with `panic = "abort"`, where nothing is dropped.
 #[cfg(unix)]
-struct EchoOff(Option<libc::termios>);
+struct EchoOff(Option<[libc::sighandler_t; 4]>);
+
+#[cfg(unix)]
+const ENDING_SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// The terminal settings from before `EchoOff`, and whether they are to be put back: set once and read with no lock, so
+/// `restore_echo` may run in a signal handler.
+#[cfg(unix)]
+static SAVED_TERMIOS: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+#[cfg(unix)]
+static ECHO_IS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn restore_echo() {
+    if ECHO_IS_OFF.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if let Some(t) = SAVED_TERMIOS.get() {
+            // SAFETY: tcsetattr is async-signal-safe; `t` came from tcgetattr and does not change once set.
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, t);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn echo_back_then_end(sig: libc::c_int) {
+    restore_echo();
+    // SAFETY: signal and raise are async-signal-safe; the signal's default action (ending the process) then runs.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
 
 #[cfg(unix)]
 impl EchoOff {
     fn new() -> EchoOff {
-        // SAFETY: isatty, tcgetattr and tcsetattr on file descriptor 0, with a termios owned here.
+        // SAFETY: isatty, tcgetattr, tcsetattr and signal on file descriptor 0 and this process, with values owned here.
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 {
-                return EchoOff(None);
+            if libc::isatty(0) != 1 || libc::tcgetattr(0, &mut t) != 0 || SAVED_TERMIOS.set(t).is_err() {
+                return EchoOff(None); // not a terminal, or already done once in this process: echo stays as it is
             }
-            let old = t;
+            let handler = echo_back_then_end as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            let before = ENDING_SIGNALS.map(|s| libc::signal(s, handler));
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                restore_echo();
+                hook(info)
+            }));
+            ECHO_IS_OFF.store(true, std::sync::atomic::Ordering::SeqCst); // before the change: a signal in between puts back what was
             t.c_lflag &= !libc::ECHO;
             t.c_lflag |= libc::ECHONL; // the Enter still moves to a new line
+            let e = EchoOff(Some(before));
             if libc::tcsetattr(0, libc::TCSANOW, &t) != 0 {
+                drop(e); // handlers back; echo was never turned off
                 return EchoOff(None);
             }
-            EchoOff(Some(old))
+            e
         }
     }
 }
@@ -234,10 +277,15 @@ impl EchoOff {
 #[cfg(unix)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
-        if let Some(t) = self.0 {
-            // SAFETY: as in `new`, restoring the settings read there.
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, &t);
+        restore_echo();
+        if let Some(before) = self.0.take() {
+            for (s, h) in ENDING_SIGNALS.into_iter().zip(before) {
+                if h != libc::SIG_ERR {
+                    // SAFETY: puts back the handler that was there before `new`.
+                    unsafe {
+                        libc::signal(s, h);
+                    }
+                }
             }
         }
     }

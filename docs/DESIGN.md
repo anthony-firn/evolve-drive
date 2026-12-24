@@ -295,6 +295,9 @@ with `--totp` (off by default; `/v1/health` then says `"auth": ["totp-1"]`). Wit
 the routes below (they answer as any unknown path), checks nothing and stores nothing new; with it, an account that has
 not turned codes on works exactly as before. With the Labs switch off the page looks as before, except that it always
 answers a node that asks for a code (a device must not be locked out because codes were turned on elsewhere).
+Answering one also registers a logout token with the node and writes `evd.endToken` in that browser, renewed at each
+unlock while it is there; with the switch off nothing uses it (no Log out reaches the node), and Remove this device
+clears it.
 
 **What codes do, in plain words.** With codes on, your node asks for a 6-digit code from an authenticator app on your
 phone (or a recovery code) before a new device, or one that logged out, can sync. They stop someone who has your
@@ -332,7 +335,11 @@ a second device within the same 30 seconds waits for the next one. Only a regist
 token may try, 20 tries a minute per client. Wrong codes are counted per device that signs its tries, and apart for
 tries with the recovery token (the Emergency Kit), kept on disk: 5 in a row block that device's (or the Kit's) tries for
 15 minutes, doubling up to a day. Someone with the Kit, or a stolen device that logged out, therefore cannot lock the
-owner's own devices out; a revoke drops the device's count. A right code resets only its own count and tells the device
+owner's own devices out; a revoke drops the device's count. **The Kit's count is one for everyone who holds the Kit:**
+the owner's own Kit sign-in on a new device shares it with anyone else who has a copy, so wrong codes typed with a
+stolen Kit can block the owner's Kit sign-in for up to a day. The way back is a marked device (pair the new device from
+it: a paired device's tries are its own, and the marked device can **Let in** it), or whoever runs the node
+(`evolve-drive-node totp off`), or waiting until the block ends. A right code resets only its own count and tells the device
 "N failed code attempts since you last signed in", and how many wrong codes were typed on other devices or with the Kit.
 A wrong code, a right code with a wrong totp_key and a used code answer alike (403 `wrong code`), and a blocked device
 or Kit path answers 429 with `retry_after`, without checking or counting. What is neither six digits nor a recovery code
@@ -366,7 +373,9 @@ without a mark, so a new signed route cannot miss the gate. The page then shows 
 sends the code and makes the calls again. **Lock** closes it and locks Drive on this device until a code is typed (the
 prompt says so). One prompt per browser: tabs tell each other (BroadcastChannel) when one asks and when the node took
 its code; another tab waits ("Type the code in the other Drive tab that asks for it.") and syncs once it is taken, and
-of two tabs that start asking at once the earlier keeps its prompt.
+of two tabs that start asking at once the earlier keeps its prompt. The waiting tab offers **Type it here instead**, for
+an asking tab that was closed, frozen by the browser or cannot be found: its prompt then takes over, and a prompt still
+open in another tab closes.
 - *Emergency Kit sign-in.* The keyring read and the device add with the recovery token answer 401 too; a code with the
   recovery token returns a grant (32 random bytes, in node memory as their BLAKE3, 10 minutes, at most 256 in all and 4
   per account) for one keyring read and one device add (`x-evd-grant`), and the new device starts marked. The grant's
@@ -385,8 +394,11 @@ of two tabs that start asking at once the earlier keeps its prompt.
   a logout token with the node (`PUT .../sessions/token`, signed; the node keeps its BLAKE3 hash in the mark) and keeps
   it in `evd.endToken`; Log out there sends `{device, token}` unsigned. The token can only end this device's session,
   the same as a click on Log out at the device, so it is kept in plain storage on purpose; asking for the passphrase
-  instead would stop someone who does not have it from logging out. Only 404 and 405 mean a node without codes; no
-  answer, 408, 429, a 5xx or any other refusal leaves `evd.endSession`, and the next unlock sends it first (signed).
+  instead would stop someone who does not have it from logging out. The node answers `{ok}` whether or not it ended a
+  session (another token, no mark, no such device or account), after the same reads, so the answer does not tell who
+  is signed in; so the page also keeps `evd.endSession` after it, and the next unlock sends the signed Log out too.
+  Only 404 and 405 mean a node without codes; no answer, 408, 429, a 5xx or any other refusal leaves `evd.endSession`,
+  and the next unlock sends it first (signed).
   `{"others": true}` (**Sign out other devices**, needs a marked device) takes every other mark away. A revoke takes the
   device's mark, turning codes off takes all of them.
 
@@ -395,7 +407,7 @@ Routes (`--totp` only; bodies at most 4 KiB, JSON objects with no unknown fields
 `remembered`; without a mark only `on`, `marked`, `by`, `since`); `PUT` the same path `{key, secret?, code?, recovery?,
 current?, ask?}` (turn on or replace: `secret`, `code` and the 10 `recovery` hashes together; or change `ask`); `DELETE`
 it `{key, current?}`; `POST .../totp/verify {key, code, remember?, device?}` (reply `failed`, `elsewhere`, `codes_left`,
-and `grant` for the Kit); `POST .../sessions/end {others?}` signed, or `{device, token}` unsigned; `PUT
+and `grant` for the Kit); `POST .../sessions/end {others?}` signed, or `{device, token}` unsigned (always `{ok}`); `PUT
 .../sessions/token {token}`. The native client has `totp_enable`, `totp_verify` and `end_session`.
 
 ## Root slots (Evolve account records)

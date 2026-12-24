@@ -988,6 +988,14 @@ try {
     assert.ok(qToken && /^[0-9a-f]{64}$/.test(qToken.token) && qToken.account === cAccount, 'Q keeps a logout token, registered after its code');
     const qMark = join(tmp, 'node-codes', 'accounts', cAccount, 'verified', qToken.device);
     assert.ok(!readFileSync(qMark, 'utf8').includes(qToken.token), 'the node keeps only the hash of the token');
+    const endAnswers = []; // Q's sessions/end answers, for a failure message
+    const reqs = new Map();
+    cdp.listeners.push((m) => {
+      if (m.sessionId !== Q.session) return;
+      if (m.method === 'Network.requestWillBeSent' && /\/sessions\/end$/.test(m.params.request.url)) reqs.set(m.params.requestId, m.params.request.headers['x-evd-sig'] ? 'signed' : 'unsigned');
+      else if (m.method === 'Network.responseReceived' && reqs.has(m.params.requestId)) endAnswers.push(`${reqs.get(m.params.requestId)} ${m.params.response.status}`);
+      else if (m.method === 'Network.loadingFailed' && reqs.has(m.params.requestId)) endAnswers.push(`${reqs.get(m.params.requestId)} failed: ${m.params.errorText}`);
+    });
     const busy = await intercept(Q, '*/sessions/end', 429, { error: 'too many requests, slow down' });
     await Q.click('#btn-logout');
     await statusHasC(Q, 'Your node will ask this device for a code after the next unlock.', 'a 429 is not taken as heard');
@@ -1006,9 +1014,14 @@ try {
     await Q.click('#btn-logout-locked');
     await statusHasC(Q, 'Logged out. Your node will ask this device for a code next time.', 'Log out on the lock screen reached the node');
     assert.ok(!existsSync(qMark), 'the logout token ended this device\'s session on the node');
-    assert.deepEqual(await Q.eval('[localStorage.getItem("evd.endSession"), localStorage.getItem("evd.endToken")]'), [null, null]);
+    // the node's {ok} does not say whether it ended a session: the token is used up, and the signed Log out waits for the next unlock too ('next': no keys open here)
+    assert.deepEqual(await Q.eval('[localStorage.getItem("evd.endSession"), localStorage.getItem("evd.endToken")]'), ['next', null]);
     await Q.fill('#pass', PC); await Q.click('#btn-unlock');
     await prompt(Q, 'after the lock-screen Log out');
+    for (const t0 = Date.now(); (await Q.eval('localStorage.getItem("evd.endSession")')) !== null;) {
+      if (Date.now() - t0 > 5000) throw new Error(`the signed Log out was not sent at unlock: sessions/end answers ${JSON.stringify(endAnswers)}; Q said ${JSON.stringify(Q.logs.slice(-12))}`);
+      await sleepC(100);
+    }
     await answer(Q, await codeFor(newPhone));
     await Q.waitFor(isUnlockedC, 'Q in after its code');
     console.log('browser test: codes Log out ok (a 429 keeps it for the next unlock, which sends it first; on the lock screen the logout token ends the session on the node)');
@@ -1033,17 +1046,35 @@ try {
     await sleepC(2500); // both tabs have tried to sync several times since
     for (let i = 0; i < 10; i++) { assert.equal(await open(), 1, 'one prompt for the two tabs'); await sleepC(100); }
     const [asker, waiter] = (await P.eval('!!document.getElementById("code-input")')) ? [P, P2] : [P2, P];
-    await statusHasC(waiter, 'Type the code in the other Drive tab that asks for it.', 'the other tab says where to type it');
+    await waiter.waitFor('document.getElementById("code-elsewhere-text")?.textContent === "Type the code in the other Drive tab that asks for it."', 'the other tab says where to type it');
+    assert.equal(await waiter.text('#btn-code-here'), 'Type it here instead');
     assert.match(await asker.text('#code-intro'), /^Codes were turned on from this device on /);
     await shot(asker, 'codes-tabs-asks.png');
     await shot(waiter, 'codes-tabs-waits.png');
     await answer(asker, await codeFor(newPhone));
-    await asker.waitFor(isUnlockedC, 'the asking tab syncs after its code');
-    await waiter.waitFor(`${isUnlockedC} && !document.getElementById("status").textContent.includes("other Drive tab")`, 'the other tab syncs with no prompt');
+    const synced = `${isUnlockedC} && !document.getElementById("code-elsewhere")`;
+    await asker.waitFor(synced, 'the asking tab syncs after its code');
+    await waiter.waitFor(synced, 'the other tab syncs with no prompt');
     await sleepC(1500);
     assert.deepEqual([await asker.eval('window.__prompted'), await waiter.eval('window.__prompted')], [1, 0], 'one prompt in all, in one tab');
+    // the asking tab frozen (as a browser does to a tab out of sight): the waiting one takes over with "Type it here instead"
+    await Q.eval(`document.getElementById('status').textContent = ''; true`);
+    await Q.waitFor('document.getElementById("btn-codes-others")', 'Sign out other devices, again');
+    await Q.click('#btn-codes-others');
+    await statusHasC(Q, 'Signed out.', 'the other devices signed out again');
+    for (const t0 = Date.now(); (await open()) === 0;) { if (Date.now() - t0 > 60000) throw new Error('neither tab asked for a code, again'); await sleepC(150); }
+    const [asker2, waiter2] = (await P.eval('!!document.getElementById("code-input")')) ? [P, P2] : [P2, P];
+    await waiter2.waitFor('document.getElementById("btn-code-here")', 'the waiting tab offers to take over');
+    await cdp.send('Page.setWebLifecycleState', { state: 'frozen' }, asker2.session);
+    await waiter2.click('#btn-code-here');
+    await prompt(waiter2, 'taken over');
+    assert.ok(!(await waiter2.eval('!!document.getElementById("code-elsewhere")')), 'the waiting dialog is gone');
+    await answer(waiter2, await codeFor(newPhone));
+    await waiter2.waitFor(synced, 'the tab that took over syncs after its code');
+    await cdp.send('Page.setWebLifecycleState', { state: 'active' }, asker2.session);
+    await asker2.waitFor(synced, 'the frozen tab, back, closes its prompt and syncs');
     await P2.close();
-    console.log('browser test: codes several tabs ok (one prompt for two tabs of one browser; the other tab says where to type and syncs once the code is taken)');
+    console.log('browser test: codes several tabs ok (one prompt for two tabs of one browser; the other tab says where to type and syncs once the code is taken; with the asking tab frozen, "Type it here instead" takes over)');
 
     // ---- browser_only_shows_note ----
     const L = await newDevice('LC');

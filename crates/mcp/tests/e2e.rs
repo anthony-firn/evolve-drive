@@ -489,6 +489,34 @@ fn a_node_with_codes_asks_and_the_code_command_answers() {
     };
     let (ok, out) = code(&totp::code_at(&*secret, step)); // the code codes were turned on with: used
     assert!(!ok && out.contains("did not take that code"), "{out}");
+    #[cfg(unix)]
+    {
+        // on a terminal what is typed is not shown, and Ctrl+C while it waits gives the echo back
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let (mut m, mut sl) = (0, 0);
+        // SAFETY: openpty with two out-parameters owned here and no name, settings or size.
+        assert_eq!(unsafe { libc::openpty(&mut m, &mut sl, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
+        // SAFETY: both descriptors were just opened by openpty and are owned by nothing else.
+        let (_master, tty) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(sl)) };
+        let echo = |fd: &OwnedFd| {
+            // SAFETY: tcgetattr on an open terminal descriptor into a termios owned here.
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut t) }, 0);
+            t.c_lflag & libc::ECHO != 0
+        };
+        assert!(echo(&tty));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_evolve-drive-mcp")).args(["--state-dir", w.dir().to_str().unwrap(), "code"]).stdin(Stdio::from(tty.try_clone().unwrap())).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let t0 = std::time::Instant::now();
+        while echo(&tty) {
+            assert!(t0.elapsed() < Duration::from_secs(30), "echo was never turned off");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: a signal to the child started above, which is still running (it waits for a line).
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) }, 0);
+        let st = child.wait().unwrap();
+        assert!(!st.success());
+        assert!(echo(&tty), "Ctrl+C gave the echo back");
+    }
     let (ok, out) = code(&recovery[0]);
     assert!(ok && out.contains("can sync again") && out.contains("1 failed code attempt") && out.contains("Recovery code used, 9 left"), "{out}");
 

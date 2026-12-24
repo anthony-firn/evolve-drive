@@ -543,6 +543,37 @@ fn unmarked_device_401_on_every_gated_route() {
     let (_, dev, cert) = Drive::recover(&aid, &sealed_before, PASS, &a.secret_key_display()).unwrap();
     let add = n.raw("POST", &format!("/v1/accounts/{aid}/devices"), &[("x-evd-recovery", a.recovery_token())], serde_json::json!({ "device_pub": dev, "cert": cert }).to_string().as_bytes());
     assert!(add.is(401, "code required"), "{add:?}");
+    // the open routes: pinned, and none of them looks for a signature or a mark, so a signed handler listed as Open
+    // fails here (unsigned it would answer "missing auth header", signed by this unmarked device "code required")
+    let open: Vec<(&str, &str)> = ROUTES.iter().filter(|r| r.2 == Who::Open).map(|r| (r.0, r.1)).collect();
+    assert_eq!(
+        open,
+        [
+            ("/v1/health", "GET"),
+            ("/v1/accounts/:aid", "PUT"),
+            ("/v1/accounts/:aid/keyring/*rest", "ANY"),
+            ("/v2/pair/:np", "PUT"),
+            ("/v2/pair/:np", "GET"),
+            ("/v2/pair/:np/response", "GET"),
+            ("/v2/pair/:np/confirm", "PUT"),
+            ("/v2/pair/:np/confirm", "GET"),
+            ("/v2/pair/:np/grant", "GET"),
+            ("/v1/roots/:rid", "GET"),
+            ("/v1/roots/:rid", "PUT"),
+            ("/v1/roots/:rid", "DELETE"),
+        ]
+    );
+    for &(path, method) in &open {
+        let concrete = path.replace(":aid", &aid).replace(":np", &np).replace(":rid", rid).replace("*rest", "old");
+        let methods: &[&str] = if method == "ANY" { &["GET", "PUT", "POST", "DELETE"] } else { &[method] };
+        for &m in methods {
+            let body: &[u8] = if m == "GET" { b"" } else { b"{}" };
+            let r = n.raw(m, &concrete, &[], body);
+            assert!(!r.is(401, "missing auth header") && !r.is(401, "code required"), "unsigned {m} {concrete}: {r:?}");
+            let r = n.signed(&b, m, &concrete, body);
+            assert!(!r.is(401, "code required"), "signed by an unmarked device {m} {concrete}: {r:?}");
+        }
+    }
     // the routes an unmarked device may use, on purpose: the code, Log out, and the status (who turned codes on, when)
     let unmarked: Vec<(&str, &str)> = ROUTES.iter().filter(|r| r.2 == Who::Unmarked).map(|r| (r.0, r.1)).collect();
     assert_eq!(unmarked, [("/v2/accounts/:aid/totp", "GET"), ("/v2/accounts/:aid/totp/verify", "POST"), ("/v2/accounts/:aid/sessions/end", "POST")]);
@@ -998,6 +1029,7 @@ fn lock_screen_logout_token() {
     let n = Node::start(true);
     let a = account(&n);
     let b = kit_device(&n, &a);
+    let c = kit_device(&n, &a); // never types a code: no mark, no token
     let p = enrol(&n, &a);
     let aid = a.account_id();
     let token = |d: &Drive, t: &str| n.signed(d, "PUT", &format!("/v2/accounts/{aid}/sessions/token"), &n.body(serde_json::json!({ "token": t })));
@@ -1014,9 +1046,12 @@ fn lock_screen_logout_token() {
     assert_eq!(token(&b, &t2).status, 200);
     n.advance(totp::PERIOD);
     assert_eq!(n.verify(&b, &p.code(n.step())).status, 200);
-    // the token ends only this device's session: not with another token, not another device's
-    assert!(end(&b.device_pub(), &t1).is(403, "wrong token"), "the replaced token");
-    assert!(end(&a.device_pub(), &t2).is(403, "wrong token"), "another device");
+    // the token ends only this device's session: not with another token, not another device's; and the answer is the
+    // same whether or not a mark was ended, so it does not tell who is signed in
+    let same = |r: Reply, what: &str| assert!(r.status == 200 && r.json() == serde_json::json!({ "ok": true }), "{what}: {r:?}");
+    same(end(&b.device_pub(), &t1), "the replaced token");
+    same(end(&a.device_pub(), &t2), "another device's mark, which holds no token");
+    same(end(&c.device_pub(), &t2), "a device without a mark");
     assert_eq!(n.sync_status(&a).status, 200);
     assert_eq!(n.sync_status(&b).status, 200);
     // with the right one (no signature: the keys are closed on the lock screen) the mark goes
@@ -1027,13 +1062,17 @@ fn lock_screen_logout_token() {
     // it opens nothing: not as a grant, not as a recovery token
     let kr = n.raw("GET", &format!("/v1/accounts/{aid}/keyring"), &[("x-evd-recovery", t2.clone()), ("x-evd-grant", t2.clone())], b"");
     assert!(kr.is(403, "bad recovery token"), "{kr:?}");
-    // an unknown device or account: nothing to end, and nothing stored
-    assert_eq!(end(&"ab".repeat(32), &t2).status, 200);
+    // an unknown device or account: the same answer, and nothing stored
+    same(end(&"ab".repeat(32), &t2), "an unknown device");
+    let other = "cd".repeat(32);
+    let r = n.raw("POST", &format!("/v2/accounts/{other}/sessions/end"), &[], serde_json::json!({ "device": b.device_pub(), "token": t2 }).to_string().as_bytes());
+    same(r, "an unknown account");
+    assert!(!n.account_dir(&a).parent().unwrap().join(&other).exists());
     // unsigned tries are limited like codes: 20 a minute per client
     let ip = n.next_ip();
     for _ in 0..20 {
         let r = n.raw_from(&ip, "POST", &format!("/v2/accounts/{aid}/sessions/end"), &[], serde_json::json!({ "device": a.device_pub(), "token": t1 }).to_string().as_bytes());
-        assert!(r.is(403, "wrong token"), "{r:?}");
+        same(r, "a wrong token, again");
     }
     let r = n.raw_from(&ip, "POST", &format!("/v2/accounts/{aid}/sessions/end"), &[], serde_json::json!({ "device": a.device_pub(), "token": t1 }).to_string().as_bytes());
     assert!(r.is(429, "too many requests, slow down"), "{r:?}");
