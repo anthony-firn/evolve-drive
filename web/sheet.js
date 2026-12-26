@@ -164,9 +164,10 @@ export function openSheet(ctx) {
   const $corner = h('div', { class: 'corner' });
   const $vp = h('div', { id: 'vp', class: 'vp' }, $body, $colhead, $rowhead, $corner);
   const $spacer = h('div', { class: 'spacer' });
-  // for assistive technology: the visible range again, as rows of cells under their column and row headers (the cells
-  // above are drawn only where there is something to show, placed by position). Visually hidden. The active cell is the
-  // grid's aria-activedescendant, named by its address and what it shows: "B2, 400", or "B2" when it is empty.
+  // for assistive technology: the cells around the active cell again, as rows of cells under their column and row
+  // headers (the cells above are drawn only where there is something to show, placed by position). Visually hidden. The
+  // active cell is the grid's aria-activedescendant, named by its address and what it shows: "B2, 400", or "B2" when it
+  // is empty. See drawAx.
   const $ax = h('div', { class: 'axgrid' });
   const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet', 'data-autofocus': true }, $vp, $spacer, $ax);
   const $tabs = h('div', { id: 'tabs', class: 'tabsbar' });
@@ -276,6 +277,7 @@ export function openSheet(ctx) {
     $wait.hidden = !!tab;
     $grid.hidden = !tab;
     renderTabs();
+    axGen++; // values, size or tab may have changed: the copy for assistive technology is built again
     render();
     updateBar();
   }
@@ -383,7 +385,7 @@ export function openSheet(ctx) {
     const fm = mergeOf(focus.r, focus.c);
     if (fm) place($active, fm[0], fm[1], fm[2], fm[3]); else place($active, focus.r, focus.c, focus.r, focus.c);
     drawFilterButtons([...fCols, ...sCols], [...fRows, ...sRows]);
-    drawAx([...fRows, ...sRows], [...fCols, ...sCols], cache);
+    drawAx();
     if (editing) placeEditor();
     drawRefs();
     $fzv.style.display = fc ? 'block' : 'none'; $fzv.style.left = fw - 1 + 'px'; $fzv.style.height = bh + 'px';
@@ -391,11 +393,26 @@ export function openSheet(ctx) {
     $grid.dataset.rendered = String(count);
   }
 
-  /** The copy of the visible rows and columns for assistive technology ($ax); the active cell always in it. Row and
-   *  column indexes count the header row and column; their text is the sheet's own (row 2, column B). */
-  function drawAx(rows, cols, cache) {
-    const withIt = (list, x) => (list.includes(x) ? list : [...list, x].sort((a, b) => a - b));
-    rows = withIt(rows, focus.r); cols = withIt(cols, focus.c);
+  /** The copy for assistive technology ($ax): the active cell's block of AX_ROWS rows by AX_COLS columns and the block
+   *  on each side of it, so a move inside it changes only the active descendant and scrolling changes nothing. Built
+   *  again when the active cell enters another block, or the tab, the size, the hidden lines or a value changed (axGen,
+   *  from renderAllNow). Row and column indexes count the header row and column; their text is the sheet's own. */
+  const AX_ROWS = 10, AX_COLS = 5;
+  let axKey = '', axGen = 0;
+  function drawAx() {
+    const br = Math.floor(focus.r / AX_ROWS), bc = Math.floor(focus.c / AX_COLS);
+    const key = [tab, axGen, br, bc, size.rows, size.cols, hidR.size, hidC.size].join(':');
+    if (key !== axKey) { axKey = key; buildAx(br, bc); }
+    const want = `ax-${focus.r}-${focus.c}`;
+    if ($grid.getAttribute('aria-activedescendant') !== want) $grid.setAttribute('aria-activedescendant', want);
+  }
+  function buildAx(br, bc) {
+    const r0 = Math.max(0, (br - 1) * AX_ROWS), r1 = Math.min(size.rows, (br + 2) * AX_ROWS) - 1;
+    const c0 = Math.max(0, (bc - 1) * AX_COLS), c1 = Math.min(size.cols, (bc + 2) * AX_COLS) - 1;
+    const data = r1 >= r0 && c1 >= c0 ? JSON.parse(E().sheetView(id, tab, r0, r1 + 1, c0, c1 + 1)) : [];
+    const rows = [], cols = [];
+    for (let r = r0; r <= r1; r++) if (!hidR.has(r) || r === focus.r) rows.push(r);
+    for (let c = c0; c <= c1; c++) if (!hidC.has(c) || c === focus.c) cols.push(c);
     const el = (role, attrs, text = '') => {
       const e = document.createElement('div');
       e.setAttribute('role', role);
@@ -410,7 +427,7 @@ export function openSheet(ctx) {
       const row = el('row', { 'aria-rowindex': r + 2, 'aria-rowindextext': String(r + 1) });
       row.append(el('rowheader', { 'aria-colindex': 1 }, String(r + 1)));
       for (const c of cols) {
-        const v = cache.get(r * 1024 + c) || (r === focus.r && c === focus.c ? cell(r, c) : null);
+        const v = (data[r - r0] || [])[c - c0];
         const shown = v && v.d ? String(v.d) : '', at = colName(c) + (r + 1);
         row.append(el('gridcell', { id: `ax-${r}-${c}`, 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': shown ? `${at}, ${shown}` : at }, shown));
       }
@@ -418,7 +435,6 @@ export function openSheet(ctx) {
     }
     $ax.replaceChildren(...out);
     $grid.setAttribute('aria-rowcount', size.rows + 1); $grid.setAttribute('aria-colcount', size.cols + 1);
-    $grid.setAttribute('aria-activedescendant', `ax-${focus.r}-${focus.c}`);
   }
 
   /** One of up to four regions of the grid (frozen rows and columns do not scroll): lines, cells and borders. */

@@ -746,6 +746,28 @@ try {
     assert.deepEqual(await G.eval(`['A1', 'B1', 'A2', 'B2', 'C2', 'B3', 'C3', 'C4'].map((a) => document.getElementById('ax-' + (Number(a.slice(1)) - 1) + '-' + (a.charCodeAt(0) - 65))?.textContent ?? null)`),
       ['Rent', '1200', 'Groceries', '400', 'x', 'a', 'b', 'c'], 'every entry in its cell');
     console.log('browser test: ux Tab then Enter ok (Rent, Tab, 1200, Enter lands on A2; an entry started in B comes back to B; an arrow key in between goes straight down)');
+
+    // ---- the screen-reader copy is kept while the active cell moves inside it and while the grid scrolls; a change of
+    // value rebuilds it ----
+    const axFirst = `document.querySelector('#grid .axgrid [role=gridcell]')`;
+    const axMark = () => G.eval(`(() => { ${axFirst}.__kept = 1; return true; })()`);
+    const axKept = () => G.eval(`${axFirst}.__kept === 1`);
+    await G.key('ArrowUp'); await G.key('ArrowLeft'); // C5 to B4
+    await axMark();
+    await G.key('ArrowUp');
+    assert.equal(await active(G), 'gridcell:B3, a', 'the active cell moved');
+    assert.equal(await axKept(), true, 'a move inside the copy does not rebuild it');
+    await G.key('ArrowRight');
+    assert.equal(await axKept(), true, 'nor a second one');
+    await G.eval(`document.getElementById('grid').scrollTop = 300; true`); await sleep(200);
+    assert.equal(await axKept(), true, 'scrolling does not rebuild it');
+    assert.equal(await active(G), 'gridcell:C3, b', 'the active cell is still named');
+    await G.eval(`document.getElementById('grid').scrollTop = 0; true`); await sleep(200);
+    await G.type('z'); await G.press('Enter');
+    assert.equal(await G.eval(`document.getElementById('ax-2-2').getAttribute('aria-label')`), 'C3, z', 'a new value is in the copy');
+    assert.equal(await axKept(), false, 'which was built again for it');
+    assert.ok(await G.eval(`document.querySelectorAll('#grid .axgrid [role=gridcell]').length <= 450`), 'the copy is a window around the active cell');
+    console.log('browser test: ux grid copy kept ok (a move inside it and scrolling keep the copy and change only the active cell; a new value rebuilds it; at most 30 rows by 15 columns)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
