@@ -816,7 +816,7 @@ function recoverScreen({ lost = false } = {}) {
     }),
       nodeField(),
       h('label', { for: 'rec-account' }, term('Account', '(on your Emergency Kit)')), h('input', { id: 'rec-account', type: 'text', value: account }),
-      h('label', { for: 'rec-secret' }, term('The long key on your Emergency Kit', '(Secret Key)')), h('input', { id: 'rec-secret', type: 'text' }),
+      h('label', { for: 'rec-secret' }, term('The long key on your Emergency Kit', '(Secret Key)')), h('input', { id: 'rec-secret', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
       h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
       h('div', {}, h('button', { id: 'btn-recover-go', type: 'submit' }, 'Sign in'), h('button', { id: 'btn-recover-back', type: 'button', onclick: () => { kitHeld = null; if (lost) unlockScreen(); else nodeScreen(); } }, 'Back')))));
 }

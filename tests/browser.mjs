@@ -515,6 +515,8 @@ try {
     assert.deepEqual(await plainAndTerm(N, 'label[for="rec-account"]'), ['Account', '(on your Emergency Kit)']);
     assert.deepEqual(await plainAndTerm(N, 'label[for="rec-secret"]'), ['The long key on your Emergency Kit', '(Secret Key)']);
     assert.match(await N.text('#kit-intro'), /^Type the account and the long key from your Emergency Kit/);
+    // the Secret Key is not offered to autofill or the spelling checker (as on the Emergency Kit screen of this browser)
+    assert.deepEqual(await N.eval(`['autocomplete', 'spellcheck'].map((a) => document.getElementById('rec-secret').getAttribute(a))`), ['off', 'false']);
     // the lock screen names the storage server; the lost-device warning is a plain next step, not "compromised"
     assert.equal(await U.text('section > p'), `Locked. Storage server (node): ${baseU}`);
     await U.fill('#pass', PU); await U.click('#btn-unlock'); await U.waitFor('document.getElementById("btn-add-device")', 'unlocked (words)');
