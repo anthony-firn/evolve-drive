@@ -306,6 +306,20 @@ try {
     await sleep(5500);
     assert.equal(await U.eval(`localStorage.getItem('evd.active')`), stamped, 'putting the focus back is not counted as use');
     await U.eval(`import('./auth.js').then((a) => { a.stopIdle(); localStorage.removeItem('evd.active'); return true; })`);
+    // a sync that fails after it applied a page (the request for the next, empty page fails): what it applied is drawn
+    await U.eval(`(() => { const real = window.__realFetch = window.fetch; let saw = false, armed = true;
+      window.fetch = async (url, opts) => {
+        const get = /\\/updates\\?after=/.test(String(url)) && !(opts && opts.method && opts.method !== 'GET');
+        if (get && armed && saw) { armed = false; window.__failedPage = true; throw new TypeError('Failed to fetch'); }
+        const r = await real(url, opts);
+        if (get && armed) saw = (await r.clone().json()).updates.length > 0;
+        return r;
+      }; return true; })()`);
+    await fromU2('After a failed sync');
+    await U.waitFor('window.__failedPage === true', 'the request for the second page failed');
+    await arrives('After a failed sync');
+    assert.equal(await focusOf(U), 'btn-sync', 'Sync keeps the focus');
+    await U.eval('window.fetch = window.__realFetch; true');
     await U.view(1000, 760);
     console.log('browser test: ux focus through sync ok (no redraw without changes; after one the same New, row button or Lock has the focus, Enter presses New, scroll kept; a menu stays open through polls and Escape returns to New; a deleted row leaves the focus on the list)');
 

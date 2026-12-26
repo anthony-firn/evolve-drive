@@ -1278,20 +1278,21 @@ async function driveScreen({ newSheet = false } = {}) {
   if (!activeSheet) showRoute();
   startPoll();
 }
-// The list is drawn again only when sync brought something (the position moved), and not while a menu or dialog is
-// open: what it brought then waits (`stale`) until the next tick after it closes.
-let stale = false;
+// The list is drawn again only when it shows an older sync position than the engine has (`drawnAt`): sync brought
+// something, also in a sync that failed after applying a page. Not while a menu or dialog is open: then at the first
+// tick after it closes.
+let drawnAt = -1;
 function startPoll() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => guarded(async () => {
     const here = sameScreen(); // clearInterval does not stop a tick already waiting for sync
-    const before = engine.cursor();
-    await sync();
-    if (!here()) return;
-    if (engine.cursor() !== before) stale = true;
-    if (activeSheet) activeSheet.refresh();
-    else if (missing) { if (routeResolves()) showRoute(); } // the item may have synced since
-    else if (stale && !document.querySelector('[data-editing], .menu')) render();
+    try { await sync(); } finally {
+      if (here()) {
+        if (activeSheet) activeSheet.refresh();
+        else if (missing) { if (routeResolves()) showRoute(); } // the item may have synced since
+        else if (engine.cursor() !== drawnAt && !document.querySelector('[data-editing], .menu')) render();
+      }
+    }
   }), pollMs());
 }
 
@@ -1447,7 +1448,7 @@ function row(e) {
 async function syncRender() { const here = sameScreen(); await sync(); if (here()) render(); }
 
 function render() {
-  stale = false;
+  drawnAt = engine.cursor();
   const restore = keepFocus();
   const entries = JSON.parse(engine.list(cwd || undefined));
   const byId = (tr) => { const id = tr && tr.dataset.id; return id ? entries.find((x) => x.id === id) : null; };
