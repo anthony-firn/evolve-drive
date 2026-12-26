@@ -389,6 +389,17 @@ try {
     assert.deepEqual(await U.eval('[...document.querySelectorAll("#tabs .tab:not(.tabadd)")].map((t) => t.textContent.replace(/[\\u00d7]|Delete\\?/g, ""))'), ['Sheet1'], 'the tab is named Sheet1, not Sheet1 (2)');
     await U.click('#btn-back');
     await U.waitFor(`document.getElementById("file-input") && !!${rowOf('Sheet1.csv')}`, 'back at the drive (Sheet1.csv)');
+    // a long name is cut to 31 characters, and an emoji at the cut is kept whole (not half a surrogate pair)
+    const longName = 'A'.repeat(30) + '\u{1F600}' + ' and more';
+    const longPath = join(tmp, longName + '.csv');
+    writeFileSync(longPath, 'Name,Count\nPears,4\n');
+    await U.setFiles('#file-input', [longPath]);
+    await U.waitFor(`!!${rowOf(longName + '.csv')}`, 'the long-named CSV uploaded');
+    await U.eval(`${rowOf(longName + '.csv')}.querySelector('.name').click()`);
+    await U.waitFor('document.getElementById("vp") && document.querySelector(\'#grid .c[data-r="1"][data-c="0"]\')?.textContent === "Pears"', 'the long-named CSV open');
+    assert.deepEqual(await U.eval('[...document.querySelectorAll("#tabs .tab:not(.tabadd)")].map((t) => t.textContent.replace(/[\\u00d7]|Delete\\?/g, ""))'), ['A'.repeat(30) + '\u{1F600}'], 'the tab name ends with the whole emoji');
+    await U.click('#btn-back');
+    await U.waitFor(`document.getElementById("file-input") && !!${rowOf(longName + '.csv')}`, 'back at the drive (long name)');
     console.log('browser test: ux open a .csv file ok (Open as spreadsheet first in its menu, not for other files; Enter on its name and a double-click open it; one new spreadsheet with the rows each time, the file kept)');
 
     // ---- Enter in a field presses the screen's main button, on every screen with fields ----

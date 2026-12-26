@@ -81,8 +81,9 @@ export function fileName(name, ext = '') {
 }
 
 export const MAX_CSV_BYTES = 20 * 1024 * 1024;
-/** The tab a CSV file is imported into is named after the file. */
-export const csvTabName = (name) => name.replace(/\.[^.]*$/, '').slice(0, 31) || 'Imported';
+/** The tab a CSV file is imported into is named after the file: its first 31 characters (code points, as the core
+ *  counts them, so a character outside the BMP such as an emoji is never cut in half). */
+export const csvTabName = (name) => Array.from(name.replace(/\.[^.]*$/, '')).slice(0, 31).join('') || 'Imported';
 /** Import CSV: `text`, from the file `name`, into a new tab of spreadsheet `id` named after the file. Returns the tab
  *  id. Also used to open a .csv file of the drive list as a spreadsheet (app.js). */
 export function importCsvText(engine, id, name, text) {
