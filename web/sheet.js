@@ -603,6 +603,7 @@ export function openSheet(ctx) {
     }
   }
   function select(r, c, extend = false) {
+    tabFrom = null;
     if (r >= size.rows && r < 100000) { E().sheetEnsureSize(id, tab, Math.min(100000, size.rows + MORE), size.cols); loadSize(); scheduleSync(); }
     r = clampR(r); c = clampC(c);
     if (!extend) { const m = mergeOf(r, c); if (m) { r = m[0]; c = m[1]; } }
@@ -610,6 +611,20 @@ export function openSheet(ctx) {
     if (!extend) anchor = { r, c };
     reveal(r, c);
     render(); updateBar();
+  }
+  // Tab, then Enter: the next row in the column where the row's entry started, as in other spreadsheets. `tabFrom` is
+  // that cell, with the tab and the cell the last Tab left the cursor on; any other move (arrows, a click, Enter, another
+  // tab, a command that selects) ends it.
+  let tabFrom = null;
+  const tabbing = () => tabFrom && tabFrom.tab === tab && tabFrom.at.r === focus.r && tabFrom.at.c === focus.c && anchor.r === focus.r && anchor.c === focus.c;
+  function tabMove(dc) {
+    const from = tabbing() ? tabFrom.from : { r: focus.r, c: focus.c };
+    move(0, dc);
+    tabFrom = { from, tab, at: { r: focus.r, c: focus.c } };
+  }
+  function enterMove(dr) {
+    if (dr > 0 && tabbing()) focus = { r: focus.r, c: tabFrom.from.c };
+    move(dr, 0);
   }
   /** Moves the cursor one visible cell: out of a merged area, over hidden lines. */
   function move(dr, dc, extend = false) {
@@ -667,8 +682,8 @@ export function openSheet(ctx) {
   }
   function editKey(e) {
     if (isComposing(e)) return;
-    if (e.key === 'Enter') { e.preventDefault(); const dr = e.shiftKey ? -1 : 1; guard(() => { commit(); move(dr, 0); })(); }
-    else if (e.key === 'Tab') { e.preventDefault(); const dc = e.shiftKey ? -1 : 1; guard(() => { commit(); move(0, dc); })(); }
+    if (e.key === 'Enter') { e.preventDefault(); const dr = e.shiftKey ? -1 : 1; guard(() => { commit(); enterMove(dr); })(); }
+    else if (e.key === 'Tab') { e.preventDefault(); const dc = e.shiftKey ? -1 : 1; guard(() => { commit(); tabMove(dc); })(); }
     else if (e.key === 'Escape') { e.preventDefault(); guard(cancel)(); }
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const dr = e.key === 'ArrowDown' ? 1 : -1; guard(() => { commit(); move(dr, 0); })(); }
   }
@@ -1761,7 +1776,7 @@ export function openSheet(ctx) {
       e.preventDefault();
       const [dr, dc] = arrows[e.key];
       if (mod) jump(focus.r, focus.c, dr, dc, e.shiftKey); else move(dr, dc, e.shiftKey);
-    } else if (e.key === 'Tab') { e.preventDefault(); move(0, e.shiftKey ? -1 : 1); }
+    } else if (e.key === 'Tab') { e.preventDefault(); tabMove(e.shiftKey ? -1 : 1); }
     else if (e.key === 'Enter') { e.preventDefault(); if (e.shiftKey) move(-1, 0); else beginEdit(null); }
     else if (e.key === 'F2') { e.preventDefault(); beginEdit(null); }
     else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); clearSel(); }

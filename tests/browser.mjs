@@ -728,6 +728,24 @@ try {
     await G.press('Enter');
     await G.waitFor(`!${rowOf('Monthly budget')}`, 'Monthly budget moved');
     console.log('browser test: ux Move to list ok (opens on "Drive (top level)", the first folder; one ArrowDown to the next)');
+
+    // ---- Tab, then Enter: the next row, in the column where the row's entry started ----
+    await tabTo(G, 'btn-new'); await G.press('Enter'); await menuOpen(G, 'New (second spreadsheet)');
+    await G.click('#mi-newsheet'); await askName(G, 'Budget');
+    await G.waitFor('document.activeElement && document.activeElement.id === "grid"', 'the second spreadsheet');
+    const cellAt = () => G.text('#cellname');
+    await G.type('Rent'); await G.press('Tab'); await G.type('1200'); await G.press('Enter');
+    assert.equal(await cellAt(), 'A2', 'Rent, Tab, 1200, Enter: A2');
+    await G.type('Groceries'); await G.press('Tab'); await G.type('400'); await G.press('Tab'); await G.type('x'); await G.press('Enter');
+    assert.equal(await cellAt(), 'A3', 'two Tabs, then Enter: back to A');
+    await G.key('ArrowRight'); await G.type('a'); await G.press('Tab'); await G.type('b'); await G.press('Enter');
+    assert.equal(await cellAt(), 'B4', 'an entry started in B3 comes back to B');
+    // an arrow key ends the row's entry: Enter then goes straight down
+    await G.press('Tab'); await G.press('Tab'); await G.key('ArrowLeft'); await G.type('c'); await G.press('Enter');
+    assert.equal(await cellAt(), 'C5', 'Tab, Tab, ArrowLeft, c, Enter: straight down from C4');
+    assert.deepEqual(await G.eval(`['A1', 'B1', 'A2', 'B2', 'C2', 'B3', 'C3', 'C4'].map((a) => document.getElementById('ax-' + (Number(a.slice(1)) - 1) + '-' + (a.charCodeAt(0) - 65))?.textContent ?? null)`),
+      ['Rent', '1200', 'Groceries', '400', 'x', 'a', 'b', 'c'], 'every entry in its cell');
+    console.log('browser test: ux Tab then Enter ok (Rent, Tab, 1200, Enter lands on A2; an entry started in B comes back to B; an arrow key in between goes straight down)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
