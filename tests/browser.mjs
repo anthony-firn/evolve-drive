@@ -464,8 +464,9 @@ try {
       addEventListener('keydown', () => { window.__lastKey = Date.now(); }, true);
       return import('./auth.js').then((a) => { a.watchIdle(20000, () => {}); return true; }); })()`);
     await sleep(5200); // past a quarter of the limit: the Enter below is written down at once
+    await U.eval(`(() => { const st = document.getElementById('status'); st.textContent = ''; st.className = ''; return true; })()`); // an older error
     await U.press('Enter');
-    await U.waitFor('document.getElementById("status").className === "error"', 'a code nobody waits with is refused');
+    await U.waitFor('document.getElementById("status").className === "error" && !document.getElementById("btn-approve-lookup").disabled', 'a code nobody waits with is refused, and Continue is back');
     assert.equal(await focusOf(U), 'btn-approve-lookup', 'Continue has the focus again');
     await sleep(5500);
     const used = await U.eval(`Number(localStorage.getItem('evd.active')) - window.__lastKey`);
