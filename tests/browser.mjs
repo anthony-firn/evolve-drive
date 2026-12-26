@@ -270,10 +270,10 @@ try {
     await sleep(POLL * 3 + 200);
     assert.ok(await U.eval('!!document.querySelector(".menu")'), 'the menu stays open through polls');
     assert.equal(await listed(U, 'While the menu is open'), false, 'not drawn while the menu is open');
+    assert.equal(await U.eval(`document.getElementById('btn-new').dataset.mark || ''`), 'before the menu closed', 'nothing drew the list while the menu was open');
     await U.press('Escape'); await menuGone(U);
     assert.equal(await focusOf(U), 'btn-new', 'Escape gives the focus back to New');
-    assert.equal(await U.eval(`document.getElementById('btn-new').dataset.mark || ''`), 'before the menu closed', 'nothing drew the list while the menu was open');
-    await arrives('While the menu is open');
+    await arrives('While the menu is open'); // drawn at the first poll after it closes, which may come before the checks above
     assert.equal(await focusOf(U), 'btn-new', 'the change kept back is drawn after the menu closed; New keeps the focus');
     // an upload that draws the list while the menu is open replaces New; Escape still gives the focus back to New
     await U.press('Enter'); await menuOpen(U, 'New again, by Enter');
@@ -1024,7 +1024,9 @@ try {
     await R.click('#btn-new'); await pick(R, 'mi-newfolder'); await askName(R, 'Unsent Folder');
     await R.waitFor('document.getElementById("status").className === "error"', 'the node does not take it (the folder is made, not sent)');
     await locked(R, 'Drive locks by itself with the change unsent', 20000);
-    const kept = await R.eval(`(async () => { const all = await ${idb('evd-pending', 'cache')}; return all ? all.map((u8) => [u8.length, new TextDecoder().decode(u8).includes('Unsent Folder')]) : null; })()`);
+    // kept once the lock is done (after the lock screen shows and the other tabs are told)
+    let kept = null;
+    for (const t = Date.now(); !kept && Date.now() - t < 10000; await sleep(150)) kept = await R.eval(`(async () => { const all = await ${idb('evd-pending', 'cache')}; return all ? all.map((u8) => [u8.length, new TextDecoder().decode(u8).includes('Unsent Folder')]) : null; })()`);
     assert.equal(kept && kept.length, 1, 'the unsent change is kept for the next unlock');
     assert.equal(kept[0][1], false, 'kept sealed (the folder name is not readable)');
     await R.reload(); // the node takes updates again
