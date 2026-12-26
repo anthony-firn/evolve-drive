@@ -61,6 +61,11 @@ pub struct Tap {
 fn seal_of(json: &str) -> Result<DeviceSeal, JsError> {
     serde_json::from_str(json).map_err(|_| JsError::new("unreadable device keys"))
 }
+/// The seal stored now, for sealing over it: none if there is none or it is unreadable (it is sealed over as before,
+/// unless this device has a passkey: the core refuses).
+fn stored(current: Option<String>) -> Option<DeviceSeal> {
+    opt(current).and_then(|c| serde_json::from_str(&c).ok())
+}
 /// The 32-byte PRF output from the page, zeroed there and here whatever happens.
 fn prf_of(prf: &mut [u8]) -> Result<core::zeroize::Zeroizing<[u8; 32]>, JsError> {
     let k = js(DeviceKey::take(prf))?;
@@ -209,16 +214,27 @@ impl Engine {
         Ok(json(&js(self.d.seal_state(passphrase, KdfParams::DEFAULT))?))
     }
     /// Device seal v2 for `localStorage` `evd.device`: this device's keys and the Secret Key, under `passphrase`
-    /// (Argon2id, 64 MiB, 3 passes). Also keeps its device key D for `deviceKey`. `current`, the seal stored now, is
-    /// given for a passphrase change: a device with a passkey keeps its passkeys (v3; core `reseal_device`).
+    /// (Argon2id, 64 MiB, 3 passes). Also keeps its device key D for `deviceKey`, at once. `current`, the seal stored
+    /// now, is given when a v1 device moves to v2: the core refuses to seal v2 over a seal with a passkey. A passphrase
+    /// change uses `resealDevice`.
     #[wasm_bindgen(js_name = sealDevice)]
     pub fn seal_device(&mut self, passphrase: &str, current: Option<String>) -> Result<String, JsError> {
-        // an unreadable stored seal is sealed over as before, unless this device has a passkey (seal_device refuses)
-        let current = opt(current).and_then(|c| serde_json::from_str::<DeviceSeal>(&c).ok());
-        Ok(json(&js(match current {
-            Some(c) => self.d.reseal_device(&c, passphrase, KdfParams::DEFAULT),
-            None => self.d.seal_device(passphrase, KdfParams::DEFAULT),
-        })?))
+        let seal = match stored(current) {
+            Some(c) => {
+                let s = js(self.d.reseal_device(Some(&c), passphrase, KdfParams::DEFAULT))?;
+                js(self.d.adopt_seal(&s))?; // kept at once, as seal_device does
+                s
+            }
+            None => js(self.d.seal_device(passphrase, KdfParams::DEFAULT))?,
+        };
+        Ok(json(&seal))
+    }
+    /// A passphrase change: seals this device again under `passphrase` over `current`, the seal stored now; a device with
+    /// a passkey keeps its passkeys (v3; core `reseal_device`). Returns the seal to store; `adoptSeal` once it is stored,
+    /// so a seal the browser did not keep leaves this engine on the stored one.
+    #[wasm_bindgen(js_name = resealDevice)]
+    pub fn reseal_device(&mut self, passphrase: &str, current: Option<String>) -> Result<String, JsError> {
+        Ok(json(&js(self.d.reseal_device(stored(current).as_ref(), passphrase, KdfParams::DEFAULT))?))
     }
     /// P (32 bytes), the passphrase share, once known in this session: for a tap record. Copied from its own memory
     /// straight into a JS array; the page zeroes it right after.
@@ -254,7 +270,8 @@ impl Engine {
     pub fn remove_passkey_slot(&mut self, seal_json: &str, credential_id: &[u8]) -> Result<String, JsError> {
         Ok(json(&js(self.d.remove_passkey(&seal_of(seal_json)?, credential_id))?))
     }
-    /// The seal `addPasskeySlot` or `removePasskeySlot` returned is stored: this engine takes on its keys now, not before.
+    /// The seal `addPasskeySlot`, `removePasskeySlot` or `resealDevice` returned is stored: this engine takes on its keys
+    /// now, not before.
     #[wasm_bindgen(js_name = adoptSeal)]
     pub fn adopt_seal(&mut self, seal_json: &str) -> Result<(), JsError> {
         js(self.d.adopt_seal(&seal_of(seal_json)?))

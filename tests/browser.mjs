@@ -1592,7 +1592,49 @@ try {
     await quiet(KR);
     await KR.click('#remember-tap');
     await statusHas(KR, 'Saved.', 'Open with a tap on before the Kit');
+    await KR.click('#labs-change-pass'); // for passphrase_change_seal_not_kept, next
     await back(KR);
+
+    // ---- passphrase_change_seal_not_kept: Change passphrase with a passkey and "Open with a tap" when the browser does
+    // not keep the new seal. The engine stays on the stored seal until it reads back the one it wrote: Lock keeps a tap
+    // record that still opens Drive, and Change passphrase again finishes the change with no reload. Then back to PK.
+    const PKN = 'passkey passphrase changed';
+    const changeTo = async (cur, next) => {
+      if (!(await KR.eval('!!document.getElementById("cp-old")'))) { await KR.click('#btn-change-pass'); await KR.waitFor('document.getElementById("cp-old")', 'the Change passphrase screen (passkey)'); }
+      await quiet(KR);
+      await KR.fill('#cp-old', cur); await KR.fill('#cp-new', next); await KR.fill('#cp-new2', next);
+      await KR.click('#btn-cp-go');
+    };
+    // the next write of the seal is not kept (as when storage is full or fails): the page reads back the stored one
+    const dropSealWrite = () => KR.eval(`(() => { const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (this === localStorage && k === 'evd.device') { Storage.prototype.setItem = set; return; } return set.call(this, k, v); }; return true; })()`);
+    const notKept = 'this device could not store its keys under it';
+    const sk0 = await sealOf(KR);
+    await dropSealWrite();
+    await changeTo(PK, PKN);
+    await statusHas(KR, notKept, 'a new seal the browser did not keep');
+    assert.deepEqual(await sealOf(KR), sk0, 'the stored seal unchanged');
+    await KR.click('#btn-cp-back'); await unlocked(KR, 'back at the drive after a seal not kept');
+    await KR.click('#btn-lock'); await tapScreen(KR, 'Lock after a seal not kept: the tap screen');
+    await KR.click('#btn-passkey-tap'); await unlocked(KR, 'the tap record kept at Lock still opens the stored seal');
+    await dropSealWrite();
+    await changeTo(PK, PKN);
+    await statusHas(KR, notKept, 'not kept again (the node already has the new passphrase)');
+    await changeTo(PK, PKN);
+    await statusHas(KR, 'This device now unlocks with it too.', 'Change passphrase again finished the change, no reload');
+    await unlocked(KR, 'back at the drive after the change');
+    const sk1 = await sealOf(KR);
+    assert.deepEqual([sk1.v, sk1.slots, sk1.kdf], [3, sk0.slots, sk0.kdf], 'v3 with the same passkey');
+    assert.notEqual(sk1.salt, sk0.salt, 'under a new salt');
+    assert.deepEqual(await engineSays(KR, `const r = await pk.tap(pk.slots(sealed), location.hostname); const t = m.Tap.open(sealed, r.id, r.prf); const out = [];
+      for (const pw of [${JSON.stringify(PK)}, ${JSON.stringify(PKN)}]) { try { m.Engine.unlockWithTap(sealed, pw, t).free(); out.push('opens'); } catch { out.push('refused'); } }
+      t.free(); return out;`), ['refused', 'opens'], 'the stored seal opens with the new passphrase and a tap only');
+    await KR.click('#btn-lock'); await tapScreen(KR, 'Lock after the change: the tap screen');
+    await KR.click('#btn-passkey-tap'); await unlocked(KR, 'one tap opens it after the change');
+    await changeTo(PKN, PK);
+    await statusHas(KR, 'Passphrase changed.', 'changed back');
+    await unlocked(KR, 'back at the drive, the first passphrase again');
+    console.log('browser test: passkey passphrase_change_seal_not_kept ok (a new seal the browser did not keep leaves the stored one: Lock keeps a tap record that opens it, Change passphrase again finishes with no reload, the passkey kept, the new passphrase and a tap open it, then changed back)');
+
     await newFolder(KR, 'Before The Kit');
     await KR.click('#btn-lock'); await tapScreen(KR, 'locked, the passkey then lost');
     await KR.eval('window.__getFails = true; true');
@@ -1699,7 +1741,7 @@ try {
     assert.ok(prfSeen.size >= 3, `PRF outputs were seen (${prfSeen.size})`);
     for (const d of [KR, L, S]) {
       const where = await d.eval('JSON.stringify([document.documentElement.outerHTML, location.href, Object.values(localStorage), Object.values(sessionStorage), document.cookie])');
-      for (const x of [...prfSeen, PK, PKL, PKS, kKit.secret, lSecret]) {
+      for (const x of [...prfSeen, PK, PKN, PKL, PKS, kKit.secret, lSecret]) {
         assert.ok(!where.includes(x), `${d.name}: a secret is in the page, address or storage`);
         assert.ok(![...d.logs, ...d.said].some((l) => l.includes(x)), `${d.name}: a secret is in the console`);
       }

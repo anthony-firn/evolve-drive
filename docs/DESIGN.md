@@ -163,7 +163,10 @@ it would leave the node holding the copy under the old passphrase.
   bytes again under the new passphrase with the same Secret Key (`Sealed` v1, the same trim-only rule): keys, account,
   Secret Key and recovery token stay the same. The page sends `PUT /v1/accounts/<id>/keyring` with
   `{"version": <stored + 1>, "sealed_keyring": {...}}`, signed by the device, then seals this device's own keys under the
-  new passphrase. Other devices keep unlocking with their own passphrase.
+  new passphrase. The engine takes on the new seal's keys only once the page has read back the seal it stored
+  (`adopt_seal`): a seal the browser does not keep leaves this device on its stored seal (a kept sign-in or tap record
+  still opens it), and a try with the same passphrases finishes the change. Other devices keep unlocking with their own
+  passphrase.
 - The node takes the PUT only from a registered device of that account (checked again under the account's lock, which
   a revoke also takes), once (a replayed signature is refused within its 5-minute window), at most 8 KiB (the route
   reads no more than that, after the rate check and before any parsing; a larger body is 413), as JSON objects with no unknown or repeated fields, `Sealed` v1 with key derivation settings clients open, a

@@ -254,7 +254,8 @@ struct Fresh {
     a: Zeroizing<Vec<u8>>,
 }
 
-/// The keys of a seal `add_passkey` or `remove_passkey` returned, taken on by `adopt_seal` once the page stored it.
+/// The keys of a seal `add_passkey`, `remove_passkey` or `reseal_device` returned, taken on by `adopt_seal` once the page
+/// stored it.
 struct Staged {
     seal: String,
     key: DeviceKey,
@@ -296,7 +297,7 @@ pub struct Drive {
     pass_share: Option<PassShare>,
     /// From `prepare_reseal`, until the next seal is written.
     fresh: Option<Fresh>,
-    /// From `add_passkey` or `remove_passkey`, until `adopt_seal`.
+    /// From `add_passkey`, `remove_passkey` or `reseal_device`, until `adopt_seal`.
     staged: Option<Staged>,
     doc: LoroDoc,
     acked_counter: i32,
@@ -458,19 +459,26 @@ impl Drive {
     }
 
     /// Seals this device again under a new passphrase (a passphrase change), with a new salt. `current` is the seal stored
-    /// now. With a passkey it must open with this drive's D (so no passkey another tab removed comes back, and none it
-    /// added is lost); its slots and B stay, so no tap is needed. Without one (and with `current` v2) this is
-    /// `seal_device`.
-    pub fn reseal_device(&mut self, current: &DeviceSeal, passphrase: &str, kdf: KdfParams) -> Result<DeviceSeal> {
-        if current.v != 3 && self.slot_share.is_none() {
-            return self.seal_device(passphrase, kdf);
-        }
-        self.check_own(current)?;
+    /// now (none if there is none, or it is unreadable). With a passkey it must open with this drive's D (so no passkey
+    /// another tab removed comes back, and none it added is lost); its slots and B stay, so no tap is needed. Without one
+    /// (and with `current` v2 or none) the seal is v2, as from `seal_device`. Returns the seal to store; this drive takes
+    /// on its keys only at `adopt_seal`, so a seal the page could not store leaves it on the stored seal's D and P (a
+    /// change can be made again over it, and a tap record written meanwhile still opens it).
+    pub fn reseal_device(&mut self, current: Option<&DeviceSeal>, passphrase: &str, kdf: KdfParams) -> Result<DeviceSeal> {
+        let slots = match current {
+            Some(c) if c.v == 3 || self.slot_share.is_some() => {
+                self.check_own(c)?;
+                c.slots.clone()
+            }
+            None if self.slot_share.is_some() => return err("this device has a passkey: seal it again with its current seal"),
+            _ => vec![],
+        };
         kdf.check()?;
         let salt: [u8; 16] = random();
         let a = stretch(passphrase, kdf, &salt)?;
-        let b = self.slot_share.clone();
-        self.write_seal(kdf, salt, &a, b, current.slots.clone())
+        let (out, st) = self.seal_from(kdf, salt, &a, self.slot_share.clone(), slots)?;
+        self.staged = Some(st);
+        Ok(out)
     }
 
     /// Seals this drive's state from A (as `seal_from`) and keeps the new D, B and P at once.
@@ -514,9 +522,9 @@ impl Drive {
         Ok((out.clone(), Staged { seal: serde_json::to_string(&out)?, key, b, p }))
     }
 
-    /// Takes on the keys of the seal the last `add_passkey` or `remove_passkey` returned, once the page has stored it:
-    /// `seal` must be that seal. Until then this drive keeps the keys of the seal stored before, so a seal that could not
-    /// be stored leaves it as it was (it can try again, and keeps no key that opens nothing stored).
+    /// Takes on the keys of the seal the last `add_passkey`, `remove_passkey` or `reseal_device` returned, once the page
+    /// has stored it: `seal` must be that seal. Until then this drive keeps the keys of the seal stored before, so a seal
+    /// that could not be stored leaves it as it was (it can try again, and keeps no key that opens nothing stored).
     pub fn adopt_seal(&mut self, seal: &DeviceSeal) -> Result<()> {
         let json = serde_json::to_string(seal)?;
         match self.staged.take() {
@@ -1608,7 +1616,7 @@ mod tests {
         }
         // A passphrase change keeps the passkey and needs no tap: B is in the state, the slots stay.
         let mut o = o;
-        let s3b = o.reseal_device(&s3, "another pass phrase", KdfParams::FAST).unwrap();
+        let s3b = o.reseal_device(Some(&s3), "another pass phrase", KdfParams::FAST).unwrap();
         assert_eq!((s3b.v, &s3b.slots), (3, &s3.slots));
         assert_ne!(s3b.salt, s3.salt);
         let b2 = s3b.open_slot(&k.0, &k.2).unwrap();
@@ -1641,7 +1649,7 @@ mod tests {
         // passphrase over it: it would drop that passkey.
         let mut stale = Drive::unlock_v2(&s2, PASS).unwrap();
         assert!(msg(stale.add_passkey(&s3b, "localhost", &k3.0, &k3.1, &k3.2, 0)).contains("changed in another tab"));
-        assert!(msg(stale.reseal_device(&s3b, "new pass phrase", KdfParams::FAST)).contains("changed in another tab"));
+        assert!(msg(stale.reseal_device(Some(&s3b), "new pass phrase", KdfParams::FAST)).contains("changed in another tab"));
         // Removing one keeps the other: the removed one finds no slot, the other still opens.
         let s3c = d.remove_passkey(&s3b, &k1.0).unwrap();
         assert_eq!((s3c.v, s3c.slots.len(), &s3c.slots[0].id, &s3c.ct), (3, 1, &hex::encode(&k2.0), &s3.ct));
@@ -1707,7 +1715,8 @@ mod tests {
         let (mut e, e2) = v2_device();
         let e3 = add(&mut e, &e2, &k);
         e.prepare_reseal(&e3, PASS).unwrap();
-        let e3b = e.reseal_device(&e3, "another pass phrase", KdfParams::FAST).unwrap();
+        let e3b = e.reseal_device(Some(&e3), "another pass phrase", KdfParams::FAST).unwrap();
+        e.adopt_seal(&e3b).unwrap(); // stored
         assert_eq!(msg(e.remove_passkey(&e3b, &k.0)), PASSPHRASE_NEEDED);
         // A stale seal (another tab changed it) cannot be prepared from.
         assert!(msg(e.prepare_reseal(&e3, PASS)).contains("changed in another tab"));
@@ -1752,6 +1761,49 @@ mod tests {
         assert!(d.slot_share.is_some() && Drive::resume(&s3c, d.device_key().unwrap().clone()).is_ok(), "not yet");
         d.adopt_seal(&v2).unwrap();
         assert!(d.slot_share.is_none() && d.pass_share().is_none() && Drive::resume(&v2, d.device_key().unwrap().clone()).is_ok());
+    }
+
+    #[test]
+    fn passphrase_change_kept_only_once_stored() {
+        // reseal_device (Change passphrase) returns a seal and changes nothing in the drive until the page has stored it
+        // (adopt_seal). A seal the browser did not keep leaves the drive on the stored seal's D and P: Change passphrase
+        // again finishes over the stored seal, and a tap record written meanwhile (at Lock) holds a P that opens it.
+        const NEW: &str = "another pass phrase";
+        let (mut d, s2) = v2_device();
+        let k = passkey(1);
+        let s3 = add(&mut d, &s2, &k);
+        let b = s3.open_slot(&k.0, &k.2).unwrap();
+        let (d3, p3) = (d.device_key().unwrap().clone(), d.pass_share().unwrap().clone());
+        let lost = d.reseal_device(Some(&s3), NEW, KdfParams::FAST).unwrap();
+        assert_eq!(d.device_key().unwrap().0, d3.0, "the drive took on the keys of a seal that was not stored");
+        assert_eq!(d.pass_share().unwrap().0, p3.0, "a tap record would hold the P of a seal that was not stored");
+        assert!(Drive::resume(&s3, d.device_key().unwrap().clone()).is_ok());
+        assert!(Drive::resume_with_tap(&s3, d.pass_share().unwrap().clone(), &b).is_ok());
+        // so the same change can be made again over the stored seal; only the seal made last is adopted, once
+        let s3b = d.reseal_device(Some(&s3), NEW, KdfParams::FAST).unwrap();
+        assert!(d.adopt_seal(&lost).is_err() && d.adopt_seal(&s3).is_err());
+        d.adopt_seal(&s3b).unwrap();
+        assert!(d.adopt_seal(&s3b).is_err(), "once");
+        assert_eq!(d.device_key().unwrap().0, Drive::unlock_with_tap(&s3b, NEW, &b).unwrap().device_key().unwrap().0);
+        assert!(Drive::resume_with_tap(&s3b, d.pass_share().unwrap().clone(), &b).is_ok());
+        assert!(Drive::resume_with_tap(&s3b, p3, &b).is_err(), "the old P opens the new seal no more");
+        // With no readable seal stored there is nothing to keep the passkey in: refused, as seal_device refuses.
+        assert_eq!(msg(d.reseal_device(None, NEW, KdfParams::FAST)), "this device has a passkey: seal it again with its current seal");
+        // A v2 device the same way: no tap, the D of the stored v2 seal until the new one is stored.
+        let (mut e, e2) = v2_device();
+        let d2 = e.device_key().unwrap().clone();
+        let lost = e.reseal_device(Some(&e2), NEW, KdfParams::FAST).unwrap();
+        assert_eq!((lost.v, e.device_key().unwrap().0), (2, d2.0), "the drive took on the keys of a seal that was not stored");
+        assert!(Drive::resume(&e2, e.device_key().unwrap().clone()).is_ok());
+        let e2b = e.reseal_device(Some(&e2), NEW, KdfParams::FAST).unwrap();
+        e.adopt_seal(&e2b).unwrap();
+        assert_eq!(e.device_key().unwrap().0, Drive::unlock_v2(&e2b, NEW).unwrap().device_key().unwrap().0);
+        assert!(Drive::resume(&e2b, e.device_key().unwrap().clone()).is_ok() && e.pass_share().is_none());
+        // No readable seal stored (a v1 device whose move to v2 did not finish): v2, also taken on only once stored.
+        let e2c = e.reseal_device(None, "third pass phrase", KdfParams::FAST).unwrap();
+        assert!(e2c.v == 2 && Drive::resume(&e2b, e.device_key().unwrap().clone()).is_ok(), "not yet");
+        e.adopt_seal(&e2c).unwrap();
+        assert!(Drive::resume(&e2c, e.device_key().unwrap().clone()).is_ok());
     }
 
     #[test]
@@ -1813,7 +1865,8 @@ mod tests {
         assert_eq!(short, [0; 31]);
         // After a passphrase change P is new: the old record's P no longer opens the seal, with or without the tap.
         let mut o = o;
-        let s3b = o.reseal_device(&s3, "another pass phrase", KdfParams::FAST).unwrap();
+        let s3b = o.reseal_device(Some(&s3), "another pass phrase", KdfParams::FAST).unwrap();
+        o.adopt_seal(&s3b).unwrap(); // stored
         assert!(Drive::resume_with_tap(&s3b, p.clone(), &b).is_err());
         assert!(Drive::resume_with_tap(&s3b, o.pass_share().unwrap().clone(), &b).is_ok());
         // On a v2 seal there is nothing to tap: resume_with_tap refuses it.

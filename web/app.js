@@ -1464,10 +1464,13 @@ async function changePassphrase() {
   say('Changing the passphrase (this takes a moment)...');
   const already = await replaceKeyring(oldPass, newPass);
   try {
-    const sealed = engine.sealDevice(newPass, localStorage.getItem(LS.device)); // keeps this device's passkeys
+    const sealed = engine.resealDevice(newPass, localStorage.getItem(LS.device)); // keeps this device's passkeys
     localStorage.setItem(LS.device, sealed);
     if (localStorage.getItem(LS.device) !== sealed) throw new Error('not kept');
-    dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret)); // only once the new seal reads back
+    // only once the new seal reads back: until then the engine keeps the stored seal's keys (a retry works over it, and
+    // a tap record kept at Lock still opens it)
+    engine.adoptSeal(sealed);
+    dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret));
   }
   catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
   // a kept sign-in holds the device key of the old seal: keep the new one instead
