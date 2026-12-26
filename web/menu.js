@@ -97,7 +97,7 @@ export function openMenu(x, y, items, { returnTo = document.activeElement, onEdg
   const away = (ev) => { if (!el.contains(ev.target)) close(); };
   const act = (it) => {
     if (it.disabled) return;
-    if (it.sub) { stack.push({ items: it.sub, title: it.label }); draw(0); return; }
+    if (it.sub) { stack.push({ items: it.sub, title: it.label }); draw(1); return; } // on its first item, past the way back
     const keepFocus = (runFocus && runFocus()) || returnTo;
     close();
     if (it.run) { if (keepFocus && keepFocus.isConnected && keepFocus.focus) keepFocus.focus(); it.run(); }

@@ -712,6 +712,22 @@ try {
     assert.equal((await axOf(G)).filter((n) => n.name === 'Actions for Monthly budget').map((n) => n.role).join(), 'button', 'one thing named Actions for Monthly budget: the button');
     assert.equal(await G.eval(`${rowOf('Monthly budget')}.querySelector('td.ac').getAttribute('aria-label')`), 'Monthly budget', 'its cell has the name of the file');
     console.log('browser test: ux row names ok (the Actions cell is named after the file; only the button is "Actions for <name>")');
+
+    // ---- Move to... opens on its first folder, not on its header ----
+    await tabTo(G, 'btn-new'); await G.press('Enter'); await menuOpen(G, 'New (folder)');
+    await G.click('#mi-newfolder'); await askName(G, 'Home papers');
+    await G.waitFor(`!!${rowOf('Home papers')}`, 'Home papers made');
+    await G.eval(`${rowOf('Monthly budget')}.querySelector('.rowmenu').focus(); true`);
+    await G.press('Enter'); await G.waitFor('document.querySelector(".menu .mi.hot")', 'the row menu');
+    const hot = () => G.eval('document.querySelector(".menu .mi.hot")?.textContent');
+    for (let i = 0; i < 8 && (await hot()) !== 'Move to...'; i++) await G.press('ArrowDown');
+    await G.press('Enter'); await G.waitFor('document.querySelector(".menu .mback")', 'the Move to list');
+    assert.equal(await hot(), 'Drive (top level)', 'the list opens on its first folder');
+    await G.press('ArrowDown');
+    assert.equal(await hot(), 'Home papers', 'the next folder is one press away');
+    await G.press('Enter');
+    await G.waitFor(`!${rowOf('Monthly budget')}`, 'Monthly budget moved');
+    console.log('browser test: ux Move to list ok (opens on "Drive (top level)", the first folder; one ArrowDown to the next)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
