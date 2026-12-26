@@ -443,6 +443,32 @@ try {
     const narrow = await N.eval(`[...document.querySelectorAll('section .choice')].map((c) => Math.round(c.getBoundingClientRect().top))`);
     assert.ok(narrow[1] > narrow[0], 'one above the other on a narrow screen');
     console.log('browser test: ux welcome ok (asks "New to Evolve Drive?" or "Already have a drive?", two paths of equal size and look, no main button, Tab order kept)');
+
+    // ---- after a move: where it went, with Undo ----
+    await U.eval(`${rowOf('note.txt')}.querySelector('.rowmenu').click()`);
+    await pick(U, 'mi-move'); await pickText(U, 'Third from the other tab');
+    await U.waitFor(`!${rowOf('note.txt')}`, 'note.txt moved');
+    assert.equal(await U.text('#status'), 'Moved note.txt to Third from the other tab. Undo');
+    assert.equal(await U.eval('document.querySelector("#status #btn-undo-move").tagName'), 'BUTTON');
+    // Undo with the keyboard: Shift+Tab from the list reaches it, Enter presses it
+    assert.equal(await focusOf(U), 'listwrap', 'the moved row\'s button is gone: the focus is on the list');
+    await tabTo(U, 'btn-undo-move', SHIFT);
+    await U.press('Enter');
+    await U.waitFor(`!!${rowOf('note.txt')}`, 'Undo put note.txt back');
+    assert.equal(await U.text('#status'), 'Moved note.txt back to Drive.', 'no Undo of the Undo');
+    assert.equal(await U.eval(`document.getElementById('btn-undo-move')`), null);
+    assert.equal(await focusOf(U), 'listwrap', 'the pressed Undo leaves the focus on the list');
+    await U.eval(`[...document.querySelectorAll('#list .name')].find((e) => e.textContent === 'Third from the other tab').click()`);
+    await U.waitFor('document.querySelectorAll("#crumbs a").length === 2', 'in the folder');
+    assert.equal(await U.eval('document.querySelectorAll("#list tr[data-id]").length'), 0, 'the folder is empty again');
+    await U.click('#crumbs a'); await U.waitFor(`!!${rowOf('note.txt')}`, 'back at the top');
+    // a lock ends it: the Undo button goes with the drive screen
+    await U.eval(`${rowOf('note.txt')}.querySelector('.rowmenu').click()`);
+    await pick(U, 'mi-move'); await pickText(U, 'Fourth from the other tab');
+    await U.waitFor('!!document.getElementById("btn-undo-move")', 'Undo after the second move');
+    await U.click('#btn-lock'); await U.waitFor('document.getElementById("btn-unlock")', 'locked (Undo)');
+    assert.equal(await U.eval(`document.getElementById('btn-undo-move')`), null, 'no Undo on the lock screen');
+    console.log('browser test: ux move ok ("Moved note.txt to <folder>." with Undo, reached with Shift+Tab and pressed with Enter; it moves the file back and says so; a lock removes it)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

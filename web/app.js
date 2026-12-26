@@ -47,7 +47,7 @@ function h(tag, attrs = {}, ...kids) {
 // or sync never replaces a screen opened meanwhile (Add a device, Devices...).
 let screen = 0;
 const sameScreen = () => { const s = screen; return () => s === screen; };
-function show(...nodes) { screen++; dropTap(); $app.replaceChildren(...nodes); }
+function show(...nodes) { screen++; dropTap(); document.getElementById('btn-undo-move')?.remove(); $app.replaceChildren(...nodes); }
 // B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed, and
 // so zeroed, when the screen changes, after TAP_HOLD_MS, after TAP_TRIES wrong passphrases, or when the tab is hidden; a
 // tap that completes in a tab already hidden is not kept at all (no visibilitychange would come to drop it).
@@ -1355,7 +1355,23 @@ const doRename = (e) => guarded(async () => {
   engine.rename(e.id, n); await syncRender();
 });
 const doDelete = (e) => guarded(async () => { if (confirm(`Delete ${e.name}?`)) { engine.remove(e.id); await syncRender(); } });
-const doMove = (e, to) => guarded(async () => { engine.move(e.id, to || undefined); await syncRender(); });
+// After a move the status line says where it went, with Undo (which moves it back): the row just leaves the list.
+const placeName = (id) => (id ? (allFolders().find((f) => f.id === id) || { label: 'its folder' }).label : 'Drive');
+const doMove = (e, to, undo = false) => guarded(async () => {
+  const from = e.parent || '', here = sameScreen();
+  engine.move(e.id, to || undefined);
+  await syncRender();
+  if (!here()) return; // another screen opened meanwhile: no Undo there
+  say(`Moved ${e.name} ${undo ? 'back ' : ''}to ${placeName(to)}.`);
+  if (undo) return;
+  const ep = epoch; // a lock or another screen ends it (show() removes the button)
+  $status.append(' ', h('button', { id: 'btn-undo-move', type: 'button', class: 'link', onclick: (ev) => {
+    const b = ev.currentTarget;
+    if (document.activeElement === b) document.getElementById('listwrap')?.focus({ preventScroll: true }); // not lost with it
+    b.remove();
+    if (ep === epoch) doMove({ ...e, parent: to || '' }, from, true);
+  } }, 'Undo'));
+});
 const doOpen = (e) => { if (e.kind === 'folder') goFolder(e.id); else if (e.kind === 'sheet') openSheetEntry(e); else if (isCsv(e)) openCsv(e); else guarded(() => download(e)); };
 // A .csv file opens as a new spreadsheet beside it, made by Grid's Import CSV; the file itself stays as it is.
 const isCsv = (e) => e.kind === 'file' && /\.csv$/i.test(e.name);
