@@ -1384,6 +1384,26 @@ try {
     await K.eval('localStorage.removeItem("evd.sealedState"); localStorage.removeItem("evd.secretKey"); true');
     console.log('browser test: passkey v1_state_beside_v3_seal ok (the passphrase with no passkey stays locked and seals nothing over the v3 seal; a tap unlock keeps the seal and removes the old state and its plain key when they hold the same Secret Key, keeps them otherwise)');
 
+    // ---- held_tap_expires: the tap kept for a mistyped passphrase goes after 3 wrong ones, when the tab is hidden, and
+    // after the hold time (60 s; shortened here with a test hook that can only shorten it) ----
+    await K.click('#btn-lock'); await locked(K, 'held tap: Lock');
+    const wrongTry = async (what) => { await quiet(K); await K.fill('#pass', 'passkey passphrase two'); await K.click('#btn-unlock'); await statusHas(K, 'wrong passphrase', what); };
+    const g1 = (await wa(K)).get;
+    for (const n of [1, 2, 3]) await wrongTry(`held tap: wrong passphrase ${n}`);
+    assert.equal((await wa(K)).get, g1 + 1, 'held tap: one tap for three tries');
+    await wrongTry('held tap: a fourth try');
+    assert.equal((await wa(K)).get, g1 + 2, 'held tap: dropped after three wrong passphrases, so the fourth try takes a new tap');
+    await K.eval(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); delete document.hidden; localStorage.setItem('evd.tapHoldMsTest', '1500'); true`);
+    await wrongTry('held tap: after the tab was hidden');
+    assert.equal((await wa(K)).get, g1 + 3, 'held tap: dropped when the tab was hidden, so the next try takes a new tap');
+    await new Promise((r) => setTimeout(r, 2500));
+    await quiet(K);
+    await K.fill('#pass', PK); await K.click('#btn-unlock');
+    await unlocked(K, 'held tap: the right passphrase after the hold time');
+    assert.equal((await wa(K)).get, g1 + 4, 'held tap: dropped after the hold time, so the unlock took a new tap');
+    await K.eval(`localStorage.removeItem('evd.tapHoldMsTest'); true`);
+    console.log('browser test: passkey held_tap_expires ok (one tap serves three wrong passphrases, then a new tap is asked; hiding the tab and the hold time drop it too)');
+
     // ---- tap_reopen_after_restart: Never forget (localhost is dedicated) with "Open with a tap" ----
     await devicesOf(K);
     await K.click('#labs-remember');

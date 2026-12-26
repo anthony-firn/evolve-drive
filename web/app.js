@@ -48,10 +48,19 @@ function h(tag, attrs = {}, ...kids) {
 let screen = 0;
 const sameScreen = () => { const s = screen; return () => s === screen; };
 function show(...nodes) { screen++; dropTap(); $app.replaceChildren(...nodes); }
-// B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed
-// when the screen changes.
-let heldTap = null;
-function dropTap() { if (heldTap) { heldTap.free(); heldTap = null; } }
+// B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed, and
+// so zeroed, when the screen changes, after TAP_HOLD_MS, after TAP_TRIES wrong passphrases, or when the tab is hidden.
+const TAP_HOLD_MS = 60000, TAP_TRIES = 3;
+let heldTap = null, tapTimer = 0, tapMisses = 0;
+function holdTap(t) {
+  dropTap();
+  if (!t) return;
+  heldTap = t;
+  const test = Number(localStorage.getItem('evd.tapHoldMsTest')); // tests may shorten it, never lengthen
+  tapTimer = setTimeout(dropTap, test > 0 && test < TAP_HOLD_MS ? test : TAP_HOLD_MS);
+}
+function dropTap() { clearTimeout(tapTimer); tapTimer = 0; tapMisses = 0; if (heldTap) { heldTap.free(); heldTap = null; } }
+document.addEventListener('visibilitychange', () => { if (document.hidden) dropTap(); });
 let sayTimer = 0;
 function say(msg, isError = false) {
   $status.textContent = msg; $status.className = isError ? 'error' : '';
@@ -659,10 +668,11 @@ function unlockScreen(held = null) {
           say('Tap your passkey...');
           const t = await tapFor(sealed);
           if (!document.getElementById('btn-unlock')) { t.free(); return; } // another screen opened meanwhile
-          heldTap = t;
+          holdTap(t);
         }
         say('Unlocking...');
-        engine = Engine.unlockWithTap(sealed, pass, heldTap); // a wrong passphrase keeps the tap for the next try
+        // a wrong passphrase keeps the tap for the next try, TAP_TRIES times at most
+        try { engine = Engine.unlockWithTap(sealed, pass, heldTap); } catch (err) { if (++tapMisses >= TAP_TRIES) dropTap(); throw err; }
         dropTap();
         dropOldState(engine);
       }
@@ -677,7 +687,7 @@ function unlockScreen(held = null) {
     } }, 'Remove this device'),
     showLogOut() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : ''),
     tapToo ? lostLine() : ''));
-  heldTap = held;
+  holdTap(held);
 }
 
 /** One tap: B of the stored seal, as a Tap kept in the engine's memory. */

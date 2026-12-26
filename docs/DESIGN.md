@@ -349,7 +349,8 @@ device (plain Secret Key beside it) moves to v2 first (unlock once).
 
 *Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after
 Unlock." The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong
-passphrase keeps the tap's B in the tab, so the retry needs no second tap. "No passkey answered" and "That passkey does
+passphrase keeps the tap's B in the tab, so the retry needs no second tap, but for 60 seconds and 3 wrong passphrases at
+most, and not once the tab is hidden: then B is freed (its memory zeroed) and the next try asks for a tap again. "No passkey answered" and "That passkey does
 not open this device" leave it locked.
 
 *Removing one.* Removes its slot and rewrites the seal with the same B and sealed state (rotating B adds nothing: an old
