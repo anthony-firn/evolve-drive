@@ -2313,6 +2313,51 @@ try {
     await changeIn(KR, PKN, PK);
     await statusHas(KR, 'Passphrase changed.', 'changed back (write lost)');
     console.log('browser test: passkey passphrase_change_write_lost ok (a seal another tab wrote right after this tab\'s is seen once the writes arrive: this tab seals again over it, and the seal kept is under the new passphrase)');
+    // ---- passphrase_change_locked: Drive locked in another tab during the change. Before this tab stored its new seal:
+    // the lock screen says the node has the new passphrase and this device the current one, and after the unlock the same
+    // passphrases finish it. Just after it stored it: the lock screen says the passphrase changed, and the new one opens
+    // this device ----
+    const lockFrom = (d) => onRace(d, `import(new URL('auth.js', location.href).href).then((a) => a.lockAll());`);
+    const lockedAny = (d, what) => d.waitFor('document.getElementById("btn-unlock") || document.getElementById("btn-passkey-tap")', what);
+    const openWith = async (d, pass, what) => {
+      await lockedAny(d, what);
+      if (await d.eval('!!document.getElementById("btn-passkey-tap")')) await d.click('#btn-passkey-pass');
+      await front(d); await unlockWith(d, pass, what);
+    };
+    // locked before the write
+    await lockFrom(B);
+    await holdAfterRead(KR);
+    await changeIn(KR, PK, PKN);
+    await lockedAny(KR, 'locked before the write');
+    await statusHas(KR, 'Drive locked during the passphrase change.', 'the lock screen says what is left (locked before the write)');
+    assert.equal(await KR.text('#status'), 'Drive locked during the passphrase change. Your node has the new passphrase, but this device still unlocks with its current passphrase. Unlock it, then open Change passphrase again and type the same passphrases to finish.');
+    await release(KR);
+    await openWith(KR, PK, 'the current passphrase still opens it (locked before the write)');
+    await changeIn(KR, PK, PKN);
+    await statusHas(KR, 'This device now unlocks with it too.', 'after the unlock the same passphrases finish it');
+    // locked just after the write
+    await lockFrom(B);
+    await KR.eval(`(() => {
+      const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { const r = await real(url, opts); if (/\\/keyring$/.test(String(url)) && opts && opts.method === 'PUT') window.__armed = true; return r; };
+      const set = window.__realSet = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        const r = set.call(this, k, v);
+        if (this === localStorage && k === 'evd.device' && window.__armed) {
+          window.__armed = false;
+          set.call(localStorage, 'test.race', String(Date.now())); // the other tab locks now, while this tab waits after its write
+          const until = Date.now() + 1500; while (Date.now() < until) { /* busy */ }
+        }
+        return r;
+      };
+      return true; })()`);
+    await changeIn(KR, PKN, PK);
+    await lockedAny(KR, 'locked just after the write');
+    await statusHas(KR, 'Passphrase changed.', 'the lock screen says the change was kept');
+    assert.equal(await KR.text('#status'), 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');
+    await KR.eval('Storage.prototype.setItem = window.__realSet; window.fetch = window.__realFetch; localStorage.removeItem("test.race"); true');
+    await openWith(KR, PK, 'the new passphrase opens it (locked after the write)');
+    console.log('browser test: passkey passphrase_change_locked ok (locked in another tab before the write: the lock screen says the node has the new passphrase and this device the current one, the same passphrases finish it; just after the write: it says the passphrase changed, and the new one opens this device)');
     await B.close();
 
     await newFolder(KR, 'Before The Kit');

@@ -899,7 +899,7 @@ async function storeSeal(next, from) {
     removedElsewhere(); // now that no keys are left: the keys leave memory, and the start screen says so
     throw Object.assign(new Error('This device was removed.'), { removed: true });
   }
-  if (ep !== epoch) throw new Error('Locked.');
+  if (ep !== epoch) throw Object.assign(new Error('Locked.'), { kept: localStorage.getItem(LS.device) === next }); // stored, not taken on
   if (localStorage.getItem(LS.device) !== next) throw changed(); // another tab's seal came after this one: it is kept
   engine.adoptSeal(next);
   if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
@@ -1607,6 +1607,7 @@ const LOST = 'Your node stopped answering while the change was being stored, so 
 const NOT_KEPT = 'Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again and type the same passphrases to finish.';
 const CHANGED_ELSEWHERE = 'Your node has the new passphrase, but this device\'s keys were changed in another tab at the same time, so this device still unlocks with its current passphrase. Reload this page, then open Change passphrase again and type the same passphrases to finish.';
 const REMOVED_MID = 'This device was removed in another tab during the passphrase change. Your node has the new passphrase: use it with your Emergency Kit from now on.';
+const LOCKED_MID = 'Drive locked during the passphrase change. Your node has the new passphrase, but this device still unlocks with its current passphrase. Unlock it, then open Change passphrase again and type the same passphrases to finish.';
 const STALE = 'this device\'s keys were changed in another tab: reload the page and try again'; // the core's error (crates/core/src/drive.rs)
 
 function changePassScreen() {
@@ -1632,7 +1633,11 @@ async function changePassphrase() {
   if (newPass.trim().length < 8) throw new Error(`Use a new passphrase of at least 8 characters. ${NOTHING}`);
   if (newPass === oldPass) throw new Error(`The new passphrase is the same as the current one. ${NOTHING}`);
   say('Changing the passphrase (this takes a moment)...');
+  const ep = epoch;
   const already = await replaceKeyring(oldPass, newPass);
+  const done = already
+    ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
+    : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.';
   try {
     await resealUnder(newPass);
     dropOldState(engine); // stored and read back: a v1 state from before would still open with the old passphrase
@@ -1646,13 +1651,13 @@ async function changePassphrase() {
       say(REMOVED_MID, true);
       return;
     }
+    // Drive locked meanwhile, here or in another tab: the lock screen says whether this device took the new passphrase
+    if (ep !== epoch) { say(e && e.kept ? done : LOCKED_MID, !(e && e.kept)); return; }
     if (e && (e.elsewhere || msg === STALE)) throw new Error(CHANGED_ELSEWHERE);
     if (e && (e.notKept || e.name === 'QuotaExceededError')) throw new Error(NOT_KEPT);
     throw new Error(`Your node has the new passphrase, but this device could not seal its keys under it (${msg}), so it still unlocks with its current passphrase. Open Change passphrase again and type the same passphrases to finish.`);
   }
-  say(already
-    ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
-    : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');
+  say(done);
   await driveScreen();
 }
 
