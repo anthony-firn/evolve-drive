@@ -49,12 +49,14 @@ let screen = 0;
 const sameScreen = () => { const s = screen; return () => s === screen; };
 function show(...nodes) { screen++; dropTap(); $app.replaceChildren(...nodes); }
 // B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed, and
-// so zeroed, when the screen changes, after TAP_HOLD_MS, after TAP_TRIES wrong passphrases, or when the tab is hidden.
+// so zeroed, when the screen changes, after TAP_HOLD_MS, after TAP_TRIES wrong passphrases, or when the tab is hidden; a
+// tap that completes in a tab already hidden is not kept at all (no visibilitychange would come to drop it).
 const TAP_HOLD_MS = 60000, TAP_TRIES = 3;
 let heldTap = null, tapTimer = 0, tapMisses = 0;
 function holdTap(t) {
   dropTap();
   if (!t) return;
+  if (document.hidden) { t.free(); return; }
   heldTap = t;
   const test = Number(localStorage.getItem('evd.tapHoldMsTest')); // tests may shorten it, never lengthen
   tapTimer = setTimeout(dropTap, test > 0 && test < TAP_HOLD_MS ? test : TAP_HOLD_MS);
@@ -671,16 +673,16 @@ function unlockScreen(held = null) {
       } else {
         // only the seal opens a device with a passkey, with a tap: a device state from an earlier version beside it is
         // never opened or moved here (that would seal v2 over the passkey); it goes after the tap (dropOldState)
-        if (!heldTap) {
+        let t = heldTap;
+        if (!t) {
           say('Tap your passkey...');
-          const t = await tapFor(sealed);
+          t = await tapFor(sealed);
           if (!document.getElementById('btn-unlock')) { t.free(); return; } // another screen opened meanwhile
-          holdTap(t);
         }
         say('Unlocking...');
-        // a wrong passphrase keeps the tap for the next try, TAP_TRIES times at most
-        try { engine = Engine.unlockWithTap(sealed, pass, heldTap); } catch (err) { if (++tapMisses >= TAP_TRIES) dropTap(); throw err; }
-        dropTap();
+        // a wrong passphrase keeps the tap for the next try, TAP_TRIES times at most (and not in a hidden tab: holdTap)
+        try { engine = Engine.unlockWithTap(sealed, pass, t); } catch (err) { if (t !== heldTap) holdTap(t); if (++tapMisses >= TAP_TRIES) dropTap(); throw err; }
+        if (t === heldTap) dropTap(); else t.free();
         dropOldState(engine);
       }
       say('');
@@ -721,12 +723,14 @@ async function tapOpen() {
   say('Tap your passkey...');
   const t0 = Date.now();
   const tap = await tapFor(sealed); // first, while the click still counts as the person's action
-  const p = await auth.recall(account, await rememberMode());
-  if (p) {
-    try { engine = Engine.resumeWithTap(sealed, p, tap); } catch { await auth.forget(); } finally { p.fill(0); }
-  }
-  if (!engine) { unlockScreen(tap); say('Type your passphrase to open Drive.'); return; } // the tap is kept for it
-  tap.free();
+  let handed = false; // to the passphrase screen, which keeps it; else freed whatever happens
+  try {
+    const p = await auth.recall(account, await rememberMode());
+    if (p) {
+      try { engine = Engine.resumeWithTap(sealed, p, tap); } catch { await auth.forget(); } finally { p.fill(0); }
+    }
+    if (!engine) { handed = true; unlockScreen(tap); say('Type your passphrase to open Drive.'); return; } // the tap is kept for it
+  } finally { if (!handed) tap.free(); }
   if (auth.lockedSince(t0)) { dropKeys(); unlockScreen(); return; } // a lock that landed meanwhile wins
   dropOldState(engine);
   say('');

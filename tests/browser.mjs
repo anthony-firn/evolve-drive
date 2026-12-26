@@ -1415,12 +1415,17 @@ try {
     await wrongTry('held tap: after the tab was hidden');
     assert.equal((await wa(K)).get, g1 + 3, 'held tap: dropped when the tab was hidden, so the next try takes a new tap');
     await new Promise((r) => setTimeout(r, 2500));
+    // a try in a tab already hidden: its tap is not kept at all (no visibilitychange comes to drop it)
+    await K.eval(`Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); true`);
+    await wrongTry('held tap: a try in a tab already hidden');
+    await K.eval(`delete document.hidden; true`);
+    assert.equal((await wa(K)).get, g1 + 4, 'held tap: dropped after the hold time, so the next try takes a new tap');
     await quiet(K);
     await K.fill('#pass', PK); await K.click('#btn-unlock');
-    await unlocked(K, 'held tap: the right passphrase after the hold time');
-    assert.equal((await wa(K)).get, g1 + 4, 'held tap: dropped after the hold time, so the unlock took a new tap');
+    await unlocked(K, 'held tap: the right passphrase after a try in a hidden tab');
+    assert.equal((await wa(K)).get, g1 + 5, 'held tap: a tap made in a hidden tab was not kept, so the unlock took a new tap');
     await K.eval(`localStorage.removeItem('evd.tapHoldMsTest'); true`);
-    console.log('browser test: passkey held_tap_expires ok (one tap serves three wrong passphrases, then a new tap is asked; hiding the tab and the hold time drop it too)');
+    console.log('browser test: passkey held_tap_expires ok (one tap serves three wrong passphrases, then a new tap is asked; hiding the tab and the hold time drop it too; a tap made in a hidden tab is not kept)');
 
     // ---- tap_reopen_after_restart: Never forget (localhost is dedicated) with "Open with a tap" ----
     await devicesOf(K);
