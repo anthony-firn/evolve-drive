@@ -1515,18 +1515,27 @@ async function upload(files) {
   if (here()) render();
 }
 
-/** A file's bytes, decrypted chunk by chunk. */
+/** A file's bytes, decrypted chunk by chunk. A lock stops it: a node's reads are aborted by it, but this browser's own
+ *  storage answers anyway, so each chunk is checked against the lock epoch before it is decrypted. */
 async function fileParts(e) {
+  const ep = epoch;
   const dl = engine.openFile(e.manifest, await call('GET', `${acct()}/blobs/${e.manifest}`, null, { raw: true }));
   const parts = [];
   const ids = dl.chunkIds();
-  for (let i = 0; i < ids.length; i++) parts.push(dl.decryptChunk(i, await call('GET', `${acct()}/blobs/${ids[i]}`, null, { raw: true })));
+  for (let i = 0; i < ids.length; i++) {
+    const chunk = await call('GET', `${acct()}/blobs/${ids[i]}`, null, { raw: true });
+    if (ep !== epoch) throw new Error('Locked.'); // guarded() says nothing for work a lock stopped
+    parts.push(dl.decryptChunk(i, chunk));
+  }
   return parts;
 }
 
 async function download(e) {
+  const ep = epoch;
   say(`Downloading ${e.name}...`);
-  const url = URL.createObjectURL(new Blob(await fileParts(e), { type: 'application/octet-stream' }));
+  const parts = await fileParts(e);
+  if (ep !== epoch) return; // locked meanwhile: nothing is saved or said
+  const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
   const a = h('a', { href: url, download: fileName(e.name) });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);

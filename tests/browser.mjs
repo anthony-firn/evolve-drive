@@ -471,6 +471,32 @@ try {
     await L.waitFor('document.getElementById("status").className === "error" && /code/.test(document.getElementById("status").textContent)', 'Enter on Move to a node submits it');
     console.log('browser test: ux Enter submits ok (lock screen, Change passphrase, passkey passphrase, Add a device and the new device, node screen, Emergency Kit, this-browser drive, Move to a node)');
 
+    // ---- a lock while a download still reads this browser's storage: nothing is saved, nothing is said ----
+    await L.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Back').click()`);
+    await L.waitFor('document.getElementById("file-input")', 'back at the drive in this browser');
+    await L.setFiles('#file-input', [notePath]);
+    await L.waitFor(`!!${rowOf('note.txt')}`, 'note.txt uploaded in this browser');
+    await L.eval(`(() => { window.__saved = 0; const make = URL.createObjectURL; URL.createObjectURL = (b) => { window.__saved++; return make(b); };
+      // the second read of a blob (the file's chunk, after its manifest) is answered 1.5 s late
+      const get = IDBObjectStore.prototype.get, done = Object.getOwnPropertyDescriptor(IDBRequest.prototype, 'onsuccess');
+      let reads = 0;
+      IDBObjectStore.prototype.get = function (key) {
+        const r = get.call(this, key);
+        if (this.name === 'blobs' && ++reads === 2) Object.defineProperty(r, 'onsuccess', { set(f) { done.set.call(r, () => setTimeout(() => { window.__chunkRead = true; f.call(r); }, 1500)); } });
+        return r;
+      };
+      return true; })()`);
+    await L.eval(`${rowOf('note.txt')}.querySelector('.rowmenu').click()`);
+    await pick(L, 'mi-open');
+    await L.waitFor('document.getElementById("status").textContent === "Downloading note.txt..."', 'the download started');
+    await sleep(300);
+    await L.click('#btn-lock'); await L.waitFor('document.getElementById("btn-unlock")', 'locked during the download');
+    await L.waitFor('window.__chunkRead === true', 'the chunk came after the lock');
+    await sleep(300);
+    assert.equal(await L.eval('window.__saved'), 0, 'nothing is saved after the lock');
+    assert.equal(await L.text('#status'), '', 'nothing is said on the lock screen');
+    console.log('browser test: ux lock during a download ok (this browser\'s storage answered after the lock: no file saved, no message on the lock screen)');
+
     // ---- the welcome screen asks first and gives both paths the same weight ----
     const N = await newDevice('N');
     await N.view(1000, 760);
