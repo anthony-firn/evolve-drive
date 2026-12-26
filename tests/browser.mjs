@@ -2278,6 +2278,34 @@ try {
       for (const pw of [${JSON.stringify(PK)}, ${JSON.stringify(PKN)}]) { try { m.Engine.unlockWithTap(sealed, pw, t).free(); out.push('opens'); } catch { out.push('refused'); } }
       t.free(); return out;`), ['opens', 'refused'], 'back to the first passphrase');
     console.log('browser test: passkey passphrase_change_errors ok (a mistyped current passphrase and a node that does not answer change nothing and say so; a seal changed in another tab, again and again or under a new device key, is said as such with what to do, and a reload then the same passphrases finish it)');
+    // ---- passphrase_change_write_lost: another tab's seal written right after this tab's is the one kept. This tab reads
+    // back once the writes have reached it (held 0.6 s after its write here, so the other write lands meanwhile) and
+    // seals again over the seal kept ----
+    await B.eval(`(() => { addEventListener('storage', function on(ev) {
+      if (ev.key !== 'evd.device' || !ev.oldValue || !ev.newValue) return;
+      removeEventListener('storage', on);
+      localStorage.setItem('evd.device', JSON.stringify(JSON.parse(ev.oldValue), null, 1)); // the seal from before, as a tab that read it writes it
+    }); return true; })()`);
+    await KR.eval(`(() => {
+      const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { const r = await real(url, opts); if (/\\/keyring$/.test(String(url)) && opts && opts.method === 'PUT') window.__armed = true; return r; };
+      const set = window.__realSet = Storage.prototype.setItem; window.__writes = 0;
+      Storage.prototype.setItem = function (k, v) {
+        const r = set.call(this, k, v);
+        if (this === localStorage && k === 'evd.device' && window.__armed && ++window.__writes === 1) { const until = Date.now() + 600; while (Date.now() < until) { /* busy */ } }
+        return r;
+      };
+      return true; })()`);
+    await changeIn(KR, PK, PKN);
+    await statusHas(KR, 'Passphrase changed.', 'the change, another tab writing right after it');
+    await KR.eval('Storage.prototype.setItem = window.__realSet; window.fetch = window.__realFetch; true');
+    assert.deepEqual(await engineSays(KR, `const r = await pk.tap(pk.slots(sealed), location.hostname); const t = m.Tap.open(sealed, r.id, r.prf); const out = [];
+      for (const pw of [${JSON.stringify(PK)}, ${JSON.stringify(PKN)}]) { try { m.Engine.unlockWithTap(sealed, pw, t).free(); out.push('opens'); } catch { out.push('refused'); } }
+      t.free(); return out;`), ['refused', 'opens'], 'the seal kept is under the new passphrase');
+    assert.equal(await KR.eval('window.__writes'), 2, 'its first seal was not the one kept, so it sealed again');
+    await changeIn(KR, PKN, PK);
+    await statusHas(KR, 'Passphrase changed.', 'changed back (write lost)');
+    console.log('browser test: passkey passphrase_change_write_lost ok (a seal another tab wrote right after this tab\'s is seen once the writes arrive: this tab seals again over it, and the seal kept is under the new passphrase)');
     await B.close();
 
     await newFolder(KR, 'Before The Kit');

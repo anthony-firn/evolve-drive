@@ -877,16 +877,21 @@ function localKitScreen() {
 // timers (seen in Chrome: a write made while this tab was busy stretching a passphrase was still not seen after a
 // setTimeout 0), so it first waits until this tab is idle, all such tasks done (or 50 ms where the browser cannot say).
 // No seal stored is the seal to replace only beside a v1 state (a device whose move to v2 did not finish); otherwise the
-// device was removed. The errors say which failed (`elsewhere`, `notKept`).
+// device was removed. After the write it waits again and reads back: another tab may have written at the same moment,
+// and the seal written last is the one kept. The errors say which failed (`elsewhere`, `notKept`).
 const settled = () => new Promise((ok) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(() => ok(), { timeout: 200 }) : setTimeout(ok, 50)));
 const removed = () => !localStorage.getItem(LS.device) && !localStorage.getItem(LS.state); // Remove this device
 async function storeSeal(next, from) {
   const ep = epoch;
+  const changed = () => Object.assign(new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.'), { elsewhere: true });
   await settled();
   if (ep !== epoch) throw new Error('Locked.'); // guarded() says nothing for work a lock stopped
-  if (localStorage.getItem(LS.device) !== from || removed()) throw Object.assign(new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.'), { elsewhere: true });
+  if (localStorage.getItem(LS.device) !== from || removed()) throw changed();
   localStorage.setItem(LS.device, next);
   if (localStorage.getItem(LS.device) !== next) throw Object.assign(new Error('The browser did not keep the new keys.'), { notKept: true });
+  await settled();
+  if (ep !== epoch) throw new Error('Locked.');
+  if (localStorage.getItem(LS.device) !== next) throw changed(); // another tab's seal came after this one: it is kept
   engine.adoptSeal(next);
   if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
 }
