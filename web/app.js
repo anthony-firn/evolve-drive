@@ -259,25 +259,28 @@ const term = (plain, technical) => [plain, ' ', h('small', { class: 'term' }, te
 const SETUP_LABEL = () => term('Setup code, from whoever set up your storage server', '(setup code of the node)');
 // A screen's fields in a real form, so Enter in any of them presses its main button. `submit` runs on the submit event
 // only: the main button is type="submit" (the first in the form), every other button in it type="button". It never
-// navigates: preventDefault, method="dialog" outside a dialog, and the page policy's form-action 'none'. One submit at
-// a time: while `submit` runs (it returns its promise) the main button is disabled and another submit is ignored, so a
-// held Enter cannot unlock twice (the first engine left unfreed) or answer one pairing code twice.
+// navigates: preventDefault, method="dialog" outside a dialog, and the page policy's form-action 'none'.
 const form = (submit, ...kids) => {
-  let busy = false;
-  const f = h('form', { method: 'dialog', novalidate: true, onsubmit: async (ev) => {
-    ev.preventDefault();
-    if (busy) return;
-    busy = true;
-    const b = f.querySelector('button[type="submit"]'), had = !!b && document.activeElement === b;
-    if (b) b.disabled = true;
-    try { await submit(); } finally {
-      busy = false;
-      // a disabled button loses the focus: it gets it back, which is not someone using the page (auto-lock)
-      if (b) { b.disabled = false; if (had && b.isConnected && document.activeElement === document.body) auth.withoutUse(() => b.focus()); }
-    }
-  } }, ...kids);
+  const f = h('form', { method: 'dialog', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); oneAtATime(f, submit, f.querySelector('button[type="submit"]')); } }, ...kids);
   return f;
 };
+// One action at a time in a form: its submit, or another button in it that acts (Pair with the older app anyway). While
+// `fn` runs (it returns its promise) the form's main button and the one pressed are disabled and another action is
+// ignored, so a held Enter or a double click cannot unlock twice (the first engine left unfreed) or answer one pairing
+// code twice.
+const busyForms = new WeakSet();
+async function oneAtATime(f, fn, ...buttons) {
+  if (busyForms.has(f)) return;
+  busyForms.add(f);
+  const bs = buttons.filter(Boolean), had = bs.find((b) => b === document.activeElement);
+  for (const b of bs) b.disabled = true;
+  try { await fn(); } finally {
+    busyForms.delete(f);
+    for (const b of bs) b.disabled = false;
+    // a disabled button loses the focus: it gets it back, which is not someone using the page (auto-lock)
+    if (had && had.isConnected && document.activeElement === document.body) auth.withoutUse(() => had.focus());
+  }
+}
 
 async function start() {
   node = localStorage.getItem(LS.node) || '';
@@ -1696,7 +1699,10 @@ async function approveLookup() {
   }
   if (req.v == null) { // an older app: nothing is answered unless chosen
     result.replaceChildren(h('p', { class: 'warn', id: 'approve-older' }, PAIR_OLDER),
-      h('div', {}, h('button', { id: 'btn-approve-older', type: 'button', onclick: () => guarded(() => approveAnswer(code, np, req, true, result)) }, PAIR_OLDER_OK)));
+      h('div', {}, h('button', { id: 'btn-approve-older', type: 'button', onclick: (ev) => {
+        const b = ev.currentTarget, f = b.form || b; // in the Add a device form: Continue waits too
+        oneAtATime(f, () => guarded(() => approveAnswer(code, np, req, true, result)), b, b.form && b.form.querySelector('button[type="submit"]'));
+      } }, PAIR_OLDER_OK)));
     return;
   }
   await approveAnswer(code, np, req, false, result);
