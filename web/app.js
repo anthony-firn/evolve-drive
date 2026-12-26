@@ -377,6 +377,7 @@ function dropKeys(seal) {
   const old = engine;
   engine = null;
   if (old) { if (seal) seal(old); old.free(); }
+  say(''); // the last message can name a file or folder ("Moved ...", "Downloading ..."): not on the lock screen
 }
 
 /**
