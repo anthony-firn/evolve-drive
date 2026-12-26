@@ -677,6 +677,34 @@ try {
     await W.waitFor('document.getElementById("file-input")', 'back from Devices (focus)');
     assert.equal(await focusOf(W), 'a:Drive', 'back at the drive: its place has the focus');
     console.log('browser test: ux new screen focus ok (Use your storage server: the address; Start in this browser: the passphrase; Create drive: the Emergency Kit heading; Continue and back from Devices: the Drive crumb, then New; Devices: its heading, then Rename; a switch keeps the focus)');
+
+    // ---- the spreadsheet for a screen reader: the visible cells as rows of cells with their headers; the active cell,
+    // named by its address and what it shows, is the grid's active descendant ----
+    await cdp.send('Accessibility.enable', {}, G.session);
+    const axOf = async (d) => (await cdp.send('Accessibility.getFullAXTree', {}, d.session)).nodes.filter((n) => !n.ignored)
+      .map((n) => ({ role: n.role && n.role.value, name: n.name ? n.name.value : '' }));
+    const active = (d) => d.eval(`(() => { const id = document.getElementById('grid').getAttribute('aria-activedescendant'), e = id && document.getElementById(id);
+      return e ? e.getAttribute('role') + ':' + e.getAttribute('aria-label') : 'none'; })()`);
+    await G.press('Enter'); await menuOpen(G, 'New (spreadsheet)'); // the focus was on New
+    await G.click('#mi-newsheet'); await askName(G, 'Monthly budget');
+    await G.waitFor('document.activeElement && document.activeElement.id === "grid"', 'the new spreadsheet, its grid focused');
+    assert.equal(await active(G), 'gridcell:A1', 'the active cell: A1, empty');
+    await G.type('Rent'); await G.press('Tab'); await G.type('1200'); await G.press('Tab');
+    await G.waitFor('document.getElementById("cellname").textContent === "C1"', 'C1 after two Tabs');
+    await G.key('ArrowLeft');
+    assert.equal(await active(G), 'gridcell:B1, 1200', 'ArrowLeft: B1 and its value');
+    await G.key('ArrowLeft');
+    assert.equal(await active(G), 'gridcell:A1, Rent', 'ArrowLeft: A1 and its value');
+    await G.key('ArrowDown');
+    assert.equal(await active(G), 'gridcell:A2', 'ArrowDown: an empty cell, its address');
+    const ax = await axOf(G), named = (role) => ax.filter((n) => n.role === role).map((n) => n.name);
+    assert.ok(named('grid').includes('Spreadsheet'), 'the grid is named Spreadsheet');
+    assert.ok(named('gridcell').length >= 20, `cells for the visible range (${named('gridcell').length})`);
+    assert.ok(named('gridcell').includes('A1, Rent') && named('gridcell').includes('B1, 1200'), 'cells named by address and value');
+    assert.ok(['A', 'B', 'C'].every((x) => named('columnheader').includes(x)), 'column headers');
+    assert.ok(['1', '2', '3'].every((x) => named('rowheader').includes(x)), 'row headers');
+    assert.equal(await G.eval(`document.querySelector('#grid .cells').getAttribute('aria-hidden')`), 'true', 'the drawn cells are not read twice');
+    console.log('browser test: ux grid for screen readers ok (rows of cells with column and row headers for the visible range; the active cell is the grid\'s active descendant, named "B1, 1200", or "A2" when empty; arrows move it)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

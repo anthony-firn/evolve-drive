@@ -152,7 +152,7 @@ export function openSheet(ctx) {
   const $rhF = h('div', { class: 'hzone' }), $rhS = h('div', { class: 'hzone' });
   const $colhead = h('div', { class: 'colhead' }, $chS, $chF);
   const $rowhead = h('div', { class: 'rowhead' }, $rhS, $rhF);
-  const $cells = h('div', { class: 'cells' });
+  const $cells = h('div', { class: 'cells', 'aria-hidden': 'true' }); // read from the copy for assistive technology ($ax)
   const $selrect = h('div', { class: 'selrect' });
   const $fillh = h('div', { class: 'fillh', title: 'Drag to fill, double-click to fill down', 'aria-hidden': 'true' });
   const $ghost = h('div', { class: 'dragbox', 'aria-hidden': 'true' });
@@ -164,7 +164,11 @@ export function openSheet(ctx) {
   const $corner = h('div', { class: 'corner' });
   const $vp = h('div', { id: 'vp', class: 'vp' }, $body, $colhead, $rowhead, $corner);
   const $spacer = h('div', { class: 'spacer' });
-  const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet', 'data-autofocus': true }, $vp, $spacer);
+  // for assistive technology: the visible range again, as rows of cells under their column and row headers (the cells
+  // above are drawn only where there is something to show, placed by position). Visually hidden. The active cell is the
+  // grid's aria-activedescendant, named by its address and what it shows: "B2, 400", or "B2" when it is empty.
+  const $ax = h('div', { class: 'axgrid' });
+  const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet', 'data-autofocus': true }, $vp, $spacer, $ax);
   const $tabs = h('div', { id: 'tabs', class: 'tabsbar' });
   const $wait = h('p', { id: 'sheet-wait', class: 'muted' }, 'Waiting for this spreadsheet to sync...');
   const B = {};
@@ -356,7 +360,7 @@ export function openSheet(ctx) {
     const chf = [document.createDocumentFragment(), document.createDocumentFragment()], rhf = [document.createDocumentFragment(), document.createDocumentFragment()];
     for (const [list, zoneX, fi] of [[fCols, 0, 0], [sCols, fw, 1]]) {
       for (const c of list) {
-        const ch = h('div', { class: 'ch' + (c >= s.c0 && c <= s.c1 ? ' sel' : ''), 'data-col': c }, colName(c));
+        const ch = h('div', { class: 'ch' + (c >= s.c0 && c <= s.c1 ? ' sel' : ''), 'data-col': c, 'aria-hidden': c > 0 && hidC.has(c - 1) ? null : 'true' }, colName(c));
         ch.style.left = bx(c) - zoneX + 'px'; ch.style.width = offs[c + 1] - offs[c] + 'px';
         if (c > 0 && hidC.has(c - 1)) ch.append(h('button', { type: 'button', class: 'unh l', title: 'Unhide columns', 'aria-label': 'Unhide columns', 'data-unhide': 'col', 'data-at': c }, icon('show', 'ico sm')));
         chf[fi].append(ch);
@@ -364,7 +368,7 @@ export function openSheet(ctx) {
     }
     for (const [list, zoneY, fi] of [[fRows, 0, 0], [sRows, fh, 1]]) {
       for (const r of list) {
-        const rh = h('div', { class: 'rh' + (r >= s.r0 && r <= s.r1 ? ' sel' : ''), 'data-row': r }, String(r + 1));
+        const rh = h('div', { class: 'rh' + (r >= s.r0 && r <= s.r1 ? ' sel' : ''), 'data-row': r, 'aria-hidden': r > 0 && uhR.has(r - 1) ? null : 'true' }, String(r + 1));
         rh.style.top = by(r) - zoneY + 'px'; rh.style.height = rowH(r) + 'px'; rh.style.lineHeight = Math.min(rowH(r), RH * Z) + 'px';
         if (r > 0 && uhR.has(r - 1)) rh.append(h('button', { type: 'button', class: 'unh t', title: 'Unhide rows', 'aria-label': 'Unhide rows', 'data-unhide': 'row', 'data-at': r }, icon('show', 'ico sm')));
         rhf[fi].append(rh);
@@ -379,11 +383,42 @@ export function openSheet(ctx) {
     const fm = mergeOf(focus.r, focus.c);
     if (fm) place($active, fm[0], fm[1], fm[2], fm[3]); else place($active, focus.r, focus.c, focus.r, focus.c);
     drawFilterButtons([...fCols, ...sCols], [...fRows, ...sRows]);
+    drawAx([...fRows, ...sRows], [...fCols, ...sCols], cache);
     if (editing) placeEditor();
     drawRefs();
     $fzv.style.display = fc ? 'block' : 'none'; $fzv.style.left = fw - 1 + 'px'; $fzv.style.height = bh + 'px';
     $fzh.style.display = fr ? 'block' : 'none'; $fzh.style.top = fh - 1 + 'px'; $fzh.style.width = bw + 'px';
     $grid.dataset.rendered = String(count);
+  }
+
+  /** The copy of the visible rows and columns for assistive technology ($ax); the active cell always in it. Row and
+   *  column indexes count the header row and column; their text is the sheet's own (row 2, column B). */
+  function drawAx(rows, cols, cache) {
+    const withIt = (list, x) => (list.includes(x) ? list : [...list, x].sort((a, b) => a - b));
+    rows = withIt(rows, focus.r); cols = withIt(cols, focus.c);
+    const el = (role, attrs, text = '') => {
+      const e = document.createElement('div');
+      e.setAttribute('role', role);
+      for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+      e.textContent = text;
+      return e;
+    };
+    const head = el('row', { 'aria-rowindex': 1 });
+    head.append(el('columnheader', { 'aria-colindex': 1 }), ...cols.map((c) => el('columnheader', { 'aria-colindex': c + 2, 'aria-colindextext': colName(c) }, colName(c))));
+    const out = [head];
+    for (const r of rows) {
+      const row = el('row', { 'aria-rowindex': r + 2, 'aria-rowindextext': String(r + 1) });
+      row.append(el('rowheader', { 'aria-colindex': 1 }, String(r + 1)));
+      for (const c of cols) {
+        const v = cache.get(r * 1024 + c) || (r === focus.r && c === focus.c ? cell(r, c) : null);
+        const shown = v && v.d ? String(v.d) : '', at = colName(c) + (r + 1);
+        row.append(el('gridcell', { id: `ax-${r}-${c}`, 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': shown ? `${at}, ${shown}` : at }, shown));
+      }
+      out.push(row);
+    }
+    $ax.replaceChildren(...out);
+    $grid.setAttribute('aria-rowcount', size.rows + 1); $grid.setAttribute('aria-colcount', size.cols + 1);
+    $grid.setAttribute('aria-activedescendant', `ax-${focus.r}-${focus.c}`);
   }
 
   /** One of up to four regions of the grid (frozen rows and columns do not scroll): lines, cells and borders. */
