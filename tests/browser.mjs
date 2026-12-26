@@ -544,7 +544,11 @@ try {
     assert.equal(paths[0].look, paths[1].look, 'their first buttons look the same');
     assert.equal(await N.eval('document.querySelectorAll("section button.primary").length'), 0, 'no button stands out as the main one');
     // the order a keyboard reaches them in is unchanged: theme, this browser, new spreadsheet, your node, setup guide
-    // (from the top: the screen gives its heading the focus, and a blur would leave Tab going on from there)
+    // (from the top: the screen gives its heading the focus, and a blur would leave Tab going on from there; Shift+Tab
+    // from the theme menu leaves the page, so nothing comes before it)
+    await N.eval(`document.getElementById('theme-pick').focus(); true`);
+    await N.press('Tab', SHIFT);
+    assert.equal(await N.eval('document.activeElement === document.body'), true, 'the theme menu is the first stop');
     await N.eval(`document.getElementById('theme-pick').focus(); true`);
     const order = ['theme-pick'];
     assert.equal(await N.eval('document.activeElement.id'), 'theme-pick');
@@ -743,7 +747,7 @@ try {
     // an arrow key ends the row's entry: Enter then goes straight down
     await G.press('Tab'); await G.press('Tab'); await G.key('ArrowLeft'); await G.type('c'); await G.press('Enter');
     assert.equal(await cellAt(), 'C5', 'Tab, Tab, ArrowLeft, c, Enter: straight down from C4');
-    assert.deepEqual(await G.eval(`['A1', 'B1', 'A2', 'B2', 'C2', 'B3', 'C3', 'C4'].map((a) => document.getElementById('ax-' + (Number(a.slice(1)) - 1) + '-' + (a.charCodeAt(0) - 65))?.textContent ?? null)`),
+    assert.deepEqual(await G.eval(`['A1', 'B1', 'A2', 'B2', 'C2', 'B3', 'C3', 'C4'].map((a) => document.getElementById('ax-' + (Number(a.slice(1)) - 1) + '-' + (a.charCodeAt(0) - 65))?.getAttribute('aria-label').split(', ').slice(1).join(', ') ?? null)`),
       ['Rent', '1200', 'Groceries', '400', 'x', 'a', 'b', 'c'], 'every entry in its cell');
     console.log('browser test: ux Tab then Enter ok (Rent, Tab, 1200, Enter lands on A2; an entry started in B comes back to B; an arrow key in between goes straight down)');
 
@@ -781,6 +785,29 @@ try {
     assert.equal(await W.eval('!!document.getElementById("file-input")'), true, 'the drive stays');
     await W.eval(`window.fetch = window.__realFetch; localStorage.removeItem('evd.labs.passkey'); true`);
     console.log('browser test: ux Devices late redraw ok (a switch\'s redraw that ends after Back leaves the drive on screen)');
+
+    // ---- a form screen's first field is described by the text above it, which the focus skipped ----
+    const described = (d) => d.eval(`(() => { const a = document.activeElement, ids = (a.getAttribute('aria-describedby') || '').split(' ').filter(Boolean);
+      return [a.id, ids.map((i) => document.getElementById(i).textContent).join(' | ')]; })()`);
+    await F.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Back').click()`);
+    await F.waitFor('document.getElementById("btn-start-local")', 'welcome (described)');
+    await F.click('#btn-start-local'); await F.waitFor('document.getElementById("btn-create-local")', 'passphrase screen (described)');
+    const [pf, pd] = await described(F);
+    assert.equal(pf, 'pass'); assert.match(pd, /^Clearing this site's data in your browser deletes the drive/, 'the warning is read with the passphrase field');
+    await F.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent === 'Back').click()`);
+    await F.waitFor('document.getElementById("btn-connect-node")', 'welcome again (described)');
+    await F.click('#btn-connect-node'); await F.waitFor('document.getElementById("btn-recover")', 'node screen (described)');
+    await F.click('#btn-recover'); await F.waitFor('document.getElementById("rec-account")', 'Emergency Kit screen (described)');
+    const [kf, kd] = await described(F);
+    assert.equal(kf, 'node'); assert.match(kd, /^Type the account and the long key from your Emergency Kit/, 'the Emergency Kit screen\'s intro is read with its first field');
+    // a range of cells is marked selected in the copy; one cell alone is not
+    await G.key('ArrowRight', SHIFT);
+    assert.deepEqual(await G.eval(`[...document.querySelectorAll('#grid .axgrid [aria-selected=true]')].map((e) => e.getAttribute('aria-label').split(',')[0])`), ['C4', 'D4'], 'two cells selected');
+    await G.key('ArrowRight');
+    assert.equal(await G.eval(`document.querySelectorAll('#grid .axgrid [aria-selected]').length`), 0, 'one cell: none marked');
+    // the copy has its words in labels only, so find in page matches the drawn cells once and never the hidden copy
+    assert.equal(await G.eval(`document.querySelector('#grid .axgrid').textContent`), '', 'no text in the copy');
+    console.log('browser test: ux described and selected ok (a form\'s first field is described by the text above it; a selected range is marked in the grid copy; the copy has no text for find in page)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

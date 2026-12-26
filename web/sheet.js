@@ -167,9 +167,10 @@ export function openSheet(ctx) {
   // for assistive technology: the cells around the active cell again, as rows of cells under their column and row
   // headers (the cells above are drawn only where there is something to show, placed by position). Visually hidden. The
   // active cell is the grid's aria-activedescendant, named by its address and what it shows: "B2, 400", or "B2" when it
-  // is empty. See drawAx.
+  // is empty; a range of cells is marked selected. Its words are in labels only, so find in page matches the drawn cells
+  // and never this copy. See drawAx.
   const $ax = h('div', { class: 'axgrid' });
-  const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet', 'data-autofocus': true }, $vp, $spacer, $ax);
+  const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet', 'aria-multiselectable': 'true', 'data-autofocus': true }, $vp, $spacer, $ax);
   const $tabs = h('div', { id: 'tabs', class: 'tabsbar' });
   const $wait = h('p', { id: 'sheet-wait', class: 'muted' }, 'Waiting for this spreadsheet to sync...');
   const B = {};
@@ -398,38 +399,48 @@ export function openSheet(ctx) {
    *  again when the active cell enters another block, or the tab, the size, the hidden lines or a value changed (axGen,
    *  from renderAllNow). Row and column indexes count the header row and column; their text is the sheet's own. */
   const AX_ROWS = 10, AX_COLS = 5;
-  let axKey = '', axGen = 0;
+  let axKey = '', axGen = 0, axSel = '', axWin = [0, 0, -1, -1];
   function drawAx() {
     const br = Math.floor(focus.r / AX_ROWS), bc = Math.floor(focus.c / AX_COLS);
     const key = [tab, axGen, br, bc, size.rows, size.cols, hidR.size, hidC.size].join(':');
-    if (key !== axKey) { axKey = key; buildAx(br, bc); }
+    if (key !== axKey) { axKey = key; axSel = ''; buildAx(br, bc); }
     const want = `ax-${focus.r}-${focus.c}`;
     if ($grid.getAttribute('aria-activedescendant') !== want) $grid.setAttribute('aria-activedescendant', want);
+    // a range is marked selected (one cell alone is not: it would be said on every move)
+    const s = sel(), k = s.r0 === s.r1 && s.c0 === s.c1 ? '' : [s.r0, s.c0, s.r1, s.c1].join(':');
+    if (k === axSel) return;
+    axSel = k;
+    for (const e of $ax.querySelectorAll('[aria-selected]')) e.removeAttribute('aria-selected');
+    if (!k) return;
+    const [r0, c0, r1, c1] = axWin;
+    for (let r = Math.max(s.r0, r0); r <= Math.min(s.r1, r1); r++) {
+      for (let c = Math.max(s.c0, c0); c <= Math.min(s.c1, c1); c++) document.getElementById(`ax-${r}-${c}`)?.setAttribute('aria-selected', 'true');
+    }
   }
   function buildAx(br, bc) {
     const r0 = Math.max(0, (br - 1) * AX_ROWS), r1 = Math.min(size.rows, (br + 2) * AX_ROWS) - 1;
     const c0 = Math.max(0, (bc - 1) * AX_COLS), c1 = Math.min(size.cols, (bc + 2) * AX_COLS) - 1;
+    axWin = [r0, c0, r1, c1];
     const data = r1 >= r0 && c1 >= c0 ? JSON.parse(E().sheetView(id, tab, r0, r1 + 1, c0, c1 + 1)) : [];
     const rows = [], cols = [];
     for (let r = r0; r <= r1; r++) if (!hidR.has(r) || r === focus.r) rows.push(r);
     for (let c = c0; c <= c1; c++) if (!hidC.has(c) || c === focus.c) cols.push(c);
-    const el = (role, attrs, text = '') => {
+    const el = (role, attrs) => {
       const e = document.createElement('div');
       e.setAttribute('role', role);
       for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
-      e.textContent = text;
       return e;
     };
     const head = el('row', { 'aria-rowindex': 1 });
-    head.append(el('columnheader', { 'aria-colindex': 1 }), ...cols.map((c) => el('columnheader', { 'aria-colindex': c + 2, 'aria-colindextext': colName(c) }, colName(c))));
+    head.append(el('columnheader', { 'aria-colindex': 1 }), ...cols.map((c) => el('columnheader', { 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': colName(c) })));
     const out = [head];
     for (const r of rows) {
       const row = el('row', { 'aria-rowindex': r + 2, 'aria-rowindextext': String(r + 1) });
-      row.append(el('rowheader', { 'aria-colindex': 1 }, String(r + 1)));
+      row.append(el('rowheader', { 'aria-colindex': 1, 'aria-label': String(r + 1) }));
       for (const c of cols) {
         const v = (data[r - r0] || [])[c - c0];
         const shown = v && v.d ? String(v.d) : '', at = colName(c) + (r + 1);
-        row.append(el('gridcell', { id: `ax-${r}-${c}`, 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': shown ? `${at}, ${shown}` : at }, shown));
+        row.append(el('gridcell', { id: `ax-${r}-${c}`, 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': shown ? `${at}, ${shown}` : at }));
       }
       out.push(row);
     }

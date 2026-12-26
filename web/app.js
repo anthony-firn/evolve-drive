@@ -55,8 +55,8 @@ function show(...nodes) {
 // A screen drawn in place of another takes the focus the old one lost with it, so the keyboard goes on from the new
 // screen and a screen reader says where it is: the control with the same id when a screen is drawn again (a switch on
 // Devices), else what the screen marks data-autofocus (the grid of a spreadsheet), its first field to type in, or its
-// heading (on the drive screen: the crumb of the folder shown). Not when the focus is somewhere that was not replaced
-// (a dialog, the theme menu). The page moving the focus is not use for auto-lock.
+// heading (on the drive screen: the crumb of the folder shown). A field is described by the text above it. Not when the
+// focus is somewhere that was not replaced (a dialog, the theme menu). The page moving the focus is not use for auto-lock.
 const FIELD = 'input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]):not(:disabled), textarea:not(:disabled)';
 function arrive(same = '') {
   if (document.activeElement && document.activeElement !== document.body) return;
@@ -65,8 +65,16 @@ function arrive(same = '') {
     [...$app.querySelectorAll(FIELD)].find(seen), $app.querySelector('h2, h3, [aria-current="page"]')].find(seen);
   if (!to) return;
   if (to.matches('h2, h3')) to.tabIndex = -1;
+  if (to.matches(FIELD) && !to.hasAttribute('aria-describedby')) {
+    // the text between the screen's heading and the field, which the focus skipped (an intro, a warning), is read with it
+    const before = (e) => !!(e.compareDocumentPosition(to) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const top = [...$app.querySelectorAll('h2, h3')].filter(before).pop();
+    const above = [...$app.querySelectorAll('p')].filter((p) => before(p) && (!top || top.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING) && seen(p) && p.textContent.trim());
+    if (above.length) to.setAttribute('aria-describedby', above.map((p) => (p.id ||= `about-${++abouts}`)).join(' '));
+  }
   auth.withoutUse(() => to.focus());
 }
+let abouts = 0; // ids given to text that describes a field
 // B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed, and
 // so zeroed, when the screen changes, after TAP_HOLD_MS, after TAP_TRIES wrong passphrases, or when the tab is hidden; a
 // tap that completes in a tab already hidden is not kept at all (no visibilitychange would come to drop it).
