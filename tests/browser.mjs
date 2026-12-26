@@ -1275,6 +1275,9 @@ try {
     await K.waitFor('document.getElementById("btn-passkey-add")', 'the Passkeys section');
     assert.equal(await K.text('#passkey-none'), 'No passkey yet: this device opens with your passphrase alone.');
     assert.match(await K.text('#passkeys'), /opens only with your passphrase and a tap of your passkey/);
+    assert.match(await K.text('#passkeys'), /a passkey answers only to pages on localhost\./, 'the relying party named as the host');
+    assert.match(await K.text('#passkey-limits'), /made before you added it still open with your passphrase alone/);
+    assert.match(await K.text('#passkey-limits'), /this computer and that PIN or fingerprint open Drive/);
     assert.match(await K.text('#passkey-limits'), /does not protect a device that is already unlocked/);
     // the first passkey asks for the passphrase before any tap (its seal gets a new salt): a wrong one changes nothing
     await K.click('#btn-passkey-add');

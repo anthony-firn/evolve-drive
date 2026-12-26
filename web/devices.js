@@ -142,7 +142,7 @@ export async function signInSection(api) {
       const next = { ...s, tap: ev.target.checked };
       api.remember.apply(next).then(() => { s.tap = next.tap; api.say('Saved.'); }, (e) => { ev.target.checked = s.tap; api.say(String(e.message || e), true); });
     } }), ' Open with a tap instead of the passphrase'), h('br'),
-    h('span', { class: 'muted', id: 'remember-tap-note' }, 'Open tabs lock as chosen above. After that, in a new tab or after a restart, one tap of your passkey opens Drive, with no passphrase (not with "Ask for my passphrase every time"). What this keeps opens nothing without your passkey, so a copy of this browser\'s files cannot open your drive without it. Log out asks for both again.'))
+    h('span', { class: 'muted', id: 'remember-tap-note' }, 'Open tabs lock as chosen above. After that, in a new tab or after a restart, one tap of your passkey opens Drive, with no passphrase (not with "Ask for my passphrase every time"). What this keeps opens nothing without your passkey, so a copy of this browser\'s files cannot open your drive without it. But if your passkey is this computer\'s own, this computer and its PIN or fingerprint then open Drive. Log out asks for both again.'))
     : '';
   return h('div', { id: 'signin' },
     h('h3', {}, 'Signing in on this device'),

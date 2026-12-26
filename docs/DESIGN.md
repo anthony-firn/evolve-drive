@@ -308,17 +308,22 @@ of your passkey (a security key such as a YubiKey, or the passkey in your phone 
 computer's files, or learns your passphrase, cannot open your drive on it without the passkey. Your Emergency Kit
 still opens your drive on any device without a passkey, so a lost passkey never loses your files. **What it does not
 do:** it does not protect a device that is already unlocked, or a stay-signed-in sign-in kept without "Open with a
-tap"; it does not stop someone who has your Emergency Kit and your passphrase (authenticator codes stand there); it
-adds nothing on other devices (each device has its own passkeys); and it encrypts nothing your files were not already
-encrypted with.
+tap"; it does not protect copies of this device's keys made before the passkey was added (a backup, an older copy of
+the browser's files): they still open with your passphrase alone; with "Open with a tap" and a passkey that is this
+computer's own (Windows Hello, Touch ID, a phone's screen lock), this computer and its PIN or fingerprint open Drive,
+with no passphrase; removing a passkey does not take it out of older copies of this device's keys (see Limits); it does
+not stop someone who has your Emergency Kit and your passphrase (authenticator codes stand there); it adds nothing on
+other devices (each device has its own passkeys); and it encrypts nothing your files were not already encrypted
+with.
 
 *Where.* Only where Drive has its address to itself (as for staying signed in: `localhost`, drive.evolvetech.dev, a host
 in `hosts.json`, a page a node serves). Elsewhere the section says "For your safety, passkeys are only offered at
 drive.evolvetech.dev, which runs nothing but Drive." (or names none) and calls nothing. The relying party id is the
-page's own host, never a parent domain: with `evolvetech.dev` any page on any subdomain could ask for the same tap. A
-browser or passkey that cannot do the PRF extension is refused at enrolment ("This browser or passkey can't add a key to
-your unlock. Use authenticator codes, or a longer passphrase."; a browser-only drive: "Use a longer passphrase."),
-found at run time only: no user agent checks.
+page's own host, never a parent domain: with `evolvetech.dev` any page on any subdomain could ask for the same tap. It
+is the whole host, not the address: any page served on that host, on any port, can ask for the same tap, so the page
+says "pages on <host>", and the rule on where is about the host. A browser or passkey that cannot do the PRF extension
+is refused at enrolment ("This browser or passkey can't add a key to your unlock. Use authenticator codes, or a longer
+passphrase."; a browser-only drive: "Use a longer passphrase."), found at run time only: no user agent checks.
 
 *Keys.* A = Argon2id(passphrase, salt) as before; P, the passphrase share, = derive("evolve-drive v3 passphrase share",
 A); B, the passkey share, = 32 random bytes made with the first passkey. With a passkey the seal is `v: 3`: D =
@@ -347,11 +352,11 @@ and seals v3 under a new salt; the next ones add a slot and ask for no passphras
 seal: the stored seal must open with the keys in memory, and the page stores only if it is still the one it read. A v1
 device (plain Secret Key beside it) moves to v2 first (unlock once).
 
-*Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after
-Unlock." The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong
-passphrase keeps the tap's B in the tab, so the retry needs no second tap, but for 60 seconds and 3 wrong passphrases at
-most, and not once the tab is hidden: then B is freed (its memory zeroed) and the next try asks for a tap again. "No passkey answered" and "That passkey does
-not open this device" leave it locked.
+*Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after Unlock."
+The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong passphrase
+keeps the tap's B in the tab, so the retry needs no second tap, but for 60 seconds and 3 wrong passphrases at most, and
+not once the tab is hidden: then B is freed (its memory zeroed) and the next try asks for a tap again. "No passkey
+answered" and "That passkey does not open this device" leave it locked.
 
 *Removing one.* Removes its slot and rewrites the seal with the same B and sealed state (rotating B adds nothing: an old
 copy was already open to that passkey and the passphrase), then tells the passkey manager where the browser can
@@ -364,9 +369,9 @@ the idle limit and Until I close the browser). The kept record then holds P inst
 `...\n<time>\ntap`, `evd.remember` gets `tap: true`). P opens nothing without a tap, so the record outlives Lock, the
 idle limit and the browser closing: open tabs lock as chosen, and each new load (refresh, new tab, restart, after Lock)
 shows "Tap your passkey to open Drive." with **Open Drive** and **Use my passphrase**. The tab that locks writes the
-record again after the lock time and tells the other tabs. A disk copy or a hostile script gets P only: with this device's
-v3 seal nothing without the tap, and with any v2 copy of it nothing at all (see Keys). Log out deletes it, and asks for
-the passphrase and a tap again.
+record again after the lock time and tells the other tabs. A disk copy or a hostile script gets P only: with this
+device's v3 seal nothing without the tap, and with any v2 copy of it nothing at all (see Keys). Log out deletes it, and
+asks for the passphrase and a tap again.
 
 *Lost passkey.* The lock screen says "Lost your passkey? Use your Emergency Kit. Your files are safe; this device gets
 new keys." and opens the Kit sign-in with the account (and node) filled in. On a node: the Kit opens the keyring, this
@@ -379,9 +384,24 @@ signs).
 which page asked, hence the rule on where. Nothing anchors the seal: whoever can write this browser's storage, or puts
 back an old copy of it, can replace the v3 seal with an older v2 seal (from before the first passkey) or add a v1 state
 with its plain Secret Key, and the device then opens with the passphrase alone. Drive cannot detect that rollback: no
-counter or record outside the browser says which seal is current. The PRF output reaches the page's memory as bytes the page zeroes; it is
-never stored or logged. Platform authenticators synced to other devices (iCloud Keychain, Google Password Manager) carry
-the passkey with the account they sync with: the factor is then that account plus the device.
+counter or record outside the browser says which seal is current. The PRF output reaches the page's memory as bytes the
+page zeroes; it is never stored or logged. Platform authenticators synced to other devices (iCloud Keychain, Google
+Password Manager) carry the passkey with the account they sync with: the factor is then that account plus the device. A
+platform passkey on this same computer, with "Open with a tap", makes the second factor the computer itself plus its PIN
+or fingerprint: P is on its disk and the passkey answers there.
+
+The PRF output crosses classical key exchanges on its way to the page: CTAP's PIN/UV protocol encrypts it under ECDH on
+P-256 (USB, NFC, Bluetooth), and a phone's passkey also travels through the hybrid tunnel, whose handshake is classical
+too. Whoever records that traffic and later breaks P-256 (a quantum computer) learns the PRF output, and with a copy of
+the seal, B. That is why B is never enough alone: D also needs P, which needs the passphrase (with "Open with a tap" P
+is in the browser's files, so B and a copy of those files are enough). The project's rule of hybrid post-quantum key
+exchange cannot reach inside the authenticator's protocol, so a passkey adds a factor here, not post-quantum protection.
+
+B is not rotated when a passkey is removed (rotating it would need a tap of every remaining passkey). Whoever holds an
+older copy of this device's seal with the removed passkey's slot, and that passkey, gets B; with the passphrase of that
+copy they open it, and with the current passphrase this device's current seal too. Both hold the same keys, so a new B
+alone would not take those keys back: only new keys would, and key rotation is not built (see Limits, Lost devices). The
+Emergency Kit sign-in gives this device new device keys and a v2 seal; the drive key stays the same.
 
 ### Authenticator codes
 

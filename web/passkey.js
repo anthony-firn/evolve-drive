@@ -1,12 +1,19 @@
-// Passkeys (Labs, off by default: "evd.labs.passkey"). docs/DESIGN.md "Signing in".
+// Passkeys (Labs, off by default: "evd.labs.passkey"). docs/DESIGN.md "Signing in" (and its limits).
 //
 // With a passkey this device opens only with the passphrase and one tap: the device key comes from two shares, P from
 // the passphrase and B, 32 random bytes kept in the device seal (v3) sealed under a key from each passkey's WebAuthn PRF
 // output (the authenticator's HMAC-SHA-256 over a salt Drive chose). Drive uses no WebAuthn signature and checks no
-// attestation: only the PRF output, which an authenticator gives to this address alone (the relying party id is the
-// page's own host), and only after user verification. Passkeys are offered only where Drive has its address to itself:
-// elsewhere any script on the address could ask for the same output with one tap. Feature detection only, never the user
-// agent. Page text is only ever set with textContent. app.js does the storage and the engine calls.
+// attestation: only the PRF output, which an authenticator gives to this host alone (the relying party id is the page's
+// own host, so every page on that host, on any port, can ask for it), and only after user verification. Passkeys are
+// offered only where Drive has its address to itself: elsewhere any script on the address could ask for the same output
+// with one tap. Feature detection only, never the user agent. Page text is only ever set with textContent. app.js does
+// the storage and the engine calls.
+//
+// Limits (the page says the first three): copies of the seal made before the first passkey open with the passphrase
+// alone, and removing a passkey leaves it in older copies (B is not rotated); a platform passkey with "Open with a tap"
+// makes the factor this computer and its PIN or fingerprint; the PRF output crosses classical ECDH (CTAP's PIN/UV
+// protocol, the phone-passkey tunnel), so recorded traffic could give B to a future quantum computer, which is why B
+// never opens anything alone.
 
 export const LABS = 'evd.labs.passkey';
 export const labsOn = () => localStorage.getItem(LABS) === 'on';
@@ -16,8 +23,9 @@ export const setLabs = (on) => (on ? localStorage.setItem(LABS, 'on') : localSto
 export const supported = () => typeof PublicKeyCredential === 'function' && !!navigator.credentials
   && typeof navigator.credentials.create === 'function' && window.isSecureContext === true;
 
-export const WHAT = 'With a passkey (a security key, or the passkeys on your phone or computer), this device opens only with your passphrase and a tap of your passkey. Someone who copies this browser\'s files, or learns your passphrase, cannot open your drive here without it, and a fake page cannot use it: a passkey answers only at this address.';
-export const limits = (local) => `A passkey does not protect a device that is already unlocked, or one that stays signed in without "Open with a tap". Your Emergency Kit and your passphrase still open your drive without it, so a lost passkey never loses your files${local ? '' : ' (on a new device; authenticator codes can stop that)'}. Your other devices keep their own way in.`;
+/** What a passkey does here. `host`: the relying party, the whole host (any page on it can ask for the same tap). */
+export const what = (host) => `With a passkey (a security key, or the passkeys on your phone or computer), this device opens only with your passphrase and a tap of your passkey. Someone who copies this browser's files from then on, or learns your passphrase, cannot open your drive here without it, and a fake page elsewhere cannot use it: a passkey answers only to pages on ${host}.`;
+export const limits = (local) => `A passkey does not protect a device that is already unlocked, or one that stays signed in without "Open with a tap". Copies of this browser's files made before you added it still open with your passphrase alone, and removing a passkey does not take it out of such copies. If your passkey is this computer's own (opened with its PIN or fingerprint), "Open with a tap" lets this computer and that PIN or fingerprint open Drive. Your Emergency Kit and your passphrase still open your drive without it, so a lost passkey never loses your files${local ? '' : ' (on a new device; authenticator codes can stop that)'}. Your other devices keep their own way in.`;
 export const added = (local) => `Passkey added. This device now needs your passphrase and this passkey. Your Emergency Kit still opens your drive${local ? '' : ' on a new device'}.`;
 export const refused = (local) => `This browser or passkey can't add a key to your unlock. Use ${local ? 'a longer passphrase' : 'authenticator codes, or a longer passphrase'}.`;
 export const LOST = 'Lost your passkey? Use your Emergency Kit. Your files are safe; this device gets new keys.';
@@ -140,7 +148,7 @@ const when = (ms) => new Date(ms).toLocaleString(undefined, { year: 'numeric', m
  */
 export function section(api) {
   const { h } = api;
-  const wrap = (...kids) => h('div', { id: 'passkeys' }, h('h3', {}, 'Passkeys'), h('p', {}, WHAT), ...kids);
+  const wrap = (...kids) => h('div', { id: 'passkeys' }, h('h3', {}, 'Passkeys'), h('p', {}, what(location.hostname)), ...kids);
   const rows = api.slots.map((s, i) => h('tr', { class: 'pk', 'data-id': s.id },
     h('td', { class: 'pk-name' }, `Passkey ${i + 1}`, h('div', { class: 'muted' }, Number.isFinite(s.added) && s.added > 0 ? `Added ${when(s.added)}` : 'Added earlier')),
     h('td', { class: 'pk-actions' }, h('button', { class: 'pk-remove', onclick: () => api.remove(s.id) }, 'Remove'))));
