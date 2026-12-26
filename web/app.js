@@ -1587,6 +1587,10 @@ const NOTHING = 'Nothing was changed.';
 const WRONG_PASS = 'wrong passphrase or Secret Key'; // the core's error when a seal does not open (crates/core/src/keys.rs)
 const RACED = 'Another device changed the passphrase at the same time; your node holds that change, not this one. This device still unlocks with its current passphrase.';
 const LOST = 'Your node stopped answering while the change was being stored, so this app cannot tell whether it was. This device still unlocks with its current passphrase. When the node answers again, open Change passphrase again and type the same passphrases: it finishes the change if the node has it, or makes it.';
+// After the node took the new passphrase, when this device's own keys could not be sealed under it too
+const NOT_KEPT = 'Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.';
+const CHANGED_ELSEWHERE = 'Your node has the new passphrase, but this device\'s keys were changed in another tab at the same time, so this device still unlocks with its current passphrase. Reload this page, then open Change passphrase again and type the same passphrases to finish.';
+const STALE = 'this device\'s keys were changed in another tab: reload the page and try again'; // the core's error (crates/core/src/drive.rs)
 
 function changePassScreen() {
   clearInterval(pollTimer);
@@ -1615,8 +1619,14 @@ async function changePassphrase() {
   try {
     await resealUnder(newPass);
     dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret));
+  } catch (e) {
+    // another tab changed this device's keys: still changing them after the tries, or under a new device key (a first
+    // passkey, the last one removed, another passphrase change), which this tab's keys no longer open until a reload
+    const msg = String((e && e.message) || e);
+    if (e && (e.elsewhere || msg === STALE)) throw new Error(CHANGED_ELSEWHERE);
+    if (e && (e.notKept || e.name === 'QuotaExceededError')) throw new Error(NOT_KEPT);
+    throw new Error(`Your node has the new passphrase, but this device could not seal its keys under it (${msg}), so it still unlocks with its current passphrase. Open Change passphrase again to finish.`);
   }
-  catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
   say(already
     ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
     : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');

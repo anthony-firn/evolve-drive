@@ -2160,8 +2160,64 @@ try {
     await back(KR);
     assert.deepEqual(await slotIds(KR), [lostId]);
     for (const a of [a4, a5]) await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: a }, KR.session);
-    await B.close();
     console.log('browser test: passkey passphrase_change_two_tabs ok (a passkey removed in one tab while the other changed the passphrase stays removed, one added stays; the new passphrase opens both tabs)');
+    // ---- passphrase_change_errors: each failure says what happened: nothing changed, or what is left and what to do ----
+    const ELSEWHERE_SAID = 'Your node has the new passphrase, but this device\'s keys were changed in another tab at the same time, so this device still unlocks with its current passphrase. Reload this page, then open Change passphrase again and type the same passphrases to finish.';
+    const s5 = await B.eval('localStorage.getItem("evd.device")');
+    // a mistyped current passphrase, and a node that does not answer: nothing changes
+    await changeIn(B, 'not the passphrase', PKN);
+    await statusHas(B, 'Nothing was changed.', 'a mistyped current passphrase');
+    assert.equal(await B.text('#status'), 'That is not the current passphrase of your drive (the one that works with your Emergency Kit). Nothing was changed.');
+    await B.eval(`(() => { const real = window.__realFetch = window.fetch; window.fetch = (url, opts) => (/\\/keyring$/.test(String(url)) ? Promise.reject(new TypeError('Failed to fetch')) : real(url, opts)); return true; })()`);
+    await changeIn(B, PK, PKN);
+    await statusHas(B, 'Nothing was changed.', 'a node that does not answer');
+    assert.equal(await B.text('#status'), 'Could not reach your node. Nothing was changed.');
+    await B.eval('window.fetch = window.__realFetch; true');
+    assert.equal(await B.eval('localStorage.getItem("evd.device")'), s5, 'this device\'s keys unchanged');
+    const errs = [];
+    // the stored seal changes each time this tab reads it, as if other tabs kept changing it: it stops after its tries
+    await B.eval(`(() => {
+      const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { const r = await real(url, opts); if (/\\/keyring$/.test(String(url)) && opts && opts.method === 'PUT') window.__armed = true; return r; };
+      const get = window.__realGet = Storage.prototype.getItem, set = Storage.prototype.setItem;
+      window.__reads = 0;
+      Storage.prototype.getItem = function (k) {
+        const v = get.call(this, k);
+        if (this === localStorage && k === 'evd.device' && window.__armed && v) { window.__reads++; set.call(localStorage, k, JSON.stringify(JSON.parse(v), null, v.includes('\\n') ? 0 : 1)); }
+        return v;
+      };
+      return true; })()`);
+    await changeIn(B, PK, PKN);
+    await statusHas(B, 'Your node has the new passphrase', 'the stored seal kept changing');
+    errs.push(['kept changing', await B.text('#status')]);
+    assert.ok(await B.eval('window.__reads') >= 3, 'it read the stored seal again');
+    await release(B);
+    await B.eval(`localStorage.setItem('evd.device', ${JSON.stringify(s5)}); true`); // the same seal, written as before
+    // as the message says: a reload, then the same passphrases finish the change
+    await B.reload();
+    await tapScreen(B, 'the other tab reloaded');
+    await B.eval(`window.__replay = ${JSON.stringify(r1)}; true`);
+    await B.click('#btn-passkey-tap'); await unlocked(B, 'the other tab opens after the reload');
+    await changeIn(B, PK, PKN);
+    await statusHas(B, 'This device now unlocks with it too.', 'the same passphrases finish the change');
+    // the first tab's keys are those of the seal before (a new passphrase gives a new device key): its change reaches the
+    // node, then this device's keys are not sealed again over keys it no longer holds
+    await front(KR);
+    await changeIn(KR, PKN, PK);
+    await statusHas(KR, 'Your node has the new passphrase', 'the first tab: this device\'s keys changed in the other tab');
+    errs.push(['keys changed in the other tab', await KR.text('#status')]);
+    await KR.reload();
+    await tapScreen(KR, 'the first tab reloaded');
+    await KR.click('#btn-passkey-tap'); await unlocked(KR, 'the first tab opens after the reload');
+    await seen(KR);
+    await changeIn(KR, PKN, PK);
+    await statusHas(KR, 'This device now unlocks with it too.', 'the first tab: the same passphrases finish the change');
+    assert.deepEqual(errs, [['kept changing', ELSEWHERE_SAID], ['keys changed in the other tab', ELSEWHERE_SAID]], 'a change in another tab is said as such, with what to do');
+    assert.deepEqual(await engineSays(KR, `const r = await pk.tap(pk.slots(sealed), location.hostname); const t = m.Tap.open(sealed, r.id, r.prf); const out = [];
+      for (const pw of [${JSON.stringify(PK)}, ${JSON.stringify(PKN)}]) { try { m.Engine.unlockWithTap(sealed, pw, t).free(); out.push('opens'); } catch { out.push('refused'); } }
+      t.free(); return out;`), ['opens', 'refused'], 'back to the first passphrase');
+    console.log('browser test: passkey passphrase_change_errors ok (a mistyped current passphrase and a node that does not answer change nothing and say so; a seal changed in another tab, again and again or under a new device key, is said as such with what to do, and a reload then the same passphrases finish it)');
+    await B.close();
 
     await newFolder(KR, 'Before The Kit');
     await KR.click('#btn-lock'); await tapScreen(KR, 'locked, the passkey then lost');
