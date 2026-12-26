@@ -37,6 +37,10 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.primary:hover:not(:disabled) { filter: brightness(1.08); }
 code, .big { font-family: ui-monospace, monospace; }
 .big { font-size: 1.6rem; letter-spacing: 0.08em; padding: 0.4rem 0; }
+/* the welcome screen: two paths of equal weight side by side (one above the other on a narrow screen) */
+.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0.8rem; margin-top: 0.8rem; }
+.choice { border: 1px solid var(--line2); border-radius: var(--r); padding: 0 1rem 0.6rem; background: var(--panel); }
+.choice h2 { margin-top: 0.8rem; }
 .choicebtns { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .choicebtns button { margin: 0.3rem 0; }
 .kit { border: 1px dashed var(--line2); border-radius: var(--r); padding: 0.6rem 1rem; background: var(--panel); }

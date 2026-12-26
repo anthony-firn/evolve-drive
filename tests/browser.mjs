@@ -419,6 +419,30 @@ try {
     await typeIn(L, 'setup-code', ''); await L.press('Enter');
     await L.waitFor('document.getElementById("status").className === "error" && /code/.test(document.getElementById("status").textContent)', 'Enter on Move to a node submits it');
     console.log('browser test: ux Enter submits ok (lock screen, Change passphrase, passkey passphrase, Add a device and the new device, node screen, Emergency Kit, this-browser drive, Move to a node)');
+
+    // ---- the welcome screen asks first and gives both paths the same weight ----
+    const N = await newDevice('N');
+    await N.view(1000, 760);
+    await N.open(baseU + '/');
+    await N.waitFor('document.getElementById("btn-start-local")', 'welcome (two paths)');
+    const paths = await N.eval(`[...document.querySelectorAll('section .choice')].map((c) => {
+      const b = c.getBoundingClientRect(), btn = c.querySelector('.choicebtns button'), st = getComputedStyle(btn);
+      return { heading: c.querySelector('h2')?.textContent, first: btn.id, w: Math.round(b.width), top: Math.round(b.top), look: [st.backgroundColor, st.color, st.fontWeight, st.borderColor].join() };
+    })`);
+    assert.deepEqual(paths.map((p) => [p.heading, p.first]), [['New to Evolve Drive?', 'btn-start-local'], ['Already have a drive?', 'btn-connect-node']], 'two paths, each asked as a question');
+    assert.equal(paths[0].w, paths[1].w, 'the two paths are as wide as each other');
+    assert.equal(paths[0].top, paths[1].top, 'side by side on a wide screen');
+    assert.equal(paths[0].look, paths[1].look, 'their first buttons look the same');
+    assert.equal(await N.eval('document.querySelectorAll("section button.primary").length'), 0, 'no button stands out as the main one');
+    // the order a keyboard reaches them in is unchanged: theme, this browser, new spreadsheet, your node, setup guide
+    const order = [];
+    await N.eval('document.activeElement.blur(); true');
+    for (let i = 0; i < 5; i++) { await N.press('Tab'); order.push(await N.eval('document.activeElement.id || document.activeElement.textContent')); }
+    assert.deepEqual(order, ['theme-pick', 'btn-start-local', 'btn-new-sheet', 'btn-connect-node', 'setup guide']);
+    await N.view(420, 760);
+    const narrow = await N.eval(`[...document.querySelectorAll('section .choice')].map((c) => Math.round(c.getBoundingClientRect().top))`);
+    assert.ok(narrow[1] > narrow[0], 'one above the other on a narrow screen');
+    console.log('browser test: ux welcome ok (asks "New to Evolve Drive?" or "Already have a drive?", two paths of equal size and look, no main button, Tab order kept)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

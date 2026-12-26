@@ -554,16 +554,21 @@ function welcomeScreen() {
   landOnSheet = false; // a New spreadsheet started and abandoned must not follow the node path
   show(h('section', {},
     h('p', {}, 'Encrypted files and spreadsheets, synced between your own devices. Everything is encrypted in this page before it is stored; whoever stores it only ever sees ciphertext.'),
-    h('div', { class: 'choice' },
-      h('div', { class: 'choicebtns' },
-        h('button', { id: 'btn-start-local', class: 'primary', onclick: () => localScreen() }, 'Start in this browser (no setup)'),
-        h('button', { id: 'btn-new-sheet', onclick: () => localScreen({ sheet: true }) }, icon('sheet'), 'New spreadsheet')),
-      h('p', { class: 'muted' }, 'Try it now. Your drive lives only in this browser, encrypted. Other devices cannot join until you move it to a node. "New spreadsheet" does the same and opens a blank spreadsheet (Evolve Grid) straight away.')),
-    h('div', { class: 'choice' },
-      h('button', { id: 'btn-connect-node', onclick: nodeScreen }, 'Connect to your node'),
-      h('p', { class: 'muted' }, 'Run your own storage node (',
-        h('a', { href: 'https://github.com/anthony-firn/evolve-drive#run-your-own-node', target: '_blank', rel: 'noopener noreferrer' }, 'setup guide'),
-        '), then use it from all your devices.'))));
+    // two equal paths, asked as questions: a starting button that looks like the main one sends people who already
+    // have a drive into a new, separate one
+    h('div', { class: 'choices' },
+      h('div', { class: 'choice', id: 'choice-new' },
+        h('h2', {}, 'New to Evolve Drive?'),
+        h('div', { class: 'choicebtns' },
+          h('button', { id: 'btn-start-local', onclick: () => localScreen() }, 'Start in this browser (no setup)'),
+          h('button', { id: 'btn-new-sheet', onclick: () => localScreen({ sheet: true }) }, icon('sheet'), 'New spreadsheet')),
+        h('p', { class: 'muted' }, 'Try it now. This starts a new drive that lives only in this browser, encrypted. Other devices cannot join until you move it to a node. "New spreadsheet" does the same and opens a blank spreadsheet (Evolve Grid) straight away.')),
+      h('div', { class: 'choice', id: 'choice-have' },
+        h('h2', {}, 'Already have a drive?'),
+        h('div', { class: 'choicebtns' }, h('button', { id: 'btn-connect-node', onclick: nodeScreen }, 'Connect to your node')),
+        h('p', { class: 'muted' }, 'Sign in to it on this device. Or run your own storage node (',
+          h('a', { href: 'https://github.com/anthony-firn/evolve-drive#run-your-own-node', target: '_blank', rel: 'noopener noreferrer' }, 'setup guide'),
+          ') and start a drive there, to use it from all your devices.')))));
 }
 
 function localScreen({ sheet = false } = {}) {
