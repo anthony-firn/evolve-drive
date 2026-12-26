@@ -396,21 +396,24 @@ export function openSheet(ctx) {
 
   /** The copy for assistive technology ($ax): the active cell's block of AX_ROWS rows by AX_COLS columns and the block
    *  on each side of it, so a move inside it changes only the active descendant and scrolling changes nothing. Built
-   *  again when the active cell enters another block, or the tab, the size, the hidden lines or a value changed (axGen,
-   *  from renderAllNow). Row and column indexes count the header row and column; their text is the sheet's own. */
+   *  again when the active cell enters another block or a hidden line (left out otherwise), or the tab, the size, the
+   *  hidden lines or a value changed (axGen, from renderAllNow: values change only when the sheet is calculated again,
+   *  after a change, so RAND and NOW are not stale either). Row and column indexes count the header row and column;
+   *  their text is the sheet's own. */
   const AX_ROWS = 10, AX_COLS = 5;
   let axKey = '', axGen = 0, axSel = '', axWin = [0, 0, -1, -1];
   function drawAx() {
     const br = Math.floor(focus.r / AX_ROWS), bc = Math.floor(focus.c / AX_COLS);
-    const key = [tab, axGen, br, bc, size.rows, size.cols, hidR.size, hidC.size].join(':');
+    const key = [tab, axGen, br, bc, size.rows, size.cols, hidR.size, hidC.size, hidR.has(focus.r) && focus.r, hidC.has(focus.c) && focus.c].join(':');
     if (key !== axKey) { axKey = key; axSel = ''; buildAx(br, bc); }
     const want = `ax-${focus.r}-${focus.c}`;
     if ($grid.getAttribute('aria-activedescendant') !== want) $grid.setAttribute('aria-activedescendant', want);
-    // a range is marked selected (one cell alone is not: it would be said on every move)
+    // a range is marked selected, the other cells not selected (one cell alone is not marked: it would be said on every
+    // move); only the marks that change are set
     const s = sel(), k = s.r0 === s.r1 && s.c0 === s.c1 ? '' : [s.r0, s.c0, s.r1, s.c1].join(':');
     if (k === axSel) return;
     axSel = k;
-    for (const e of $ax.querySelectorAll('[aria-selected]')) e.removeAttribute('aria-selected');
+    for (const e of $ax.querySelectorAll('[aria-selected=true]')) e.setAttribute('aria-selected', 'false');
     if (!k) return;
     const [r0, c0, r1, c1] = axWin;
     for (let r = Math.max(s.r0, r0); r <= Math.min(s.r1, r1); r++) {
@@ -440,7 +443,7 @@ export function openSheet(ctx) {
       for (const c of cols) {
         const v = (data[r - r0] || [])[c - c0];
         const shown = v && v.d ? String(v.d) : '', at = colName(c) + (r + 1);
-        row.append(el('gridcell', { id: `ax-${r}-${c}`, 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': shown ? `${at}, ${shown}` : at }));
+        row.append(el('gridcell', { id: `ax-${r}-${c}`, 'aria-colindex': c + 2, 'aria-colindextext': colName(c), 'aria-label': shown ? `${at}, ${shown}` : at, 'aria-selected': 'false' }));
       }
       out.push(row);
     }

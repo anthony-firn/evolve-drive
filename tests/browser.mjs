@@ -820,10 +820,43 @@ try {
     await G.key('ArrowRight', SHIFT);
     assert.deepEqual(await G.eval(`[...document.querySelectorAll('#grid .axgrid [aria-selected=true]')].map((e) => e.getAttribute('aria-label').split(',')[0])`), ['C4', 'D4'], 'two cells selected');
     await G.key('ArrowRight');
-    assert.equal(await G.eval(`document.querySelectorAll('#grid .axgrid [aria-selected]').length`), 0, 'one cell: none marked');
+    assert.equal(await G.eval(`document.querySelectorAll('#grid .axgrid [aria-selected=true]').length`), 0, 'one cell: none marked');
+    assert.equal(await G.eval(`document.querySelectorAll('#grid .axgrid [role=gridcell]:not([aria-selected=false])').length`), 0, 'the others say they are not selected (the grid is multi-selectable)');
     // the copy has its words in labels only, so find in page matches the drawn cells once and never the hidden copy
     assert.equal(await G.eval(`document.querySelector('#grid .axgrid').textContent`), '', 'no text in the copy');
     console.log('browser test: ux described and selected ok (a form\'s first field is described by the text above it; a selected range is marked in the grid copy; the copy has no text for find in page)');
+
+    // ---- Select all ends on a hidden last row: the copy has that cell ----
+    await G.eval(`document.getElementById('grid').focus(); true`);
+    await G.key('End', CTRL);
+    assert.equal(await active(G), 'gridcell:Z1000', 'Ctrl+End: the last cell');
+    await G.click('#menu-view'); await pick(G, 'mi-hide-rows'); await G.waitFor('!document.querySelector(".menu")', 'menu closed (hide row)');
+    await G.eval(`document.getElementById('grid').focus(); true`);
+    assert.equal(await active(G), 'gridcell:Z999', 'row 1000 hidden: the cell above it');
+    await G.key('a', CTRL);
+    assert.equal(await active(G), 'gridcell:Z1000', 'Select all ends on the hidden row, and the copy has it');
+    await G.click('#menu-view'); await pick(G, 'mi-unhide-all-rows'); await G.waitFor('!document.querySelector(".menu")', 'menu closed (unhide rows)');
+    await G.eval(`document.getElementById('grid').focus(); true`);
+    console.log('browser test: ux grid copy hidden row ok (Select all onto a hidden last row names that cell)');
+
+    // ---- a formula with a new value at each calculation (RAND): the copy says what the screen shows. Values change
+    // only when the sheet is calculated again (a change), which also builds the copy again ----
+    const drawnAt = (r, c) => G.eval(`document.querySelector('#grid .cells [data-r="${r}"][data-c="${c}"]')?.textContent ?? ''`);
+    const copyAt = (r, c) => G.eval(`(document.getElementById('ax-${r}-${c}')?.getAttribute('aria-label') || '').split(', ').slice(1).join(', ')`);
+    await G.key('Home', CTRL); for (let i = 0; i < 7; i++) await G.key('ArrowDown');
+    await G.type('=RAND()'); await G.key('Enter');
+    const rand1 = await drawnAt(7, 0);
+    assert.ok(rand1 !== '', 'a random number in A8');
+    assert.equal(await copyAt(7, 0), rand1, 'the copy has it');
+    await G.key('ArrowUp'); await G.key('ArrowRight'); await G.key('ArrowLeft');
+    await G.eval(`document.getElementById('grid').scrollTop = 200; true`); await sleep(200);
+    await G.eval(`document.getElementById('grid').scrollTop = 0; true`); await sleep(200);
+    assert.equal(await drawnAt(7, 0), rand1, 'moving and scrolling do not calculate again');
+    await G.key('ArrowDown'); await G.key('ArrowDown'); await G.type('5'); await G.key('Enter');
+    const rand2 = await drawnAt(7, 0);
+    assert.notEqual(rand2, rand1, 'a change elsewhere: a new random number');
+    assert.equal(await copyAt(7, 0), rand2, 'and the copy has the new one');
+    console.log('browser test: ux grid copy and RAND ok (moving and scrolling keep the value; a change gives a new one, in the copy too)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
