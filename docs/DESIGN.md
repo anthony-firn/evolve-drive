@@ -210,8 +210,10 @@ opens: a version from before this one shows the lock screen and cannot unlock un
 signs in again with the Emergency Kit or another device). Moving Drive's storage to another address (the
 www.evolvetech.dev to drive.evolvetech.dev move) must carry `evd.device`, `evd.sealedState` and `evd.secretKey`
 together (whichever exist), with `evd.node`, `evd.mode` and `evd.localAccount`; it may carry `evd.remember`,
-`evd.labs.remember`, `evd.labs.changePassphrase`, `evd.labs.codes`, `evd.endSession`, `evd.endToken` and IndexedDB
-`evd-pending` (sealed unsent changes). It must never carry
+`evd.labs.remember`, `evd.labs.changePassphrase`, `evd.labs.codes`, `evd.labs.passkey`, `evd.endSession`, `evd.endToken`
+and IndexedDB `evd-pending` (sealed unsent changes). A device seal with passkeys (`v: 3`) opens only on the address whose
+host its passkeys were made for: carried to another address it asks for a passkey that cannot answer there, and the
+Emergency Kit signs the device in again (the move need not carry it). It must never carry
 IndexedDB `evd-session` or sessionStorage `evd.session` (a remembered sign-in); `evd.active` and `evd.lockedAt` need not
 move.
 
@@ -287,6 +289,80 @@ profile (Chrome writes sessionStorage to disk too): a copy of the profile opens 
 restore the last session keep session cookies, so "Until I close the browser" may not lock; the idle limit is the hard
 bound. Another app on a shared address can still delete or replace Drive's `evd.*` storage (locking it, or making it ask
 again). Log out tells the node only with authenticator codes (below).
+
+### Passkeys
+
+Labs, off by default ("passkey" on the Devices screen, kept in that browser as `evd.labs.passkey`). With it off nothing
+below is shown, asked or stored, and no WebAuthn call is made; a device that already has a passkey still asks for it at
+unlock (turning the switch off does not weaken it), and its Devices screen still lists it. Code: `web/passkey.js`,
+`crates/core/src/drive.rs` (`DeviceSeal`, `PasskeySlot`).
+
+**What a passkey does, in plain words.** With a passkey added, this device opens only with your passphrase **and** a tap
+of your passkey (a security key such as a YubiKey, or the passkey in your phone or computer). Someone who copies this
+computer's files, or learns your passphrase, cannot open your drive on it without the passkey. Your Emergency Kit
+still opens your drive on any device without a passkey, so a lost passkey never loses your files. **What it does not
+do:** it does not protect a device that is already unlocked, or a stay-signed-in sign-in kept without "Open with a
+tap"; it does not stop someone who has your Emergency Kit and your passphrase (authenticator codes stand there); it
+adds nothing on other devices (each device has its own passkeys); and it encrypts nothing your files were not already
+encrypted with.
+
+*Where.* Only where Drive has its address to itself (as for staying signed in: `localhost`, drive.evolvetech.dev, a host
+in `hosts.json`, a page a node serves). Elsewhere the section says "For your safety, passkeys are only offered at
+drive.evolvetech.dev, which runs nothing but Drive." (or names none) and calls nothing. The relying party id is the
+page's own host, never a parent domain: with `evolvetech.dev` any page on any subdomain could ask for the same tap. A
+browser or passkey that cannot do the PRF extension is refused at enrolment ("This browser or passkey can't add a key to
+your unlock. Use authenticator codes, or a longer passphrase."; a browser-only drive: "Use a longer passphrase."),
+found at run time only: no user agent checks.
+
+*Keys.* A = Argon2id(passphrase, salt) as before; P, the passphrase share, = derive("evolve-drive v2 device key", A),
+which is exactly v2's D; B, the passkey share, = 32 random bytes made with the first passkey. With a passkey the seal
+is `v: 3`: D = derive("evolve-drive v3 device key: passphrase and passkey", P || B), AAD
+`evolve-drive/v3/device-state\n<account>`, and the state holds B too. Each passkey adds a slot to the seal, `{id, rp_id,
+salt, wrapped, added}`: the credential id, its relying party id, a 32-byte PRF input, and B sealed (XChaCha20-Poly1305)
+under derive("evolve-drive v3 passkey slot", PRF output || credential id) with AAD
+`evolve-drive/v3/passkey-slot\n<account>\n<rp_id>\n<id>\n<salt>`. At most 16 slots. (The design had D =
+derive(A || B); P || B is the same idea, but lets a device resumed with v2's D add a passkey without asking for the
+passphrase, and keeps the tap record of P exactly what a v2 resume already held. `v: 3` makes an older version say
+"unknown device seal format" rather than "wrong passphrase".) A device without a passkey keeps its v2 seal byte for byte.
+
+*Adding one* (unlocked, Devices screen or a browser-only drive's Sign-in screen). `create()` with rp id = host, a random
+user id per passkey, algorithms -8, -7, -257, resident key discouraged, user verification required (hmac-secret gives
+other outputs without it), the device's passkeys excluded, attestation none, and the PRF input. Then always one `get()`
+with the same input (two taps at most): if `create()` gave a PRF output and the `get()` gives another, it is refused,
+and nothing is stored before both agree. The first passkey makes B and seals v3 under the same salt; the next ones add
+a slot. A stale tab cannot overwrite a newer seal: the stored seal must open with the keys in memory, and the page
+stores only if it is still the one it read. A v1 device (plain Secret Key beside it) moves to v2 first (unlock once).
+
+*Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after
+Unlock." The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong
+passphrase keeps the tap's B in the tab, so the retry needs no second tap. "No passkey answered" and "That passkey does
+not open this device" leave it locked.
+
+*Removing one.* Removes its slot and rewrites the seal with the same B and sealed state (rotating B adds nothing: an old
+copy was already open to that passkey and the passphrase), then tells the passkey manager where the browser can
+(`signalUnknownCredential`), else asks the person to delete it there. The last one: "This device will open with the
+passphrase alone. Remove this passkey?", then seals v2 again with the same salt; that needs P, so a drive resumed with
+D asks for the passphrase first.
+
+*Open with a tap* (with "stay signed in" and a passkey, where Drive has its address to itself; under Until I log out,
+the idle limit and Until I close the browser). The kept record then holds P instead of D (`tap: true`, AAD
+`...\n<time>\ntap`, `evd.remember` gets `tap: true`). P opens nothing without a tap, so the record outlives Lock, the
+idle limit and the browser closing: open tabs lock as chosen, and each new load (refresh, new tab, restart, after Lock)
+shows "Tap your passkey to open Drive." with **Open Drive** and **Use my passphrase**. The tab that locks writes the
+record again after the lock time and tells the other tabs. A disk copy or a hostile script gets P only, nothing without
+the tap. Log out deletes it, and asks for the passphrase and a tap again.
+
+*Lost passkey.* The lock screen says "Lost your passkey? Use your Emergency Kit. Your files are safe; this device gets
+new keys." and opens the Kit sign-in with the account (and node) filled in. On a node: the Kit opens the keyring, this
+device registers new keys and seals v2; the old entry stays in the device list to revoke. A browser-only drive: the
+keyring kept in this browser, sealed under the Kit, opens with the Secret Key and the Kit passphrase, the device seals
+v2 again, and the registration kept for "Move to a node" names the new device keys (the node takes only the device that
+signs).
+
+*Limits.* A script on Drive's own address can ask for the tap while the person is there; the passkey proves a tap, not
+which page asked, hence the rule on where. The PRF output reaches the page's memory as bytes the page zeroes; it is
+never stored or logged. Platform authenticators synced to other devices (iCloud Keychain, Google Password Manager) carry
+the passkey with the account they sync with: the factor is then that account plus the device.
 
 ### Authenticator codes
 
