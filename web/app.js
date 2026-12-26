@@ -7,13 +7,14 @@ import { LocalStore } from './localstore.js';
 import { devicesScreen, signInSection, deviceName } from './devices.js';
 import * as auth from './auth.js';
 import * as codes from './codes.js';
-import init, { Engine, Pairing, Upload, pairNameplate, recoveryTokenFor, totpKeyFor, totpSetup } from './pkg/evolve_drive_wasm.js';
+import * as passkey from './passkey.js';
+import init, { Engine, Pairing, Tap, Upload, pairNameplate, recoveryTokenFor, totpKeyFor, totpSetup } from './pkg/evolve_drive_wasm.js';
 
 const CHUNK = 256 * 1024;
 const MAX_SYNC_PAGES = 10000; // most update pages one sync reads (as MAX_SYNC_PAGES in crates/node/src/client.rs)
 // device: this device's keys, device seal v2. secret and state: what earlier versions kept (the device state v1 with the
 // Secret Key in plain text beside it); read only to move a device to v2, see openDevice.
-const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS, endSession: 'evd.endSession', labsCodes: codes.LABS, endToken: 'evd.endToken' };
+const LS = { node: 'evd.node', device: 'evd.device', secret: 'evd.secretKey', state: 'evd.sealedState', mode: 'evd.mode', local: 'evd.localAccount', labsPass: 'evd.labs.changePassphrase', labsRemember: auth.LABS, endSession: 'evd.endSession', labsCodes: codes.LABS, endToken: 'evd.endToken', labsPasskey: passkey.LABS };
 const $app = document.getElementById('app');
 const $status = document.getElementById('status');
 
@@ -46,7 +47,11 @@ function h(tag, attrs = {}, ...kids) {
 // or sync never replaces a screen opened meanwhile (Add a device, Devices...).
 let screen = 0;
 const sameScreen = () => { const s = screen; return () => s === screen; };
-function show(...nodes) { screen++; $app.replaceChildren(...nodes); }
+function show(...nodes) { screen++; dropTap(); $app.replaceChildren(...nodes); }
+// B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed
+// when the screen changes.
+let heldTap = null;
+function dropTap() { if (heldTap) { heldTap.free(); heldTap = null; } }
 let sayTimer = 0;
 function say(msg, isError = false) {
   $status.textContent = msg; $status.className = isError ? 'error' : '';
@@ -238,7 +243,14 @@ async function start() {
 }
 
 // ---- Remember (Labs: ticked on the Devices screen; see web/auth.js) ----
-const rememberMode = async () => auth.effective(auth.settings(), await auth.originKind());
+async function rememberMode() {
+  const e = auth.effective(auth.settings(), await auth.originKind());
+  e.tap = e.tap && passkey.labsOn() && hasPasskey(); // "Open with a tap" needs a passkey on this device
+  return e;
+}
+const hasPasskey = () => passkey.slots(localStorage.getItem(LS.device)).length > 0;
+// the Passkeys section: with the Labs switch on, and on a device that has one (so it can always be removed)
+const passkeysShown = () => passkey.labsOn() || hasPasskey();
 // A tab that missed a lock (frozen, discarded, kept for Back) locks when it is shown again.
 function recheck() { if (engine && auth.labsOn() && auth.lockedSince(openedAt)) guarded(() => lockNow(false, 'Locked in another tab.')); }
 document.addEventListener('visibilitychange', recheck);
@@ -253,6 +265,11 @@ async function resumeSaved() {
   try { account = JSON.parse(sealed).account; } catch { return false; }
   const e = await rememberMode();
   if (e.unknown) return false; // the address could not be checked: nothing is resumed, nothing deleted
+  if (e.tap) { // a tap record holds only P: Drive opens after a tap, without the passphrase
+    if (!(await auth.tapKept(account, e)) || !here()) return false;
+    tapScreen();
+    return true;
+  }
   const t0 = Date.now();
   const key = await auth.recall(account, e);
   if (!key) return false;
@@ -265,8 +282,8 @@ async function resumeSaved() {
   return true;
 }
 
-/** After the keys are open, with the passphrase or a remembered sign-in. */
-async function opened(withPassphrase, t = 0) {
+/** After the keys are open, with the passphrase or a remembered sign-in (`used`: by the person's action, such as a tap). */
+async function opened(withPassphrase, t = 0, used = withPassphrase) {
   const here = sameScreen();
   openedAt = t || Date.now();
   if (mode === 'local') local = await LocalStore.open(engine.accountId());
@@ -280,15 +297,19 @@ async function opened(withPassphrase, t = 0) {
       try { await keepSignIn(e); if (e.store === 'idb') auth.tell('unlocked'); }
       catch { say('This browser could not keep you signed in, so Drive will ask for your passphrase next time.', true); }
     }
-    auth.watchIdle(e.idleMs, idleLock, withPassphrase);
+    auth.watchIdle(e.idleMs, idleLock, used);
   }
   if (here()) await driveScreen(); // not over a screen opened meanwhile (a lock in another tab, a removal)
 }
 
-/** Keeps (or drops) the remembered sign-in for the current choice. D leaves the engine only as bytes, zeroed after. */
+/**
+ * Keeps (or drops) the remembered sign-in for the current choice: D, or for "Open with a tap" P (when this session knows
+ * it; otherwise nothing is kept, and the next load asks for the passphrase and a tap). They leave the engine only as
+ * bytes, zeroed after.
+ */
 async function keepSignIn(e) {
   if (e.unknown) return;
-  const key = engine.deviceKey();
+  const key = e.tap ? engine.passShare() : engine.deviceKey();
   try { await auth.remember(key, engine.accountId(), e); } finally { if (key) key.fill(0); }
 }
 
@@ -330,7 +351,10 @@ function dropKeys(seal) {
  * are told, before anything else; otherwise another tab did that already. Then the keys leave memory, and changes not
  * yet sent are kept (sealed by the engine before it is freed) for the next unlock.
  */
-async function lockNow(here, why = '') {
+async function lockNow(here, why = '', out = false) {
+  // "Open with a tap": the record holds only P, so it outlives the lock. The tab that locks keeps it again after the lock
+  // time and tells the other tabs, which then offer the tap (not for Log out).
+  const tap = here && !out && engine && auth.labsOn() && auth.settings().tap && passkey.labsOn() && hasPasskey() ? { account: engine.accountId(), share: engine.passShare() } : null;
   const gone = here ? auth.lockAll().catch(() => {}) : auth.forgetTab();
   let kept = null, lost = false;
   dropKeys(auth.labsOn() ? (e) => {
@@ -339,6 +363,16 @@ async function lockNow(here, why = '') {
   unlockScreen();
   say(why);
   await gone;
+  if (tap && tap.share) {
+    try {
+      const e = await rememberMode();
+      if (e.tap) {
+        await auth.remember(tap.share, tap.account, e);
+        auth.tell('unlocked'); // the other tabs look for it, and offer the tap
+        if (!engine && document.getElementById('btn-unlock') && !document.getElementById('pass').value) tapScreen();
+      }
+    } catch { /* asks for the passphrase next time */ } finally { tap.share.fill(0); }
+  }
   if (kept) await auth.keepPending(kept.account, kept.bytes).catch(() => { lost = true; });
   if (lost) say('Some changes had not been sent yet and could not be kept for the next unlock.', true);
 }
@@ -353,7 +387,7 @@ async function logOut() {
     localStorage.setItem(LS.endSession, engine ? engine.accountId() : 'next');
     told = engine ? await endSessionLeft() : await endWithToken();
   }
-  if (engine) await lockNow(true); else await auth.lockAll().catch(() => {});
+  if (engine) await lockNow(true, '', true); else await auth.lockAll().catch(() => {});
   await auth.wipe();
   say([auth.labsOn() ? 'Logged out. This browser no longer keeps you signed in.' : 'Logged out.',
     told === 'ended' ? 'Your node will ask this device for a code next time.' : told === 'kept' ? 'Your node will ask this device for a code after the next unlock.' : ''].join(' ').trim());
@@ -445,15 +479,24 @@ async function setRemember(on) {
 }
 /** A new choice in the Sign-in setting. */
 async function applySignIn(s) {
+  // "Open with a tap" keeps P, which a session resumed with D alone does not know: the passphrase is asked once
+  const share = s.tap && !auth.settings().tap ? engine.passShare() : null;
+  if (share) share.fill(0);
+  else if (s.tap && !auth.settings().tap) {
+    const pass = await passkey.askPassphrase(h, 'Open with a tap keeps a key made from your passphrase on this device (it opens nothing without your passkey), so Drive needs your passphrase once.');
+    if (pass == null) throw new Error('Nothing was changed.');
+    engine.learnPassShare(localStorage.getItem(LS.device), pass);
+  }
   auth.saveSettings(s);
   const e = await rememberMode();
   await keepSignIn(e);
   auth.watchIdle(e.idleMs, idleLock, true);
 }
-const rememberApi = () => ({ set: setRemember, apply: applySignIn });
+const rememberApi = () => ({ set: setRemember, apply: applySignIn, tap: () => passkey.labsOn() && hasPasskey() });
 function signInScreen() {
   clearInterval(pollTimer);
   return guarded(async () => show(h('section', {}, auth.labsOn() ? await signInSection({ h, say, remember: rememberApi() }) : '',
+    passkeysShown() ? await passkeySection() : '',
     codes.labsOn() ? h('div', { id: 'codes' }, h('h3', {}, 'Authenticator codes'), h('p', { id: 'codes-local' }, codes.BROWSER_ONLY)) : '',
     h('div', {}, h('button', { id: 'btn-signin-back', onclick: () => driveScreen() }, 'Back')))));
 }
@@ -582,17 +625,40 @@ function kitScreen() {
     h('button', { id: 'btn-kit-continue', onclick: () => { if (document.getElementById('kit-saved').checked) { URL.revokeObjectURL(url); const sheet = landOnSheet; landOnSheet = false; driveScreen({ newSheet: sheet }); } else say('Tick the box once you have saved the kit.', true); } }, 'Continue')));
 }
 
-function unlockScreen() {
+const lockedLine = () => h('p', {}, mode === 'local' ? 'Locked. Stored in this browser only.' : ['Locked. Node: ', h('code', {}, node)]);
+// On the lock screen of a device with a passkey: the way in without it.
+const lostLine = () => h('p', { class: 'muted', id: 'passkey-lost' }, passkey.LOST, ' ',
+  h('button', { id: 'btn-passkey-kit', class: 'link', onclick: () => (mode === 'local' ? localKitScreen() : recoverScreen({ lost: true })) }, 'Use my Emergency Kit'));
+/** `held`: a Tap already made on the screen before (its record could not be used), so the passphrase is enough now. */
+function unlockScreen(held = null) {
   const note = h('p', { class: 'muted', id: 'remember-unlock' });
   if (auth.labsOn()) rememberMode().then((e) => { note.textContent = auth.unlockNote(e); });
+  const tapToo = hasPasskey();
   show(h('section', {},
-    h('p', {}, mode === 'local' ? 'Locked. Stored in this browser only.' : ['Locked. Node: ', h('code', {}, node)]),
+    lockedLine(),
     h('label', { for: 'pass' }, 'Passphrase'),
     h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),
+    tapToo ? h('p', { class: 'muted', id: 'passkey-unlock' }, passkey.ASKS) : '',
     auth.labsOn() ? note : '',
     h('div', {}, h('button', { id: 'btn-unlock', onclick: () => guarded(async () => {
-      say('Unlocking...');
-      engine = openDevice(document.getElementById('pass').value);
+      const pass = document.getElementById('pass').value, sealed = localStorage.getItem(LS.device);
+      const v3 = passkey.slots(sealed).length > 0;
+      // a device state from an earlier version, with its plain Secret Key, comes first (openDevice); else a passkey's tap
+      if (!v3 || (localStorage.getItem(LS.state) && localStorage.getItem(LS.secret))) {
+        say('Unlocking...');
+        try { engine = openDevice(pass); } catch (err) { if (!v3) throw err; }
+      }
+      if (!engine) {
+        if (!heldTap) {
+          say('Tap your passkey...');
+          const t = await tapFor(sealed);
+          if (!document.getElementById('btn-unlock')) { t.free(); return; } // another screen opened meanwhile
+          heldTap = t;
+        }
+        say('Unlocking...');
+        engine = Engine.unlockWithTap(sealed, pass, heldTap); // a wrong passphrase keeps the tap for the next try
+        dropTap();
+      }
       say('');
       await opened(true);
     }) }, 'Unlock'),
@@ -602,14 +668,54 @@ function unlockScreen() {
         : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
       if (confirm(msg)) { forgetDevice().catch(() => {}); node = ''; welcomeScreen(); }
     } }, 'Remove this device'),
-    showLogOut() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : '')));
+    showLogOut() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : ''),
+    tapToo ? lostLine() : ''));
+  heldTap = held;
 }
 
-function recoverScreen() {
+/** One tap: B of the stored seal, as a Tap kept in the engine's memory. */
+async function tapFor(sealed) {
+  const r = await passkey.tap(passkey.slots(sealed), location.hostname, aborter.signal, mode === 'local');
+  try { return Tap.open(sealed, r.id, r.prf); }
+  catch { throw new Error('That passkey does not open this device. Use one you added on this device, or your Emergency Kit.'); }
+  finally { r.prf.fill(0); }
+}
+/** "Open with a tap instead of the passphrase": a tap record (P) is kept, so one tap opens Drive. */
+function tapScreen() {
   show(h('section', {},
-    h('h2', {}, 'Sign in with the Emergency Kit'),
+    lockedLine(),
+    h('p', { id: 'passkey-tap' }, passkey.TAP),
+    h('div', {}, h('button', { id: 'btn-passkey-tap', class: 'primary', onclick: () => guarded(tapOpen) }, 'Open Drive'),
+      h('button', { id: 'btn-passkey-pass', onclick: () => unlockScreen() }, 'Use my passphrase'),
+      showLogOut() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : ''),
+    lostLine()));
+}
+async function tapOpen() {
+  const sealed = localStorage.getItem(LS.device);
+  let account = '';
+  try { account = JSON.parse(sealed).account; } catch { /* no keys: the record is refused */ }
+  say('Tap your passkey...');
+  const t0 = Date.now();
+  const tap = await tapFor(sealed); // first, while the click still counts as the person's action
+  const p = await auth.recall(account, await rememberMode());
+  if (p) {
+    try { engine = Engine.resumeWithTap(sealed, p, tap); } catch { await auth.forget(); } finally { p.fill(0); }
+  }
+  if (!engine) { unlockScreen(tap); say('Type your passphrase to open Drive.'); return; } // the tap is kept for it
+  tap.free();
+  if (auth.lockedSince(t0)) { dropKeys(); unlockScreen(); return; } // a lock that landed meanwhile wins
+  say('');
+  await opened(false, t0, true); // the tap counts as use
+}
+
+function recoverScreen({ lost = false } = {}) {
+  let account = '';
+  if (lost) try { account = JSON.parse(localStorage.getItem(LS.device)).account; } catch { /* typed */ }
+  show(h('section', {},
+    h('h2', {}, lost ? 'Use your Emergency Kit' : 'Sign in with the Emergency Kit'),
+    lost ? h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the Secret Key from your Emergency Kit and the passphrase that goes with it.') : '',
     nodeField(),
-    h('label', { for: 'rec-account' }, 'Account'), h('input', { id: 'rec-account', type: 'text' }),
+    h('label', { for: 'rec-account' }, 'Account'), h('input', { id: 'rec-account', type: 'text', value: account }),
     h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text' }),
     h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
     h('div', {}, h('button', { id: 'btn-recover-go', onclick: () => guarded(async () => {
@@ -644,9 +750,93 @@ function recoverScreen() {
       saveDevice(pass);
       say('');
       await driveScreen();
+      if (lost) say('Signed in with your Emergency Kit. This device has new keys: under Devices, revoke its old entry.');
       if (held.code) { afterCode(held.code); registerOut(); }
-    }) }, 'Sign in'), h('button', { id: 'btn-recover-back', onclick: () => { kitHeld = null; nodeScreen(); } }, 'Back'))));
+    }) }, 'Sign in'), h('button', { id: 'btn-recover-back', onclick: () => { kitHeld = null; if (lost) unlockScreen(); else nodeScreen(); } }, 'Back'))));
 }
+
+/** A lost passkey on a browser-only drive: the Kit (Secret Key and passphrase) opens the keyring kept in this browser. */
+function localKitScreen() {
+  show(h('section', {},
+    h('h2', {}, 'Use your Emergency Kit'),
+    h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the Secret Key from your Emergency Kit and your passphrase.'),
+    h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+    h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password', autocomplete: 'current-password' }),
+    h('div', {}, h('button', { id: 'btn-recover-go', onclick: () => guarded(async () => {
+      const secret = document.getElementById('rec-secret').value, pass = document.getElementById('rec-pass').value;
+      let acc = localStorage.getItem(LS.local) || '';
+      if (!/^[0-9a-f]{64}$/.test(acc)) try { acc = JSON.parse(localStorage.getItem(LS.device)).account; } catch { /* below */ }
+      if (!/^[0-9a-f]{64}$/.test(acc)) throw new Error('This browser does not know which drive to open.');
+      say('Opening keyring...');
+      const store = await LocalStore.open(acc);
+      const reg = await store.registration();
+      if (!reg || !reg.sealed_keyring) throw new Error('This browser holds no keyring for this drive, so the Emergency Kit cannot open it here.');
+      const e = Engine.recover(acc, JSON.stringify(reg.sealed_keyring), pass, secret);
+      try { // the new device keys go in the registration "Move to a node" sends, which must name the device that signs
+        const dev = JSON.parse(e.recoveredDeviceJson());
+        await store.put('meta', 'registration', { ...reg, device_pub: dev.device_pub, cert: dev.cert });
+      } catch (err) { e.free(); throw err; }
+      engine = e;
+      local = store;
+      saveDevice(pass);
+      say('');
+      await opened(true);
+      say('Signed in with your Emergency Kit. This device has new keys.');
+    }) }, 'Sign in'), h('button', { id: 'btn-recover-back', onclick: () => unlockScreen() }, 'Back'))));
+}
+
+// ---- passkeys (Labs; web/passkey.js, docs/DESIGN.md "Signing in") ----
+// Writes a new seal only if the stored one is still the one it was made from (another tab may have changed it), reads it
+// back, and keeps the sign-in again (the device key changes with the first and the last passkey).
+async function storeSeal(next, from) {
+  if (localStorage.getItem(LS.device) !== from) throw new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.');
+  localStorage.setItem(LS.device, next);
+  if (localStorage.getItem(LS.device) !== next) throw new Error('The browser did not keep the new keys.');
+  if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
+}
+async function addPasskey() {
+  if (localStorage.getItem(LS.secret)) throw new Error('This device\'s keys are still being moved to the new format. Lock Drive and unlock it once, then add a passkey.');
+  const host = location.hostname;
+  say('Your browser asks for your passkey, maybe twice: once to make it, once to check it.');
+  const r = await passkey.enrol(host, passkey.slots(localStorage.getItem(LS.device)), mode === 'local');
+  const from = localStorage.getItem(LS.device); // read again after the taps
+  let next;
+  try { next = engine.addPasskeySlot(from, host, r.id, r.salt, r.prf, Date.now()); } finally { r.prf.fill(0); }
+  await storeSeal(next, from);
+  // the device state of an earlier version would open without the passkey once its Secret Key is typed: it goes now
+  localStorage.removeItem(LS.state);
+  return passkey.added(mode === 'local');
+}
+async function removePasskey(id) {
+  const from = localStorage.getItem(LS.device);
+  const list = passkey.slots(from);
+  const last = list.length === 1;
+  if (!confirm(last ? 'This device will open with the passphrase alone. Remove this passkey?' : 'Remove this passkey? It will no longer open Drive on this device.')) return;
+  const idBytes = Uint8Array.from(id.match(/../g) || [], (x) => parseInt(x, 16));
+  let next;
+  try { next = engine.removePasskeySlot(from, idBytes); }
+  catch (e) {
+    if (!e || e.message !== 'passphrase needed') throw e; // opened with D alone: P is not known yet
+    const pass = await passkey.askPassphrase(h, 'This device will open with the passphrase alone, so Drive checks it first.');
+    if (pass == null) return;
+    engine.learnPassShare(from, pass);
+    next = engine.removePasskeySlot(from, idBytes);
+  }
+  // with no passkey left, "Open with a tap" goes too (it would come back silently with a passkey added later)
+  if (last && auth.settings().tap) auth.saveSettings({ ...auth.settings(), tap: false });
+  await storeSeal(next, from);
+  const told = await passkey.forget(list.find((s) => s.id === id).rp_id, id);
+  return `Passkey removed. ${last ? 'This device opens with your passphrase alone.' : 'It no longer opens Drive on this device.'}${told ? '' : ' If your passkey manager still lists it, you can delete it there.'}`;
+}
+async function passkeySection() {
+  const { kind, listed } = await auth.origin();
+  // the screen is drawn again first (with the new list), then the outcome is said
+  const act = (fn) => guarded(async () => { let msg; try { msg = await fn(); } finally { if (engine) await redraw(); } if (msg) say(msg); });
+  return passkey.section({ h, kind, listed, local: mode === 'local', slots: passkey.slots(localStorage.getItem(LS.device)),
+    add: () => act(addPasskey), remove: (id) => act(() => removePasskey(id)) });
+}
+// after a passkey change: the screen it was made on, drawn again
+const redraw = () => (mode === 'local' ? signInScreen() : showDevices());
 
 // The Emergency Kit sign-in in progress: { at (node, account, token), sealed keyring, grant, code reply }. Back drops it.
 let kitHeld = null;
@@ -1132,7 +1322,7 @@ function render() {
     h('section', { class: 'foot' },
       mode === 'local'
         ? [h('button', { id: 'btn-move', onclick: moveScreen }, 'Move to a node'), h('span', { class: 'muted', id: 'local-note' }, 'Other devices can only join through a node.'),
-          auth.labsOn() || codes.labsOn() ? h('button', { id: 'btn-signin', onclick: signInScreen }, 'Sign-in') : '']
+          auth.labsOn() || codes.labsOn() || passkeysShown() ? h('button', { id: 'btn-signin', onclick: signInScreen }, 'Sign-in') : '']
         : [h('button', { id: 'btn-add-device', onclick: approveScreen }, 'Add a device'), h('button', { id: 'btn-devices', onclick: showDevices }, 'Devices'),
           labsPass() ? h('button', { id: 'btn-change-pass', onclick: changePassScreen }, 'Change passphrase') : ''],
       h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await syncRender(); say('Synced.'); }) }, 'Sync now'),
@@ -1186,7 +1376,8 @@ function showDevices() {
   closeSheet();
   pushRoute('#/'); // Back in the browser returns to where you were
   return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice,
-    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) }, remember: rememberApi(), codes: codesApi() }));
+    labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) }, remember: rememberApi(), codes: codesApi(),
+    passkey: { on: passkey.labsOn, set: passkey.setLabs, shown: passkeysShown, section: passkeySection } }));
 }
 
 // ---- change passphrase (Labs: shown only when ticked on the Devices screen; node mode only) ----
@@ -1225,7 +1416,7 @@ async function changePassphrase() {
   say('Changing the passphrase (this takes a moment)...');
   const already = await replaceKeyring(oldPass, newPass);
   try {
-    const sealed = engine.sealDevice(newPass);
+    const sealed = engine.sealDevice(newPass, localStorage.getItem(LS.device)); // keeps this device's passkeys
     localStorage.setItem(LS.device, sealed);
     if (localStorage.getItem(LS.device) !== sealed) throw new Error('not kept');
     dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret)); // only once the new seal reads back

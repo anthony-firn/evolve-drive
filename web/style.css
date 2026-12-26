@@ -340,3 +340,10 @@ button.link { background: none; border: none; padding: 0; color: inherit; text-d
 #codes-error:empty { display: none; }
 #codes { margin-top: 1.5em; }
 #codes select { margin: .3em 0 .8em; }
+
+/* passkeys (Labs; web/passkey.js) */
+#passkeys { margin-top: 1.5em; }
+#passkey-list { width: 100%; border-collapse: collapse; margin: .3em 0 .6em; }
+#passkey-list td { padding: .35em 0; vertical-align: top; }
+#passkey-list .pk-actions { text-align: right; }
+#remember-tap-row { margin: .6em 0; }

@@ -7,6 +7,10 @@
 // of the same address can still use W, which is why "Until I log out" and "Until I close the browser" are offered only
 // where Drive has its address to itself. Nothing secret is written in the clear, sent on the channel, or logged; D
 // reaches the page only as bytes, which the caller zeroes.
+//
+// With a passkey (web/passkey.js) and "Open with a tap instead of the passphrase", the record holds only the passphrase
+// share P instead of D (a "tap record"): P opens nothing without a tap, so the record outlives a lock, the idle limit and
+// the browser closing, and each new load opens with a tap and no passphrase.
 
 export const LABS = 'evd.labs.remember';
 const SETTINGS = 'evd.remember', ACTIVE = 'evd.active', LOCKED = 'evd.lockedAt', TAB = 'evd.session', DB = 'evd-session', PENDING = 'evd-pending';
@@ -18,13 +22,14 @@ const MODES = ['auto', 'never', 'idle', 'close', 'ask'];
 
 export const labsOn = () => localStorage.getItem(LABS) === 'on';
 
-/** This device's choice, `{ mode, idle }` (idle in minutes). Kept per browser, never synced. */
+/** This device's choice, `{ mode, idle, tap }` (idle in minutes; tap: open with a passkey tap). Kept per browser, never synced. */
 export function settings() {
   let s = null;
   try { s = JSON.parse(localStorage.getItem(SETTINGS)); } catch { /* unreadable: the default */ }
-  return { mode: s && MODES.includes(s.mode) ? s.mode : 'auto', idle: s && IDLE_MINUTES.includes(s.idle) ? s.idle : 10 };
+  return { mode: s && MODES.includes(s.mode) ? s.mode : 'auto', idle: s && IDLE_MINUTES.includes(s.idle) ? s.idle : 10, tap: !!s && s.tap === true };
 }
-export const saveSettings = ({ mode, idle }) => localStorage.setItem(SETTINGS, JSON.stringify({ mode, idle }));
+// "tap" is written only when chosen, so without passkeys the setting reads as before
+export const saveSettings = ({ mode, idle, tap }) => localStorage.setItem(SETTINGS, JSON.stringify(tap ? { mode, idle, tap } : { mode, idle }));
 
 // ---- where Drive runs decides what it may remember ----
 // Built in: the address published for Drive alone. Self-hosters list theirs in hosts.json next to the page.
@@ -76,7 +81,9 @@ export function effective(s, kind) {
   if (shared && (mode === 'never' || mode === 'close')) mode = 'tab';
   const limit = s.idle * 60000, test = Number(localStorage.getItem('evd.idleMsTest')); // tests may shorten it, never lengthen
   const idleMs = mode === 'idle' ? (test > 0 && test < limit ? test : limit) : 0;
-  return { mode, store: mode === 'ask' ? null : shared ? 'tab' : 'idb', idleMs, minutes: s.idle, unknown: kind === 'unknown' };
+  const store = mode === 'ask' ? null : shared ? 'tab' : 'idb';
+  // tap: the caller also needs a passkey on this device (app.js rememberMode)
+  return { mode, store, idleMs, minutes: s.idle, unknown: kind === 'unknown', tap: !!s.tap && store === 'idb' };
 }
 
 const minutes = (n) => `${n} minute${n === 1 ? '' : 's'}`;
@@ -94,6 +101,7 @@ export function describe(e) {
 /** What happens after unlocking, for the lock screen ('' for "ask", today's behaviour). */
 export function unlockNote(e) {
   if (e.unknown) return UNKNOWN;
+  if (e.tap) return 'Once unlocked, a new tab, a restart or reopening after Lock takes a tap of your passkey, without the passphrase.';
   if (e.mode === 'never') return 'Once unlocked, this device stays signed in until you lock Drive or log out.';
   if (e.mode === 'close') return 'Once unlocked, you stay signed in until you close the browser.';
   if (e.mode === 'idle') return `Once unlocked, Drive locks after ${minutes(e.minutes)} without use.`;
@@ -123,7 +131,7 @@ async function withStore(name, store, write, fn) {
 const kv = (write, fn) => withStore(DB, 'kv', write, fn);
 
 const enc = new TextEncoder();
-const aad = (account, mode, marker, t) => enc.encode(`evd-session/v1\n${account}\n${mode}\n${marker}\n${t}`);
+const aad = (account, mode, marker, t, tap) => enc.encode(`evd-session/v1\n${account}\n${mode}\n${marker}\n${t}${tap ? '\ntap' : ''}`);
 const b64 = (u8) => btoa(String.fromCharCode(...u8));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -139,45 +147,60 @@ async function wrapper() {
   return kv(true, async (st) => { const cur = await req(st.get('W')); if (isW(cur)) return cur; await req(st.put(w, 'W')); return w; });
 }
 
-/** Keeps D (bytes) for `account` as `e` says, replacing any older record. The caller zeroes `key` afterwards. */
+/**
+ * Keeps D (bytes) for `account` as `e` says, replacing any older record; with `e.tap`, P instead (a tap record). The
+ * caller zeroes `key` afterwards.
+ */
 export async function remember(key, account, e) {
   if (e.unknown) return; // not knowing where Drive runs, keep nothing and delete nothing
   await forget();
   if (!e.store || !key) return;
   const w = await wrapper();
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const marker = e.mode === 'close' ? hex(crypto.getRandomValues(new Uint8Array(16))) : '';
+  const tap = !!e.tap;
+  const marker = e.mode === 'close' && !tap ? hex(crypto.getRandomValues(new Uint8Array(16))) : '';
   const t = Math.max(Date.now(), lockedAt() + 1);
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad(account, e.mode, marker, t) }, w, key));
-  const rec = { v: 1, account, mode: e.mode, marker, t, iv: b64(iv), ct: b64(ct) };
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad(account, e.mode, marker, t, tap) }, w, key));
+  const rec = { v: 1, account, mode: e.mode, marker, t, iv: b64(iv), ct: b64(ct), ...(tap ? { tap } : {}) };
   if (marker) setCookie(marker);
   if (e.store === 'tab') sessionStorage.setItem(TAB, JSON.stringify(rec));
   else await kv(true, (st) => req(st.put(rec, 'rec')));
 }
 
-/**
- * D for `account` from a kept record (bytes the caller zeroes after use), or null. A record is refused, and deleted, if
- * it was made before the last lock, the idle time is past, the close marker is missing or different, or the mode or
- * account changed. With the address unknown nothing is read or deleted.
- */
-export async function recall(account, e) {
-  if (e.unknown) return null;
+/** The kept record for `account` if `e` may use it, else null (and it is deleted). See `recall`. */
+async function valid(account, e) {
   let rec = null;
   if (e.store === 'tab') { try { rec = JSON.parse(sessionStorage.getItem(TAB)); } catch { /* refused */ } }
   else if (e.store && await exists(DB)) rec = await kv(false, (st) => req(st.get('rec')));
+  const tap = !!e.tap; // a tap record holds only P, so the idle limit and the browser closing do not end it
   const ok = rec && rec.v === 1 && rec.account === account && rec.mode === e.mode && typeof rec.iv === 'string' && typeof rec.ct === 'string'
+    && (rec.tap === true) === tap
     && Number.isSafeInteger(rec.t) && rec.t > lockedAt() && rec.t <= Date.now() + SLACK
-    && (e.mode !== 'close' || (!!rec.marker && cookie() === rec.marker))
-    && !(e.idleMs && idlePast(e.idleMs));
-  if (ok) {
-    try {
-      const w = (await exists(DB)) ? await kv(false, (st) => req(st.get('W'))) : null; // logged out elsewhere: no W
-      if (isW(w)) return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv), additionalData: aad(account, e.mode, rec.marker || '', rec.t) }, w, unb64(rec.ct)));
-    } catch { /* refused below */ }
-  }
+    && (tap || e.mode !== 'close' || (!!rec.marker && cookie() === rec.marker))
+    && (tap || !(e.idleMs && idlePast(e.idleMs)));
+  if (ok) return rec;
   await forget();
   return null;
 }
+/**
+ * D for `account` from a kept record (bytes the caller zeroes after use), or null; with `e.tap` P from a tap record. A
+ * record is refused, and deleted, if it was made before the last lock, the idle time is past, the close marker is
+ * missing or different (neither for a tap record), the mode or account changed, or it is not of the kind `e` asks for.
+ * With the address unknown nothing is read or deleted.
+ */
+export async function recall(account, e) {
+  if (e.unknown) return null;
+  const rec = await valid(account, e);
+  if (!rec) return null;
+  try {
+    const w = (await exists(DB)) ? await kv(false, (st) => req(st.get('W'))) : null; // logged out elsewhere: no W
+    if (isW(w)) return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv), additionalData: aad(account, e.mode, rec.marker || '', rec.t, rec.tap) }, w, unb64(rec.ct)));
+  } catch { /* refused below */ }
+  await forget();
+  return null;
+}
+/** Whether a tap record `recall` would take is kept (read without opening it): the page then offers "Open Drive". */
+export const tapKept = async (account, e) => !e.unknown && !!e.tap && !!(await valid(account, e));
 
 // The time of the last lock in any tab. Unreadable, or ahead of now (the clock was set back, or another app wrote it),
 // counts as a lock now and is stored so: records made before are refused, and new ones work again.

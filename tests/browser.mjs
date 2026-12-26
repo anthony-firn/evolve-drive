@@ -147,7 +147,7 @@ async function newDevice(name, browserContextId) {
 }
 
 let failed = null;
-const ONLY_DONE = Symbol('ONLY'); // ONLY=remember runs the Remember tests alone, ONLY=codes the authenticator code tests
+const ONLY_DONE = Symbol('ONLY'); // ONLY=remember runs the Remember tests alone, ONLY=codes the authenticator code tests, ONLY=passkey the passkey tests
 try {
   const A = await newDevice('A');
   const B = await newDevice('B');
@@ -183,28 +183,29 @@ try {
     return d;
   };
 
+  // Static copies of the page with no node behind them, on 127.0.0.1 (not "localhost"): as published on www.evolvetech.dev
+  // (hosts.json names drive.evolvetech.dev), one whose hosts.json lists this host, and one whose checks fail (503).
+  const staticCopy = async (hostsBody, status = 200) => {
+    const srv = createServer((req, res) => {
+      const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '/index.html');
+      if (path === '/hosts.json' || (path === '/v1/health' && status !== 200)) {
+        res.writeHead(path === '/hosts.json' ? status : 503, { 'content-type': 'application/json', 'content-security-policy': prodCsp });
+        res.end(status === 200 ? hostsBody : 'down'); return;
+      }
+      const file = resolve(webRoot, '.' + path);
+      if (!file.startsWith(webRoot + '/') || !existsSync(file)) { res.writeHead(404, { 'content-security-policy': prodCsp }); res.end('not found'); return; }
+      res.writeHead(200, { 'content-type': types[file.split('.').pop()] || 'application/octet-stream', 'content-security-policy': prodCsp });
+      res.end(readFileSync(file));
+    });
+    await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
+    process.on('exit', () => srv.close());
+    return `http://127.0.0.1:${srv.address().port}`;
+  };
+
   // ================= Remember: staying signed in (Labs "evd.labs.remember"), and the Secret Key out of plain storage =================
   // Its own node and browser profiles, so it runs first and alone with ONLY=remember. Names follow docs/DESIGN.md section 8 (a).
-  if (process.env.ONLY !== 'codes') {
+  if (process.env.ONLY !== 'codes' && process.env.ONLY !== 'passkey') {
     const baseR = await startNode('node-remember', ['--app', join(root, 'web')]); // serves the page: a dedicated address
-    // Static copies of the page with no node behind them, on 127.0.0.1 (not "localhost"): as published on www.evolvetech.dev
-    // (hosts.json names drive.evolvetech.dev), one whose hosts.json lists this host, and one whose checks fail (503).
-    const staticCopy = async (hostsBody, status = 200) => {
-      const srv = createServer((req, res) => {
-        const path = new URL(req.url, 'http://x').pathname.replace(/\/$/, '/index.html');
-        if (path === '/hosts.json' || (path === '/v1/health' && status !== 200)) {
-          res.writeHead(path === '/hosts.json' ? status : 503, { 'content-type': 'application/json', 'content-security-policy': prodCsp });
-          res.end(status === 200 ? hostsBody : 'down'); return;
-        }
-        const file = resolve(webRoot, '.' + path);
-        if (!file.startsWith(webRoot + '/') || !existsSync(file)) { res.writeHead(404, { 'content-security-policy': prodCsp }); res.end('not found'); return; }
-        res.writeHead(200, { 'content-type': types[file.split('.').pop()] || 'application/octet-stream', 'content-security-policy': prodCsp });
-        res.end(readFileSync(file));
-      });
-      await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
-      process.on('exit', () => srv.close());
-      return `http://127.0.0.1:${srv.address().port}`;
-    };
     const www = await staticCopy('["drive.evolvetech.dev"]');
     const listedCopy = await staticCopy('["127.0.0.1"]');
     const downCopy = await staticCopy('', 503);
@@ -751,7 +752,7 @@ try {
 
   // ================= Authenticator codes (Labs "evd.labs.codes", node --totp): docs/DESIGN.md "Signing in", 8 (b) =================
   // Its own nodes and profiles; ONLY=codes runs it alone. Codes are computed here from the secret the page shows (RFC 6238).
-  {
+  if (process.env.ONLY !== 'passkey') {
     const baseC = await startNode('node-codes', ['--app', join(root, 'web'), '--totp']);
     const baseN = await startNode('node-nocodes', ['--app', join(root, 'web')]);
     const PC = 'codes passphrase one';
@@ -1007,7 +1008,8 @@ try {
     assert.ok(!existsSync(qMark) && (await Q.eval('localStorage.getItem("evd.endSession")')) === null, 'sent at unlock, then forgotten');
     await answer(Q, await codeFor(newPhone));
     await Q.waitFor(isUnlockedC, 'Q in again');
-    await Q.waitFor(`(JSON.parse(localStorage.getItem("evd.endToken")) || {}).token !== ${JSON.stringify(qToken.token)}`, 'a new logout token after the code');
+    // a new token, not merely the old one gone (the signed Log out at unlock removes it; Lock aborts a PUT still in flight)
+    await Q.waitFor(`((t) => !!t && t !== ${JSON.stringify(qToken.token)})((JSON.parse(localStorage.getItem("evd.endToken")) || {}).token)`, 'a new logout token after the code');
     await Q.click('#btn-lock');
     await Q.waitFor('document.getElementById("btn-logout-locked")', 'the lock screen offers Log out');
     assert.ok(existsSync(qMark));
@@ -1131,6 +1133,460 @@ try {
     console.log('browser test: codes ok (no code secret in page, storage or console after use; no CSP or Trusted Types errors)');
   }
   if (process.env.ONLY === 'codes') throw ONLY_DONE;
+
+  // ================= Passkeys (Labs "evd.labs.passkey"): docs/DESIGN.md "Signing in", 8 (c) =================
+  // Its own node and profiles; ONLY=passkey runs it alone. Chrome's virtual authenticators (CDP WebAuthn: CTAP 2.1 with
+  // user verification and PRF) stand in for security keys, on localhost: an IP address cannot be a relying party id.
+  {
+    const baseK = await startNode('node-passkey', ['--app', join(root, 'web')]);
+    const lh = baseK.replace('127.0.0.1', 'localhost');
+    const PK = 'passkey passphrase one', PKL = 'passkey local passphrase', PKS = 'passkey shared passphrase';
+    const statusHas = (d, text, what) => d.waitFor(`document.getElementById("status").textContent.includes(${JSON.stringify(text)})`, what);
+    const quiet = (d) => d.eval('document.getElementById("status").textContent = ""; true');
+    const isUnlocked = 'document.getElementById("file-input") && !document.getElementById("btn-unlock")';
+    const unlocked = (d, what) => d.waitFor(isUnlocked, what);
+    const locked = (d, what) => d.waitFor('document.getElementById("btn-unlock")', what);
+    const tapScreen = (d, what) => d.waitFor('document.getElementById("btn-passkey-tap")', what);
+    const held = async (d) => ({
+      ...(await d.eval(`(async () => ({ local: Object.keys(localStorage).sort(), session: Object.keys(sessionStorage).sort(), dbs: (await indexedDB.databases()).map((x) => x.name).sort() }))()`)),
+      cookies: (await cdp.send('Storage.getCookies', { browserContextId: d.ctx })).cookies.map((c) => c.name).sort(),
+    });
+    const sealOf = async (d) => JSON.parse(await d.eval('localStorage.getItem("evd.device")'));
+    // The kept record, or null. Never makes the database: an open that would create it (it is gone, or a Log out is still
+    // deleting it) is aborted.
+    const record = (d) => d.eval(`(async () => {
+      const db = await new Promise((ok) => { const r = indexedDB.open('evd-session'); r.onupgradeneeded = () => r.transaction.abort(); r.onsuccess = () => ok(r.result); r.onerror = () => ok(null); });
+      if (!db) return null;
+      try {
+        if (!db.objectStoreNames.contains('kv')) return null;
+        return await new Promise((ok) => { const r = db.transaction('kv').objectStore('kv').get('rec'); r.onsuccess = () => ok(r.result ?? null); });
+      } finally { db.close(); } })()`);
+    const wa = (d) => d.eval('({ ...window.__wa })'); // WebAuthn ceremonies (taps) since this page loaded
+    const prfSeen = new Set(); // every PRF output the pages received, to check none is kept anywhere
+    const seen = async (d) => { for (const x of await d.eval('window.__prf')) prfSeen.add(x); };
+    // In every page: counts create() and get(), keeps the PRF outputs seen, and lets a test change what the page receives:
+    // at create only "enabled" (__atCreate = 'strip'; Chrome's virtual authenticator gives the output at create) or
+    // another output ('fake'); a get() no passkey answers (__getFails); a PRF output from the passkey that is not the
+    // enrolled one (__atGet = 'fake'); the answer of a passkey in another tab (__replay).
+    const HOOK = `{
+      const C = navigator.credentials, oc = C.create.bind(C), og = C.get.bind(C);
+      window.__wa = { create: 0, get: 0 }; window.__prf = [];
+      C.create = (o) => { window.__wa.create++; return oc(o); };
+      const un = (x) => Uint8Array.from(x.match(/../g), (b) => parseInt(b, 16)).buffer;
+      C.get = (o) => {
+        window.__wa.get++;
+        if (window.__getFails) return Promise.reject(new DOMException('no passkey', 'NotAllowedError'));
+        const r = window.__replay; // what the same passkey answers in another tab (see the second tab below)
+        if (r) return Promise.resolve({ rawId: un(r.id), getClientExtensionResults: () => ({ prf: { results: { first: un(r.prf) } } }) });
+        return og(o);
+      };
+      const ge = PublicKeyCredential.prototype.getClientExtensionResults;
+      const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
+      PublicKeyCredential.prototype.getClientExtensionResults = function () {
+        const r = ge.call(this), att = this.response instanceof AuthenticatorAttestationResponse;
+        if (!r.prf) return r;
+        if (r.prf.results) window.__prf.push(hex(r.prf.results.first));
+        if (att) {
+          window.__nativeAtCreate = !!r.prf.results;
+          if (window.__atCreate === 'strip') return { ...r, prf: { enabled: true } };
+          if (window.__atCreate === 'fake') return { ...r, prf: { enabled: true, results: { first: new Uint8Array(32).fill(1).buffer } } };
+        } else if (window.__atGet === 'fake') return { ...r, prf: { results: { first: new Uint8Array(32).fill(2).buffer } } };
+        return r;
+      };
+    }`;
+    const webauthnOn = new Set();
+    const addAuth = async (d, more = {}) => {
+      if (!webauthnOn.has(d.session)) { await cdp.send('WebAuthn.enable', { enableUI: false }, d.session); webauthnOn.add(d.session); }
+      const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'usb', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true, ...more } }, d.session);
+      return authenticatorId;
+    };
+    const presence = (d, id, enabled) => cdp.send('WebAuthn.setAutomaticPresenceSimulation', { authenticatorId: id, enabled }, d.session);
+    const credIds = async (d, id) => (await cdp.send('WebAuthn.getCredentials', { authenticatorId: id }, d.session)).credentials.map((c) => Buffer.from(c.credentialId, 'base64').toString('hex'));
+    // the whole page, not only the window (the Passkeys section is below the device list)
+    const full = async (d, file) => {
+      const { cssContentSize: c } = await cdp.send('Page.getLayoutMetrics', {}, d.session);
+      const r = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: Math.ceil(c.width), height: Math.ceil(c.height), scale: 1 } }, d.session);
+      mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, Buffer.from(r.data, 'base64'));
+    };
+    const pkDevice = async (name, ctx) => {
+      const d = await newDevice(name, ctx);
+      await d.view(1000, 760);
+      await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: HOOK }, d.session);
+      return d;
+    };
+    const createOnNode = async (d, page, nodeUrl, pass) => {
+      await d.open(page + '/');
+      await d.waitFor('document.getElementById("btn-connect-node")', 'welcome (passkey)');
+      await d.click('#btn-connect-node'); await d.waitFor('document.getElementById("node")', 'node screen (passkey)');
+      if (page === nodeUrl) await d.waitFor(`document.getElementById("node").value === ${JSON.stringify(nodeUrl)}`, 'node address filled in');
+      else await d.fill('#node', nodeUrl);
+      await d.fill('#pass', pass); await d.fill('#setup-code', SETUP); await d.click('#btn-create');
+      await d.waitFor('document.getElementById("kit-secret")', 'Emergency Kit (passkey)');
+      const kit = { secret: await d.text('#kit-secret'), account: await d.text('#kit-account') };
+      await d.click('#kit-saved'); await d.click('#btn-kit-continue');
+      await unlocked(d, 'drive (passkey)');
+      return kit;
+    };
+    const devicesOf = async (d) => { await quiet(d); await d.click('#btn-devices'); await d.waitFor('document.getElementById("labs-passkey") && !document.querySelector(".shade")', 'Devices screen (passkey)'); };
+    const back = async (d) => { await d.click('#btn-devices-back'); await unlocked(d, 'back at the drive (passkey)'); };
+    const unlockWith = async (d, pass, what) => { await locked(d, `${what}: lock screen`); await d.fill('#pass', pass); await d.click('#btn-unlock'); await unlocked(d, what); };
+    const inFolder = (name) => `[...document.querySelectorAll("#list .name")].some(e => e.textContent === ${JSON.stringify(name)})`;
+    const newFolder = async (d, name) => { await d.click('#btn-new'); await pick(d, 'mi-newfolder'); await askName(d, name); await d.waitFor(inFolder(name), `folder ${name}`); };
+    const setStored = async (d, origin, key, value) => { await d.open(`${origin}/hosts.json`); await d.eval(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(value)}); true`); };
+    const clearCookies = (d) => cdp.send('Storage.clearCookies', { browserContextId: d.ctx });
+    const engineSays = (d, body) => d.eval(`(async () => { const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href); const pk = await import(new URL('passkey.js', location.href).href); const sealed = localStorage.getItem('evd.device'); try { ${body} } catch (e) { return 'error: ' + String(e.message || e); } })()`);
+
+    // ---- flag_off_unchanged: a drive on a node-served localhost page, an authenticator attached, the Labs switch off ----
+    const K = await pkDevice('PK');
+    const a1 = await addAuth(K);
+    const kKit = await createOnNode(K, lh, lh, PK);
+    const h0 = await held(K);
+    assert.deepEqual(h0, { local: ['evd.device', 'evd.mode', 'evd.node'], session: [], dbs: [], cookies: [] }, 'flag off: only the device seal and the node');
+    const s0 = await sealOf(K);
+    assert.deepEqual([s0.v, Object.keys(s0).sort()], [2, ['account', 'ct', 'kdf', 'salt', 'v']], 'flag off: device seal v2 as before, no slots');
+    await devicesOf(K);
+    assert.equal(await K.eval('document.getElementById("labs-passkey").checked || !!document.getElementById("passkeys")'), false, 'the switch is off and there is no Passkeys section');
+    await back(K);
+    await K.click('#btn-lock');
+    await locked(K, 'flag off: Lock');
+    assert.equal(await K.eval('!!document.getElementById("passkey-unlock") || !!document.getElementById("passkey-lost")'), false, 'flag off: the lock screen as before');
+    await unlockWith(K, PK, 'flag off: the passphrase alone opens it');
+    assert.deepEqual(await wa(K), { create: 0, get: 0 }, 'flag off: no WebAuthn call');
+    await K.reload();
+    await unlockWith(K, PK, 'flag off: a refresh asks for the passphrase');
+    assert.deepEqual(await wa(K), { create: 0, get: 0 }, 'flag off: no WebAuthn call after a refresh');
+    assert.deepEqual(await held(K), h0, 'flag off: nothing new stored');
+    console.log('browser test: passkey flag_off_unchanged ok (device seal v2 with no slots, no Passkeys section, the lock screen as before, no WebAuthn call, nothing new stored)');
+
+    // ---- enrol_two_taps_when_create_lacks_results ----
+    await devicesOf(K);
+    await K.click('#labs-passkey');
+    await K.waitFor('document.getElementById("btn-passkey-add")', 'the Passkeys section');
+    assert.equal(await K.text('#passkey-none'), 'No passkey yet: this device opens with your passphrase alone.');
+    assert.match(await K.text('#passkeys'), /opens only with your passphrase and a tap of your passkey/);
+    assert.match(await K.text('#passkey-limits'), /does not protect a device that is already unlocked/);
+    // first a passkey whose answer at create differs from the get(): refused after both taps, nothing stored
+    await K.eval('window.__atCreate = "fake"; true');
+    await K.click('#btn-passkey-add');
+    await statusHas(K, 'two different keys', 'a passkey with two different answers');
+    assert.deepEqual(await wa(K), { create: 1, get: 1 });
+    assert.deepEqual(await sealOf(K), s0, 'nothing changed');
+    const orphan = await credIds(K, a1); // the passkey made then stays in the authenticator, unused
+    // then one that gives no output at create, only that it can (prf.enabled): the get() gives it
+    await K.eval('window.__atCreate = "strip"; true');
+    await quiet(K);
+    await K.click('#btn-passkey-add');
+    await statusHas(K, 'Passkey added.', 'enrolment');
+    assert.equal(await K.text('#status'), 'Passkey added. This device now needs your passphrase and this passkey. Your Emergency Kit still opens your drive on a new device.');
+    assert.deepEqual(await wa(K), { create: 2, get: 2 }, 'two taps: create, then get with the same salt');
+    const nativeAtCreate = await K.eval('window.__nativeAtCreate');
+    await seen(K);
+    const prf1 = (await K.eval('window.__prf')).at(-1); // the get() of the first passkey
+    const s1 = await sealOf(K);
+    assert.deepEqual([s1.v, s1.slots.length, s1.kdf, s1.salt, s1.account], [3, 1, s0.kdf, s0.salt, s0.account], 'v3 with one passkey, the same salt and settings');
+    const slot1 = s1.slots[0];
+    assert.deepEqual(Object.keys(slot1).sort(), ['added', 'id', 'rp_id', 'salt', 'wrapped']);
+    assert.equal(slot1.rp_id, 'localhost', 'the relying party is the page\'s own host');
+    assert.ok(/^[0-9a-f]{64}$/.test(slot1.salt) && Math.abs(Date.now() - slot1.added) < 120000, 'a 32-byte salt and the time it was added');
+    assert.deepEqual((await credIds(K, a1)).filter((x) => !orphan.includes(x)), [slot1.id], 'the slot is the credential the authenticator made');
+    assert.equal(await K.eval('localStorage.getItem("evd.sealedState")'), null);
+    await K.waitFor('document.querySelectorAll("#passkey-list .pk").length === 1', 'the passkey listed');
+    if (shots) await full(K, join(shots, 'passkey-enrolled.png'));
+    // the same authenticator is not added twice (excludeCredentials)
+    await K.eval('window.__atCreate = null; true');
+    await quiet(K);
+    await K.click('#btn-passkey-add');
+    await statusHas(K, 'already opens this device', 'the same passkey twice');
+    assert.deepEqual((await sealOf(K)).slots, s1.slots, 'nothing added');
+    console.log(`browser test: passkey enrol_two_taps_when_create_lacks_results ok (create with only "enabled", then one get: two taps; v3 with one slot, same salt; results that differ refused; the same authenticator refused; the virtual authenticator itself ${nativeAtCreate ? 'gives' : 'does not give'} PRF results at create)`);
+
+    // ---- unlock_needs_both ----
+    await back(K);
+    await quiet(K);
+    await K.click('#btn-lock');
+    await locked(K, 'Lock with a passkey');
+    assert.equal(await K.text('#passkey-unlock'), 'This device also needs one of its passkeys: your browser asks for it after Unlock.');
+    assert.match(await K.text('#passkey-lost'), /^Lost your passkey\? Use your Emergency Kit\. Your files are safe; this device gets new keys\./);
+    if (shots) await full(K, join(shots, 'passkey-unlock.png'));
+    assert.match(await engineSays(K, `m.Engine.unlockV2(sealed, ${JSON.stringify(PK)}); return 'opened';`), /also needs its passkey/, 'the passphrase alone does not open the seal');
+    await K.eval('window.__getFails = true; true'); // no passkey answers
+    await K.fill('#pass', PK); await K.click('#btn-unlock');
+    await statusHas(K, 'No passkey answered', 'no passkey');
+    assert.ok(await K.eval('!!document.getElementById("btn-unlock")'), 'locked without a passkey');
+    await K.eval('window.__getFails = false; window.__atGet = "fake"; true'); // the passkey answers with another key
+    await quiet(K);
+    await K.click('#btn-unlock');
+    await statusHas(K, 'That passkey does not open this device', 'another key');
+    assert.ok(await K.eval('!!document.getElementById("btn-unlock")'), 'locked with another key');
+    await K.eval('window.__atGet = null; true');
+    const g0 = (await wa(K)).get;
+    await K.fill('#pass', 'passkey passphrase two'); await K.click('#btn-unlock');
+    await statusHas(K, 'wrong passphrase', 'the right passkey with a wrong passphrase');
+    assert.ok(await K.eval('!!document.getElementById("btn-unlock")'), 'locked with a wrong passphrase');
+    assert.equal((await wa(K)).get, g0 + 1);
+    await K.fill('#pass', PK); await K.click('#btn-unlock');
+    await unlocked(K, 'the passphrase and the passkey open it');
+    assert.equal((await wa(K)).get, g0 + 1, 'the mistyped passphrase cost no second tap');
+    await seen(K);
+    await K.click('#btn-sync'); await statusHas(K, 'Synced.', 'syncs after a passkey unlock (the same device keys)');
+    console.log('browser test: passkey unlock_needs_both ok (the passphrase alone refused by the engine; no passkey, or another key from it, stays locked; the right passkey with a wrong passphrase stays locked and the retry needs no second tap; both open it and it syncs)');
+
+    // ---- tap_reopen_after_restart: Never forget (localhost is dedicated) with "Open with a tap" ----
+    await devicesOf(K);
+    await K.click('#labs-remember');
+    await K.waitFor('document.getElementById("remember-tap")', '"Open with a tap" offered with a passkey');
+    assert.equal(await K.eval('document.getElementById("remember-tap").checked'), false, 'off by default');
+    await quiet(K);
+    await K.click('#remember-tap');
+    await statusHas(K, 'Saved.', 'Open with a tap chosen');
+    if (shots) await full(K, join(shots, 'passkey-tap-option.png'));
+    const trec = await record(K);
+    assert.deepEqual([trec.tap, trec.mode, atob(trec.ct).length], [true, 'never', 48], 'a tap record: 32 bytes wrapped under W');
+    assert.equal(JSON.parse(await K.eval('localStorage.getItem("evd.remember")')).tap, true);
+    // what it holds is P: alone it opens nothing, with one tap it opens the drive
+    assert.deepEqual(await engineSays(K, `
+      const db = await new Promise((ok) => { const r = indexedDB.open('evd-session'); r.onupgradeneeded = () => r.transaction.abort(); r.onsuccess = () => ok(r.result); });
+      const get = (k) => new Promise((ok) => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => ok(r.result); });
+      const w = await get('W'), rec = await get('rec'); db.close();
+      const un = (x) => Uint8Array.from(atob(x), (c) => c.charCodeAt(0));
+      const aad = new TextEncoder().encode(['evd-session/v1', rec.account, rec.mode, rec.marker, rec.t, 'tap'].join(String.fromCharCode(10)));
+      const p = async () => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: un(rec.iv), additionalData: aad }, w, un(rec.ct)));
+      const out = [];
+      try { m.Engine.resume(sealed, await p()); out.push('opened alone'); } catch { out.push('refused alone'); }
+      const r = await pk.tap(pk.slots(sealed), location.hostname);
+      const t = m.Tap.open(sealed, r.id, r.prf);
+      const e = m.Engine.resumeWithTap(sealed, await p(), t);
+      out.push(e.accountId() === rec.account ? 'opened with a tap' : 'another account'); e.free(); t.free();
+      return out;`), ['refused alone', 'opened with a tap'], 'the tap record holds only the passphrase share');
+    await back(K);
+    await K.reload();
+    await tapScreen(K, 'a refresh: the tap screen');
+    assert.equal(await K.text('#passkey-tap'), 'Tap your passkey to open Drive.');
+    assert.equal(await K.eval('!!document.getElementById("pass")'), false, 'no passphrase asked');
+    if (shots) await full(K, join(shots, 'passkey-tap-reopen.png'));
+    await K.click('#btn-passkey-tap');
+    await unlocked(K, 'one tap opens it after a refresh');
+    assert.deepEqual(await wa(K), { create: 0, get: 1 }, 'one tap, no passphrase');
+    await seen(K);
+    // a restart: a new tab (page memory and sessionStorage gone) after the browser closed (session cookies gone)
+    // (Chrome's virtual authenticator belongs to one tab, so the restart is modelled in this tab: a long time without
+    // use, sessionStorage and session cookies gone, then Drive opened again)
+    await setStored(K, lh, 'evd.active', '1');
+    await K.eval('sessionStorage.clear(); true');
+    await clearCookies(K);
+    await K.open(lh + '/');
+    await tapScreen(K, 'a restart: the tap screen');
+    await K.click('#btn-passkey-tap');
+    await unlocked(K, 'one tap opens it after a restart');
+    assert.deepEqual(await wa(K), { create: 0, get: 1 }, 'one tap after a restart, no passphrase');
+    // A second tab: it offers the tap too. A virtual authenticator does not carry PRF to another tab (WebAuthn.addCredential
+    // drops it), so there the page gets the answer the same passkey gave here.
+    const KR = K, a1R = a1;
+    const K2 = await pkDevice('PK2', K.ctx);
+    await K2.open(lh + '/');
+    await tapScreen(K2, 'a second tab: the tap screen');
+    await K2.eval(`window.__replay = ${JSON.stringify({ id: slot1.id, prf: prf1 })}; true`);
+    await K2.click('#btn-passkey-tap'); await unlocked(K2, 'the second tab opens with a tap');
+    // Lock: the tap record is kept again after the lock time, so this tab and the others offer the tap
+    await KR.click('#btn-lock');
+    await tapScreen(KR, 'after Lock: the tap screen in the tab that locked');
+    await tapScreen(K2, 'after Lock: the tap screen in the other tab');
+    await KR.click('#btn-passkey-tap'); await unlocked(KR, 'one tap opens it after Lock');
+    // Log out: the tap record goes with the rest; the next load asks for the passphrase and a tap
+    await KR.click('#btn-logout');
+    await locked(KR, 'Log out');
+    assert.equal(await record(KR), null, 'Log out deletes the tap record');
+    await KR.reload();
+    await locked(KR, 'after Log out: the passphrase is asked');
+    assert.ok(await KR.eval('!!document.getElementById("passkey-unlock")'), 'and a passkey');
+    await unlockWith(KR, PK, 'the passphrase and a tap after Log out');
+    assert.equal((await wa(KR)).get, 1);
+    await K2.close();
+    console.log('browser test: passkey tap_reopen_after_restart ok (the record holds only P: alone it opens nothing, with a tap it opens; a refresh, a restart, a second tab and Lock take one tap and no passphrase; Log out deletes it and asks for both)');
+
+    // ---- second_authenticator_then_remove ----
+    const a2 = await addAuth(KR);
+    await presence(KR, a1R, false); // only the new one answers
+    await devicesOf(KR);
+    await KR.click('#btn-passkey-add');
+    await statusHas(KR, 'Passkey added.', 'a second passkey');
+    await seen(KR);
+    const s2 = await sealOf(KR);
+    const id2 = (await credIds(KR, a2))[0];
+    assert.deepEqual([s2.slots.length, s2.slots[0].id, s2.slots[1].id, s2.ct, s2.salt], [2, slot1.id, id2, s1.ct, s1.salt], 'a second slot; the sealed keys unchanged');
+    await KR.waitFor('document.querySelectorAll("#passkey-list .pk").length === 2', 'two passkeys listed');
+    if (shots) await full(KR, join(shots, 'passkey-list.png'));
+    await back(KR);
+    for (const [on, off, which] of [[a1R, a2, 'the first'], [a2, a1R, 'the second']]) {
+      await presence(KR, on, true); await presence(KR, off, false);
+      await KR.click('#btn-lock'); await tapScreen(KR, `${which}: tap screen`);
+      await KR.click('#btn-passkey-tap'); await unlocked(KR, `${which} passkey opens it alone`);
+    }
+    await seen(KR);
+    // remove the first: its slot goes, the second still opens it, B and the sealed keys stay
+    await devicesOf(KR);
+    await KR.eval('window.confirm = (m) => { window.__confirmed = m; return true; }; true');
+    await KR.eval(`document.querySelector('#passkey-list .pk[data-id="${slot1.id}"] .pk-remove').click(); true`);
+    await statusHas(KR, 'Passkey removed.', 'remove the first');
+    assert.equal(await KR.eval('window.__confirmed'), 'Remove this passkey? It will no longer open Drive on this device.');
+    assert.equal(await KR.text('#status'), 'Passkey removed. It no longer opens Drive on this device.', 'the passkey manager was told, so no advice to delete it there');
+    const s3 = await sealOf(KR);
+    assert.deepEqual([s3.slots.map((x) => x.id), s3.ct], [[id2], s1.ct], 'the first slot gone, the sealed keys unchanged');
+    // the browser told the passkey manager (signalUnknownCredential): Chrome's virtual authenticator then deletes it
+    assert.ok(!(await credIds(KR, a1R)).includes(slot1.id), 'the authenticator was told and deleted the removed passkey');
+    // and its answer (the PRF output it gave before) opens nothing now
+    const removedSays = await engineSays(KR, `const un = (x) => Uint8Array.from(x.match(/../g), (b) => parseInt(b, 16)); m.Tap.open(sealed, un(${JSON.stringify(slot1.id)}), un(${JSON.stringify(prf1)})); return 'opened';`);
+    assert.match(removedSays, /does not open this device/, `the removed passkey opens nothing: ${removedSays}`);
+    await back(KR);
+    await KR.click('#btn-lock'); await tapScreen(KR, 'after the removal');
+    await KR.click('#btn-passkey-tap'); await unlocked(KR, 'the second passkey still opens it');
+    // the last one, from a sign-in kept without "Open with a tap" (resumed with D alone): the passphrase is asked first
+    await devicesOf(KR);
+    await KR.click('#remember-tap');
+    await statusHas(KR, 'Saved.', 'Open with a tap off');
+    assert.notEqual((await record(KR)).tap, true, 'a record of D again');
+    await KR.reload();
+    await unlocked(KR, 'resumed with D alone');
+    await devicesOf(KR);
+    await KR.eval('window.confirm = (m) => { window.__confirmed = m; return true; }; true');
+    await KR.click('.pk-remove');
+    await KR.waitFor('document.getElementById("pk-pass")', 'the passphrase is asked before the last passkey goes');
+    assert.equal(await KR.eval('window.__confirmed'), 'This device will open with the passphrase alone. Remove this passkey?');
+    if (shots) await KR.shot(join(shots, 'passkey-remove-last.png')); // the window: the dialog's shade covers only that
+    await KR.fill('#pk-pass', 'passkey passphrase two'); await KR.click('#pk-pass-ok');
+    await statusHas(KR, 'wrong passphrase', 'a wrong passphrase removes nothing');
+    assert.equal((await sealOf(KR)).v, 3);
+    await KR.waitFor('!document.querySelector(".shade")', 'the dialog closed');
+    await KR.click('.pk-remove');
+    await KR.waitFor('document.getElementById("pk-pass")', 'asked again');
+    await KR.fill('#pk-pass', PK); await KR.click('#pk-pass-ok');
+    await statusHas(KR, 'Passkey removed. This device opens with your passphrase alone.', 'the last passkey removed');
+    const s4 = await sealOf(KR);
+    assert.deepEqual([s4.v, Object.keys(s4).sort(), s4.salt, s4.kdf], [2, ['account', 'ct', 'kdf', 'salt', 'v'], s0.salt, s0.kdf], 'sealed again as v2, the same salt');
+    await back(KR);
+    await KR.click('#btn-lock'); // Never forget: Lock deletes the record of D
+    await unlockWith(KR, PK, 'the passphrase alone opens it again');
+    assert.equal((await wa(KR)).get, 0, 'no tap');
+    console.log('browser test: passkey second_authenticator_then_remove ok (a second authenticator adds a slot with the same sealed keys; each opens alone; removing the first leaves its passkey opening nothing and the second working; the last asks for the passphrase when resumed with D, refuses a wrong one, then seals v2 with the same salt and the passphrase alone opens it)');
+
+    // ---- no_prf_authenticator_refused ----
+    await presence(KR, a1R, false); await presence(KR, a2, false);
+    const a3 = await addAuth(KR, { hasPrf: false });
+    await devicesOf(KR);
+    const w0 = await wa(KR);
+    await KR.click('#btn-passkey-add');
+    await statusHas(KR, 'can\'t add a key to your unlock', 'an authenticator without PRF');
+    assert.match(await KR.text('#status'), /^This browser or passkey can't add a key to your unlock\. Use authenticator codes, or a longer passphrase\./);
+    assert.deepEqual(await wa(KR), { create: w0.create + 1, get: w0.get }, 'refused after one tap, no second one');
+    assert.equal((await sealOf(KR)).v, 2, 'nothing changed');
+    await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: a3 }, KR.session);
+    console.log('browser test: passkey no_prf_authenticator_refused ok (an authenticator without PRF is refused after create, with the words of the design, and nothing changes)');
+
+    // ---- lost_passkey_kit_recovery_node_and_local ----
+    await presence(KR, a1R, true);
+    await quiet(KR);
+    await KR.click('#btn-passkey-add');
+    await statusHas(KR, 'Passkey added.', 'a passkey again');
+    await seen(KR);
+    await back(KR);
+    await newFolder(KR, 'Before The Kit');
+    await KR.click('#btn-lock'); await locked(KR, 'locked, the passkey then lost');
+    await KR.eval('window.__getFails = true; true');
+    await KR.click('#btn-passkey-kit');
+    await KR.waitFor(`document.getElementById("rec-account") && document.getElementById("rec-account").value === ${JSON.stringify(kKit.account)}`, 'the Kit screen, account filled in');
+    assert.equal(await KR.eval('document.getElementById("node").value'), lh, 'node filled in');
+    assert.match(await KR.text('#passkey-kit-intro'), /Your files are safe; this device gets new keys\./);
+    await KR.fill('#rec-secret', kKit.secret); await KR.fill('#rec-pass', PK);
+    if (shots) await full(KR, join(shots, 'passkey-kit-recovery.png'));
+    await KR.click('#btn-recover-go');
+    await unlocked(KR, 'the Emergency Kit opens it without the passkey');
+    await statusHas(KR, 'Signed in with your Emergency Kit. This device has new keys', 'says so');
+    await KR.waitFor(inFolder('Before The Kit'), 'the files are there');
+    assert.equal((await sealOf(KR)).v, 2, 'new keys, sealed under the passphrase');
+    await KR.click('#btn-devices');
+    await KR.waitFor('document.querySelectorAll("#devices tr.dev").length === 2', 'the old entry listed beside the new one');
+    await back(KR);
+    await KR.eval('window.__getFails = false; true');
+    // a browser-only drive: the keyring kept in this browser, opened with the Kit
+    const L = await pkDevice('PKL');
+    await addAuth(L);
+    await L.open(lh + '/');
+    await L.waitFor('document.getElementById("btn-start-local")', 'welcome (passkey, local)');
+    await L.click('#btn-start-local');
+    await L.waitFor('document.getElementById("btn-create-local")', 'local screen (passkey)');
+    await L.fill('#pass', PKL); await L.click('#btn-create-local');
+    await L.waitFor('document.getElementById("kit-secret")', 'kit (passkey, local)');
+    const lSecret = await L.text('#kit-secret');
+    await L.click('#kit-saved'); await L.click('#btn-kit-continue');
+    await unlocked(L, 'local drive (passkey)');
+    await newFolder(L, 'Local Before The Kit');
+    await L.eval(`localStorage.setItem('evd.labs.passkey', 'on'); true`); // no Devices screen: set as it would
+    await L.reload();
+    await unlockWith(L, PKL, 'local: unlock with the switch on');
+    await L.click('#btn-signin');
+    await L.waitFor('document.getElementById("btn-passkey-add")', 'local: the Sign-in screen offers a passkey');
+    await L.click('#btn-passkey-add');
+    await statusHas(L, 'Passkey added. This device now needs your passphrase and this passkey. Your Emergency Kit still opens your drive.', 'local: enrolment');
+    await seen(L);
+    assert.equal((await sealOf(L)).v, 3);
+    await L.click('#btn-signin-back'); await unlocked(L, 'local: back at the drive');
+    await L.click('#btn-lock'); await locked(L, 'local: Lock');
+    assert.ok(await L.eval('!!document.getElementById("passkey-lost")'), 'local: the lost-passkey line');
+    await L.eval('window.__getFails = true; true');
+    await L.click('#btn-passkey-kit');
+    await L.waitFor('document.getElementById("rec-secret") && !document.getElementById("node")', 'local: the Kit screen (no node)');
+    const localReg = () => L.eval(`(async () => { const { LocalStore } = await import(new URL('localstore.js', location.href).href); const st = await LocalStore.open(localStorage.getItem('evd.localAccount')); try { return (await st.registration()).device_pub; } finally { st.db.close(); } })()`);
+    const regBefore = await localReg();
+    await L.fill('#rec-secret', lSecret); await L.fill('#rec-pass', 'passkey local passphrasf'); await L.click('#btn-recover-go');
+    await L.waitFor('document.getElementById("status").className === "error"', 'local: a wrong passphrase is refused');
+    await L.fill('#rec-pass', PKL); await L.click('#btn-recover-go');
+    await unlocked(L, 'local: the Emergency Kit opens it without the passkey');
+    await L.waitFor(inFolder('Local Before The Kit'), 'local: the files are there');
+    assert.equal((await sealOf(L)).v, 2, 'local: new keys under the passphrase');
+    const regAfter = await localReg();
+    assert.ok(/^[0-9a-f]{64}$/.test(regAfter) && regAfter !== regBefore, 'local: the registration "Move to a node" sends names the new device');
+    if (shots) await full(L, join(shots, 'passkey-kit-recovered-local.png'));
+    await L.reload();
+    await unlockWith(L, PKL, 'local: the passphrase alone opens it after the Kit');
+    await L.waitFor(inFolder('Local Before The Kit'), 'local: the files after a reload');
+    console.log('browser test: passkey lost_passkey_kit_recovery_node_and_local ok (node: the Kit screen filled in from the lock screen, files there, new keys, the old entry listed; browser-only: the keyring kept in this browser opens with the Kit, a wrong passphrase refused, files there after a reload)');
+
+    // ---- shared_origin_hides_passkeys: a static copy as on www.evolvetech.dev, and one on 127.0.0.1 listing no host ----
+    const wwwK = await staticCopy('["drive.evolvetech.dev"]');
+    const baseKS = await startNode('node-passkey-shared', ['--origin', wwwK]);
+    const S = await pkDevice('PKS');
+    await addAuth(S);
+    await createOnNode(S, wwwK, baseKS, PKS);
+    await devicesOf(S);
+    await S.click('#labs-passkey');
+    await S.waitFor('document.getElementById("passkey-shared")', 'the Passkeys section (shared)');
+    assert.equal(await S.text('#passkey-shared'), 'For your safety, passkeys are only offered at drive.evolvetech.dev, which runs nothing but Drive.');
+    assert.equal(await S.eval('!!document.getElementById("btn-passkey-add")'), false, 'no Add a passkey on a shared address');
+    await S.click('#labs-remember');
+    await S.waitFor('document.getElementById("remember-mode")', 'the Sign-in setting (shared)');
+    assert.equal(await S.eval('!!document.getElementById("remember-tap")'), false, 'no Open with a tap on a shared address');
+    if (shots) await full(S, join(shots, 'passkey-shared.png'));
+    assert.deepEqual(await wa(S), { create: 0, get: 0 }, 'no WebAuthn call on a shared address');
+    await S.open(hosted + '/');
+    assert.deepEqual(await S.eval(`(async () => { const a = await import(new URL('auth.js', location.href).href), pk = await import(new URL('passkey.js', location.href).href); const o = await a.origin(); return [o.kind, pk.sharedNote(o.listed)]; })()`),
+      ['shared', 'For your safety, passkeys are only offered at an address that runs nothing but Drive, such as your node\'s own address.'], 'a copy that lists no host names none');
+    console.log('browser test: passkey shared_origin_hides_passkeys ok (the www copy shows the reason naming drive.evolvetech.dev, no Add a passkey, no Open with a tap, no WebAuthn call; a copy listing no host names none)');
+
+    // nothing secret where it could leak: no PRF output, passphrase or Secret Key in storage, the page or the console
+    assert.ok(prfSeen.size >= 3, `PRF outputs were seen (${prfSeen.size})`);
+    for (const d of [KR, L, S]) {
+      const where = await d.eval('JSON.stringify([document.documentElement.outerHTML, location.href, Object.values(localStorage), Object.values(sessionStorage), document.cookie])');
+      for (const x of [...prfSeen, PK, PKL, PKS, kKit.secret, lSecret]) {
+        assert.ok(!where.includes(x), `${d.name}: a secret is in the page, address or storage`);
+        assert.ok(![...d.logs, ...d.said].some((l) => l.includes(x)), `${d.name}: a secret is in the console`);
+      }
+    }
+    const pp = devices.flatMap((d) => d.logs.map((l) => `${d.name}: ${l}`)).filter((l) => /Content.Security.Policy|Trusted ?Type|TrustedHTML|TrustedScript|require-trusted-types|Refused to/i.test(l));
+    assert.deepEqual(pp, [], 'CSP or Trusted Types violations (passkey)');
+    for (const d of [KR, L, S]) await d.close();
+    console.log('browser test: passkey ok (no PRF output, passphrase or Secret Key in page, storage or console; no CSP or Trusted Types errors)');
+  }
+  if (process.env.ONLY === 'passkey') throw ONLY_DONE;
 
   // Welcome screen: two choices
   await A.view(1000, 760);

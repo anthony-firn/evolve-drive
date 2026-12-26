@@ -11,7 +11,8 @@
 //
 // With the Labs switch "stay signed in" on, the screen also has the Sign-in setting (signInSection, see web/auth.js).
 // With the Labs switch "authenticator codes" on, it has the codes section (web/codes.js), and while codes are on a device
-// the node will ask for a code shows "Needs a code" with "Let in" (this device types the code for it).
+// the node will ask for a code shows "Needs a code" with "Let in" (this device types the code for it). With the Labs
+// switch "passkey" on, it has the passkeys of this device (web/passkey.js).
 
 import { labsOn as rememberOn, settings, effective, describe, origin, sharedNote, UNKNOWN, IDLE_MINUTES } from './auth.js';
 
@@ -38,7 +39,8 @@ export function ago(secs, now = Date.now() / 1000) {
  * `rename(label)` asks for and stores this device's own label. `labs`: { on(), set(on) } for the "Change passphrase"
  * test feature, kept on this device only. `remember`: { set(on), apply(settings) } for the "stay signed in" test feature.
  * `codes`: { on(), set(on), section(others), letIn(device, name) } for the "authenticator codes" test feature (`others`:
- * the other devices' names).
+ * the other devices' names). `passkey`: { on(), set(on), shown(), section() } for the "passkey" test feature (shown:
+ * the switch is on, or this device has a passkey).
  */
 export async function devicesScreen(api) {
   const { h, show, say } = api;
@@ -74,12 +76,14 @@ export async function devicesScreen(api) {
     });
     const signIn = api.remember && rememberOn() ? await signInSection(api) : '';
     const codes = api.codes && api.codes.on() ? await api.codes.section(list.filter((d) => d.device !== me).map((d) => deviceName(d.device, labels))) : '';
+    const keys = api.passkey && api.passkey.shown() ? await api.passkey.section() : '';
     show(h('section', {},
       h('h2', {}, 'Devices'),
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),
       h('table', { id: 'devices' }, h('tbody', {}, rows)),
       h('p', { class: 'muted' }, 'Revoking a device stops it syncing. Anything it already holds, including the keys, stays with it, so revoke a lost or untrusted device and treat what it could open as exposed. An AI assistant added with evolve-drive-mcp shows up here as "AI assistant (computer name)".'),
       signIn,
+      keys,
       codes,
       api.labs ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-change-pass', checked: api.labs.on(), onchange: (ev) => api.labs.set(ev.target.checked) }),
         ' Labs: show "Change passphrase" under your drive (still being tested; this device only)')) : '',
@@ -89,6 +93,9 @@ export async function devicesScreen(api) {
       api.codes ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-codes', checked: api.codes.on(),
         onchange: (ev) => { api.codes.set(ev.target.checked); draw().catch((e) => say(String(e.message || e), true)); } }),
         ' Labs: authenticator codes from your phone, and show "Log out" (still being tested; this device only; your node must run with --totp)')) : '',
+      api.passkey ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-passkey', checked: api.passkey.on(),
+        onchange: (ev) => { api.passkey.set(ev.target.checked); draw().catch((e) => say(String(e.message || e), true)); } }),
+        ' Labs: unlock with a passkey as well as your passphrase (still being tested; this browser only; a passkey you add keeps being asked for until you remove it)')) : '',
       h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => api.back() }, 'Back'))));
   };
   const doRevoke = async (key, name) => {
@@ -119,7 +126,8 @@ export async function signInSection(api) {
   const note = h('p', { class: 'muted', id: 'remember-note' }, describe(effective(s, kind)));
   const sel = h('select', { id: 'remember-mode', onchange: () => {
     const [mode, n] = sel.value.split('-');
-    const next = { mode, idle: n ? Number(n) : s.idle };
+    const next = { mode, idle: n ? Number(n) : s.idle, tap: s.tap };
+    s.mode = next.mode; s.idle = next.idle;
     note.textContent = describe(effective(next, kind));
     api.remember.apply(next).then(() => api.say('Saved.'), (e) => api.say(String(e.message || e), true));
   } },
@@ -128,9 +136,17 @@ export async function signInSection(api) {
   ...IDLE_MINUTES.map((m) => opt(`idle-${m}`, `Lock after ${m} minute${m === 1 ? '' : 's'} without use`)),
   opt('close', 'Until I close the browser', shared),
   opt('ask', 'Ask for my passphrase every time'));
+  // "Open with a tap" (web/passkey.js): offered with a passkey on this device, where Drive has its address to itself
+  const tap = kind === 'dedicated' && api.remember.tap && api.remember.tap()
+    ? h('p', { id: 'remember-tap-row' }, h('label', {}, h('input', { type: 'checkbox', id: 'remember-tap', checked: s.tap, onchange: (ev) => {
+      const next = { ...s, tap: ev.target.checked };
+      api.remember.apply(next).then(() => { s.tap = next.tap; api.say('Saved.'); }, (e) => { ev.target.checked = s.tap; api.say(String(e.message || e), true); });
+    } }), ' Open with a tap instead of the passphrase'), h('br'),
+    h('span', { class: 'muted', id: 'remember-tap-note' }, 'Open tabs lock as chosen above. After that, in a new tab or after a restart, one tap of your passkey opens Drive, with no passphrase (not with "Ask for my passphrase every time"). A copy of this computer\'s files cannot open your drive without your passkey. Log out asks for both again.'))
+    : '';
   return h('div', { id: 'signin' },
     h('h3', {}, 'Signing in on this device'),
-    h('label', { for: 'remember-mode' }, 'Stay signed in'), sel, note,
+    h('label', { for: 'remember-mode' }, 'Stay signed in'), sel, note, tap,
     kind === 'unknown' ? h('p', { class: 'muted', id: 'remember-unknown' }, UNKNOWN) : shared ? h('p', { class: 'muted', id: 'remember-shared' }, sharedNote(listed)) : '',
     h('p', { class: 'muted', id: 'remember-lockout' }, 'Lock closes Drive in every tab. Log out does that too, and makes this browser forget that you signed in. Drive stays set up in this browser, protected by your passphrase. To take it off this browser completely, use Remove this device on the lock screen.'));
 }
