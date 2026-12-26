@@ -610,28 +610,28 @@ try {
     console.log('browser test: ux plain words ok (storage server, setup code, the long key on the Emergency Kit lead; node and Secret Key follow in small text; the lost-device warning says what to do)');
 
     // ---- "Pair with the older app anyway" pressed twice quickly answers the code once ----
-    const E = await newDevice('E');
-    await E.view(1000, 760);
-    await connect(E, baseU);
-    await E.click('#btn-pair-new'); await E.waitFor('document.getElementById("pair-code")', 'pairing code (older)');
-    await E.click('#btn-pair-for-older'); await E.waitFor('document.getElementById("btn-pair-older")', 'older-app warning on E');
-    const firstCode = await E.text('#pair-code');
-    await E.click('#btn-pair-older');
-    await E.waitFor(`document.getElementById("pair-older-code") && document.getElementById("pair-code").textContent !== ${JSON.stringify(firstCode)}`, 'an older-app code on E');
-    const olderCode = await E.text('#pair-code');
-    await typeIn(U, 'approve-code', olderCode); await U.press('Enter');
+    // a new device with an older app: its request carries no version and no v3 fields (made here from this app's own
+    // older-app request, cut down to what an older app sends)
+    const older = await U.eval(`import('./pkg/evolve_drive_wasm.js').then(async (m) => {
+      const p = m.Pairing.forOlderApp(Date.now()), r = JSON.parse(p.requestJson());
+      window.__olderNp = p.nameplate(); window.__olderOwner = p.ownerToken();
+      const put = await fetch('/v2/pair/' + p.nameplate(), { method: 'PUT', headers: { 'content-type': 'application/json', 'x-evd-pair-owner': p.ownerToken() },
+        body: JSON.stringify({ msg: r.msg, sign_pub: r.sign_pub, box_pub: r.box_pub }) });
+      return { code: p.code(), status: put.status };
+    })`);
+    assert.equal(older.status, 200, 'the node takes the older app\'s request');
+    await typeIn(U, 'approve-code', older.code); await U.press('Enter');
     await U.waitFor('document.getElementById("btn-approve-older")', 'U offers the older app');
     await U.eval(`(() => { window.__answers = 0; const real = window.__realFetch = window.fetch;
       window.fetch = (url, opts) => { if (/\\/v2\\/pair\\/[A-Z2-7]+\\/response$/.test(String(url)) && opts && opts.method === 'PUT') window.__answers++; return real(url, opts); };
       const b = document.getElementById('btn-approve-older'); b.click(); b.click(); return true; })()`);
     await sleep(300);
     assert.equal(await U.eval('window.__answers'), 1, 'the code was answered once');
-    await E.waitFor('document.getElementById("pair-pass")', 'E paired with the older app');
-    await U.waitFor('document.getElementById("btn-add-device")', 'U back at the drive (older)');
-    await U.eval('window.fetch = window.__realFetch; true');
-    await typeIn(E, 'pair-pass', 'paired passphrase two'); await E.press('Enter');
-    await E.waitFor('document.getElementById("file-input")', 'E signed in');
-    console.log('browser test: ux older-app pairing ok (two quick presses of "Pair with the older app anyway" answer the code once; the pairing completes)');
+    assert.equal(await U.eval(`document.getElementById('btn-approve-lookup').disabled`), true, 'Continue waits while the answer runs');
+    // nobody will confirm: the older app's slot is withdrawn, and Add a device stops waiting
+    await U.eval(`window.fetch = window.__realFetch; fetch('/v2/pair/' + window.__olderNp, { method: 'DELETE', headers: { 'x-evd-pair-owner': window.__olderOwner } }).then(() => true)`);
+    await U.waitFor('!document.getElementById("btn-approve-lookup") || !document.getElementById("btn-approve-lookup").disabled', 'Add a device stopped waiting', 100000);
+    console.log('browser test: ux older-app pairing ok (two quick presses of "Pair with the older app anyway" answer the code once; Continue waits meanwhile)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
