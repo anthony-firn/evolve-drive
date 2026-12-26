@@ -705,6 +705,13 @@ try {
     assert.ok(['1', '2', '3'].every((x) => named('rowheader').includes(x)), 'row headers');
     assert.equal(await G.eval(`document.querySelector('#grid .cells').getAttribute('aria-hidden')`), 'true', 'the drawn cells are not read twice');
     console.log('browser test: ux grid for screen readers ok (rows of cells with column and row headers for the visible range; the active cell is the grid\'s active descendant, named "B1, 1200", or "A2" when empty; arrows move it)');
+
+    // ---- a file row: its Actions cell is named after the file, so only its button is "Actions for <name>" ----
+    await G.click('#btn-back');
+    await G.waitFor(`!!${rowOf('Monthly budget')}`, 'back at the drive (row names)');
+    assert.equal((await axOf(G)).filter((n) => n.name === 'Actions for Monthly budget').map((n) => n.role).join(), 'button', 'one thing named Actions for Monthly budget: the button');
+    assert.equal(await G.eval(`${rowOf('Monthly budget')}.querySelector('td.ac').getAttribute('aria-label')`), 'Monthly budget', 'its cell has the name of the file');
+    console.log('browser test: ux row names ok (the Actions cell is named after the file; only the button is "Actions for <name>")');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

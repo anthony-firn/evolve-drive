@@ -1511,7 +1511,7 @@ function row(e) {
     h('td', { class: 'nm' }, nameCell),
     h('td', { class: 'sz muted' }, e.kind === 'file' ? fmtSize(e.size) : ''),
     h('td', { class: 'dt muted' }, e.kind === 'file' ? fmtDate(e.mtime) : ''),
-    h('td', { class: 'ac' }, more));
+    h('td', { class: 'ac', 'aria-label': e.name }, more)); // named after the file: "Actions for ..." is its button's name
 }
 
 async function syncRender() { const here = sameScreen(); await sync(); if (here()) render(); }
