@@ -826,11 +826,13 @@ function localKitScreen() {
 
 // ---- passkeys (Labs; web/passkey.js, docs/DESIGN.md "Signing in") ----
 // Writes a new seal only if the stored one is still the one it was made from (another tab may have changed it), reads it
-// back, and keeps the sign-in again (the device key changes with the first and the last passkey).
+// back, and only then has the engine take on its keys and keeps the sign-in again (the device key changes with the first
+// and the last passkey). A seal not stored changes nothing: the engine still holds the stored seal's keys.
 async function storeSeal(next, from) {
   if (localStorage.getItem(LS.device) !== from) throw new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.');
   localStorage.setItem(LS.device, next);
   if (localStorage.getItem(LS.device) !== next) throw new Error('The browser did not keep the new keys.');
+  engine.adoptSeal(next);
   if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
 }
 async function addPasskey() {

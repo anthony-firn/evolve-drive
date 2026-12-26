@@ -353,7 +353,9 @@ passphrase before the taps (see above), makes B and seals v3 under a new salt; t
 passphrase. The message then says what opens the device: with nothing kept, the passphrase and the passkey; with a
 sign-in kept without "Open with a tap", that sign-in until Drive locks; with "Open with a tap", one tap. A stale tab
 cannot overwrite a newer seal: the stored seal must open with the keys in memory, and the page stores only if it is
-still the one it read. A v1 device (plain Secret Key beside it) moves to v2 first (unlock once).
+still the one it read. The engine takes on a new seal's keys only once the page has stored it (`adopt_seal`), so a seal
+the browser did not keep leaves the engine on the stored one, free to try again. A v1 device (plain Secret Key beside
+it) moves to v2 first (unlock once).
 
 *Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after Unlock."
 The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong passphrase

@@ -240,7 +240,7 @@ impl Engine {
     }
     /// Adds a passkey to the stored seal `seal_json`: its relying party id, credential id, PRF input `salt` (32 bytes)
     /// and the PRF output `prf` both taps agreed on (zeroed first thing). The first one needs `prepareReseal` before
-    /// ("passphrase needed"). Returns the seal to store (v3).
+    /// ("passphrase needed"). Returns the seal to store (v3); `adoptSeal` once it is stored.
     #[wasm_bindgen(js_name = addPasskeySlot)]
     pub fn add_passkey_slot(&mut self, seal_json: &str, rp_id: &str, credential_id: &[u8], salt: &[u8], prf: &mut [u8], added: f64) -> Result<String, JsError> {
         let prf = prf_of(prf)?;
@@ -249,10 +249,15 @@ impl Engine {
         Ok(json(&js(self.d.add_passkey(&seal_of(seal_json)?, rp_id, credential_id, &salt, &prf, added))?))
     }
     /// Removes a passkey from the stored seal. Fails with "passphrase needed" for the last one unless `prepareReseal` came
-    /// first. Returns the seal to store (v2 after the last one).
+    /// first. Returns the seal to store (v2 after the last one); `adoptSeal` once it is stored.
     #[wasm_bindgen(js_name = removePasskeySlot)]
     pub fn remove_passkey_slot(&mut self, seal_json: &str, credential_id: &[u8]) -> Result<String, JsError> {
         Ok(json(&js(self.d.remove_passkey(&seal_of(seal_json)?, credential_id))?))
+    }
+    /// The seal `addPasskeySlot` or `removePasskeySlot` returned is stored: this engine takes on its keys now, not before.
+    #[wasm_bindgen(js_name = adoptSeal)]
+    pub fn adopt_seal(&mut self, seal_json: &str) -> Result<(), JsError> {
+        js(self.d.adopt_seal(&seal_of(seal_json)?))
     }
     /// D (32 bytes), once this engine was opened or sealed with device seal v2, for the page to wrap under its
     /// non-extractable key. The page zeroes the array right after. Copied from the key's own memory (zeroed when the
