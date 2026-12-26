@@ -133,6 +133,13 @@ async function newDevice(name, browserContextId) {
       await s('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code: name.length === 1 ? 'Key' + name.toUpperCase() : name, windowsVirtualKeyCode: vk, modifiers: mods, text });
       await s('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code: name.length === 1 ? 'Key' + name.toUpperCase() : name, windowsVirtualKeyCode: vk, modifiers: mods });
     },
+    // a key as a keyboard sends it: Enter and Space carry their text, so Enter in a field submits its form
+    async press(name, mods = 0) {
+      const [vk, text] = { Enter: [13, '\r'], Tab: [9], Escape: [27], ' ': [32, ' '], ArrowDown: [40], ArrowUp: [38] }[name] || [0];
+      const code = name === ' ' ? 'Space' : name;
+      await s('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: mods, text, unmodifiedText: text });
+      await s('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: mods });
+    },
     async type(str) {
       if (str && (await dev.eval('document.activeElement.id')) === 'grid') { await dev.key(str[0]); str = str.slice(1); }
       if (str) await s('Input.insertText', { text: str });
@@ -201,6 +208,107 @@ try {
     process.on('exit', () => srv.close());
     return `http://127.0.0.1:${srv.address().port}`;
   };
+
+  // ================= Using Drive with the keyboard, and finding things on the first try =================
+  // Its own node and profiles; ONLY=ux runs it alone. Keys are pressed as a keyboard sends them (press); the focus is
+  // read from the page.
+  if (!process.env.ONLY || process.env.ONLY === 'ux') {
+    const baseU = await startNode('node-ux', ['--app', join(root, 'web')]);
+    const PU = 'keyboard passphrase one', POLL = 400;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const notePath = join(tmp, 'note.txt');
+    writeFileSync(notePath, 'a short note\n');
+    // what has the focus: an id, a control in a row as row:<name>:rowmenu or row:<name>:name, or 'nothing'
+    const focusOf = (d) => d.eval(`(() => { const a = document.activeElement; if (!a || a === document.body) return 'nothing';
+      const tr = a.closest('tr[data-id]'); if (a.id) return a.id;
+      return tr ? 'row:' + tr.querySelector('.name').textContent + ':' + (a.classList.contains('rowmenu') ? 'rowmenu' : 'name') : a.tagName.toLowerCase() + ':' + a.textContent.trim(); })()`);
+    const tabTo = async (d, want, mods = 0) => {
+      for (let i = 0; i < 40; i++) { await d.press('Tab', mods); if ((await focusOf(d)) === want) return; }
+      throw new Error(`${d.name}: Tab never reached ${want} (the focus is on ${await focusOf(d)})`);
+    };
+    const listed = (d, name) => d.eval(`[...document.querySelectorAll("#list .name")].some((e) => e.textContent === ${JSON.stringify(name)})`);
+    const U = await newDevice('U');
+    await U.view(1000, 760);
+    await U.open(baseU + '/');
+    await U.eval(`localStorage.setItem('evd.pollMs', '${POLL}'); true`);
+    await connect(U, baseU);
+    await U.waitFor(`document.getElementById("node").value === ${JSON.stringify(baseU)}`, 'node address (ux)');
+    await U.fill('#setup-code', SETUP); await U.fill('#pass', PU); await U.click('#btn-create');
+    await U.waitFor('document.getElementById("kit-secret")', 'Emergency Kit (ux)');
+    await U.click('#kit-saved'); await U.click('#btn-kit-continue');
+    await U.waitFor('document.getElementById("file-input")', 'drive (ux)');
+
+    // ---- the focus survives the sync every few seconds ----
+    // Tab to New. With nothing new from sync the list is not drawn again: the same button keeps the focus.
+    await sleep(POLL * 2);
+    await tabTo(U, 'btn-new');
+    await U.eval(`document.getElementById('btn-new').dataset.mark = 'kept'; true`);
+    await sleep(POLL * 3 + 200);
+    assert.equal(await focusOf(U), 'btn-new', 'the focus stays on New for three polls with nothing new');
+    assert.equal(await U.eval(`document.getElementById('btn-new').dataset.mark || ''`), 'kept', 'with nothing new from sync the list is not drawn again');
+    // a second tab of this browser: its changes reach U through the node, as another device's would
+    const U2 = await newDevice('U2', U.ctx);
+    await U2.view(1000, 760);
+    await U2.open(baseU + '/');
+    await U2.waitFor('document.getElementById("btn-unlock")', 'lock screen (U2)');
+    await U2.fill('#pass', PU); await U2.click('#btn-unlock');
+    await U2.waitFor('document.getElementById("file-input")', 'drive (U2)');
+    const fromU2 = async (name) => { await U2.click('#btn-new'); await pick(U2, 'mi-newfolder'); await askName(U2, name); };
+    const arrives = (name) => U.waitFor(`[...document.querySelectorAll("#list .name")].some((e) => e.textContent === ${JSON.stringify(name)})`, `${name} on U`, 20000);
+    // a change from the other tab: the list is drawn again with the new row, and the new New button has the focus
+    await fromU2('From the other tab'); await arrives('From the other tab');
+    assert.equal(await U.eval(`document.getElementById('btn-new').dataset.mark || ''`), '', 'the list was drawn again');
+    assert.equal(await focusOf(U), 'btn-new', 'after the redraw the focus is on New again');
+    // so Enter presses New (in the first round it pressed Lock): its menu opens
+    await U.press('Enter');
+    await menuOpen(U, 'New, by Enter');
+    assert.deepEqual(await U.eval(`[...document.querySelectorAll('.menu .mi')].map((b) => b.id)`), ['mi-newfolder', 'mi-newsheet', 'mi-upload']);
+    // while a menu is open, what sync brings waits: the menu stays
+    await fromU2('While the menu is open');
+    await sleep(POLL * 3 + 200);
+    assert.ok(await U.eval('!!document.querySelector(".menu")'), 'the menu stays open through polls');
+    assert.equal(await listed(U, 'While the menu is open'), false, 'not drawn while the menu is open');
+    // an upload that draws the list meanwhile replaces New; Escape still gives the focus back to New
+    await U.setFiles('#file-input', [notePath]);
+    await U.waitFor('[...document.querySelectorAll("#list .name")].some((e) => e.textContent === "note.txt")', 'the note uploaded');
+    await U.press('Escape'); await menuGone(U);
+    assert.equal(await focusOf(U), 'btn-new', 'Escape gives the focus back to New');
+    await arrives('While the menu is open');
+    assert.equal(await focusOf(U), 'btn-new', 'the change kept back is drawn after the menu closed; New keeps the focus');
+    // a control in a row keeps the focus through a redraw: found again by the row's id
+    await tabTo(U, 'row:From the other tab:rowmenu');
+    await fromU2('Second from the other tab'); await arrives('Second from the other tab');
+    assert.equal(await focusOf(U), 'row:From the other tab:rowmenu', 'the Actions button of the same row has the focus');
+    // the row with the focus deleted elsewhere: the focus goes to the list, never to another control
+    await tabTo(U, 'row:Second from the other tab:rowmenu');
+    await U2.eval('window.confirm = () => true; true');
+    await U2.eval(`[...document.querySelectorAll('#list tr')].find((r) => r.querySelector('.name').textContent === 'Second from the other tab').querySelector('.rowmenu').click()`);
+    await pick(U2, 'mi-delete');
+    await U.waitFor('![...document.querySelectorAll("#list .name")].some((e) => e.textContent === "Second from the other tab")', 'the deleted row gone on U', 20000);
+    assert.equal(await focusOf(U), 'listwrap', 'the focus is on the list, not on another control');
+    // at the foot: Lock keeps the focus and the page its scroll position, and Shift+Tab goes on from Lock
+    await U.view(1000, 240);
+    await tabTo(U, 'btn-lock');
+    const y = await U.eval('scrollY');
+    assert.ok(y > 0, 'the page is scrolled to the foot');
+    await fromU2('Third from the other tab'); await arrives('Third from the other tab');
+    assert.equal(await focusOf(U), 'btn-lock', 'Lock keeps the focus through a redraw');
+    assert.equal(await U.eval('scrollY'), y, 'the page keeps its scroll position');
+    await U.press('Tab', SHIFT);
+    assert.equal(await focusOf(U), 'btn-sync', 'Shift+Tab goes on from Lock');
+    // the focus put back after a redraw is not use: it must not keep an idle lock away (the idle timer of "Lock after a
+    // time without use", started here by hand; a use is written down within a quarter of the limit)
+    await U.eval(`import('./auth.js').then((a) => { a.watchIdle(20000, () => {}); return true; })`);
+    const stamped = await U.eval(`localStorage.getItem('evd.active')`);
+    await fromU2('Fourth from the other tab'); await arrives('Fourth from the other tab');
+    assert.equal(await focusOf(U), 'btn-sync', 'Sync keeps the focus through a redraw');
+    await sleep(5500);
+    assert.equal(await U.eval(`localStorage.getItem('evd.active')`), stamped, 'putting the focus back is not counted as use');
+    await U.eval(`import('./auth.js').then((a) => { a.stopIdle(); localStorage.removeItem('evd.active'); return true; })`);
+    await U.view(1000, 760);
+    console.log('browser test: ux focus through sync ok (no redraw without changes; after one the same New, row button or Lock has the focus, Enter presses New, scroll kept; a menu stays open through polls and Escape returns to New; a deleted row leaves the focus on the list)');
+  }
+  if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
   // ================= Remember: staying signed in (Labs "evd.labs.remember"), and the Secret Key out of plain storage =================
   // Its own node and browser profiles, so it runs first and alone with ONLY=remember. Names follow docs/DESIGN.md section 8 (a).

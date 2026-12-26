@@ -1259,15 +1259,20 @@ async function driveScreen({ newSheet = false } = {}) {
   if (!activeSheet) showRoute();
   startPoll();
 }
+// The list is drawn again only when sync brought something (the position moved), and not while a menu or dialog is
+// open: what it brought then waits (`stale`) until the next tick after it closes.
+let stale = false;
 function startPoll() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => guarded(async () => {
     const here = sameScreen(); // clearInterval does not stop a tick already waiting for sync
+    const before = engine.cursor();
     await sync();
     if (!here()) return;
+    if (engine.cursor() !== before) stale = true;
     if (activeSheet) activeSheet.refresh();
     else if (missing) { if (routeResolves()) showRoute(); } // the item may have synced since
-    else if (!document.querySelector('[data-editing], .menu')) render();
+    else if (stale && !document.querySelector('[data-editing], .menu')) render();
   }), pollMs());
 }
 
@@ -1296,8 +1301,35 @@ function openSheetEntry(e, { route = null } = {}) {
 function crumbs() {
   const parts = [];
   for (let id = cwd; id;) { const e = JSON.parse(engine.get(id)); parts.unshift(e); id = e.parent; }
-  return h('nav', { id: 'crumbs' }, h('a', { href: '#/', onclick: (ev) => { ev.preventDefault(); goFolder(''); } }, 'Drive'),
-    ...parts.flatMap((e) => [' / ', h('a', { href: hashFor('folder', e.id), onclick: (ev) => { ev.preventDefault(); goFolder(e.id); } }, e.name)]));
+  return h('nav', { id: 'crumbs' }, h('a', { href: '#/', 'data-crumb': '', onclick: (ev) => { ev.preventDefault(); goFolder(''); } }, 'Drive'),
+    ...parts.flatMap((e) => [' / ', h('a', { href: hashFor('folder', e.id), 'data-crumb': e.id, onclick: (ev) => { ev.preventDefault(); goFolder(e.id); } }, e.name)]));
+}
+
+/**
+ * Before the drive screen is drawn again: what has the focus, to find it in the new one by its id, its row's data-id
+ * (the Actions button or the name) or its crumb, and the scroll position. The returned function puts both back, the
+ * focus without scrolling. A control that is gone (its row was deleted, or another folder opened) leaves the focus on
+ * the list itself, never on another control, so the next Tab goes on from there.
+ */
+function keepFocus() {
+  const el = document.activeElement, x = scrollX, y = scrollY;
+  if (!el || el === document.body || !$app.contains(el) || !document.getElementById('listwrap')) return () => {};
+  const row = el.closest('tr[data-id]');
+  const find = () => {
+    if (el.id) return document.getElementById(el.id);
+    if (row) {
+      const now = [...$app.querySelectorAll('tr[data-id]')].find((t) => t.dataset.id === row.dataset.id);
+      return now && now.querySelector(el.classList.contains('rowmenu') ? '.rowmenu' : '.name');
+    }
+    if (el.dataset.crumb != null) return [...$app.querySelectorAll('[data-crumb]')].find((a) => a.dataset.crumb === el.dataset.crumb);
+    return null;
+  };
+  return () => {
+    if (el.isConnected) return;
+    const now = find() || document.getElementById('listwrap');
+    if (now) auth.withoutUse(() => now.focus({ preventScroll: true }));
+    scrollTo(x, y);
+  };
 }
 
 const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(1)} MB`);
@@ -1353,9 +1385,11 @@ function row(e) {
 async function syncRender() { const here = sameScreen(); await sync(); if (here()) render(); }
 
 function render() {
+  stale = false;
+  const restore = keepFocus();
   const entries = JSON.parse(engine.list(cwd || undefined));
   const byId = (tr) => { const id = tr && tr.dataset.id; return id ? entries.find((x) => x.id === id) : null; };
-  const wrap = h('div', { id: 'listwrap' },
+  const wrap = h('div', { id: 'listwrap', tabindex: '-1' },
     entries.length
       ? h('table', { id: 'list' }, h('tbody', {}, entries.map(row)))
       : h('div', { id: 'empty', class: 'empty' }, icon('folder', 'ico big'), h('p', {}, cwd ? 'This folder is empty.' : 'Your drive is empty.'), h('p', { class: 'muted' }, 'Right-click, or use New, to add a folder, a spreadsheet or files.')));
@@ -1380,6 +1414,7 @@ function render() {
       h('button', { id: 'btn-sync', onclick: () => guarded(async () => { await syncRender(); say('Synced.'); }) }, 'Sync now'),
       h('button', { id: 'btn-lock', onclick: () => { if (auth.labsOn()) return guarded(() => lockNow(true)); dropKeys(); unlockScreen(); } }, 'Lock'),
       showLogOut() ? h('button', { id: 'btn-logout', onclick: () => guarded(logOut) }, 'Log out') : ''));
+  restore();
 }
 
 async function upload(files) {

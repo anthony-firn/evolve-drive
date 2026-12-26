@@ -90,7 +90,9 @@ export function openMenu(x, y, items, { returnTo = document.activeElement, onEdg
     document.removeEventListener('keydown', onKey, true);
     removeEventListener('resize', close); removeEventListener('blur', close);
     if (onClose) onClose();
-    if (returnTo && returnTo.isConnected && returnTo.focus) returnTo.focus();
+    // the page may have been drawn again while the menu was open: the control with the same id then gets the focus
+    const back = returnTo && (returnTo.isConnected ? returnTo : returnTo.id ? document.getElementById(returnTo.id) : null);
+    if (back && back.focus) back.focus();
   };
   const away = (ev) => { if (!el.contains(ev.target)) close(); };
   const act = (it) => {

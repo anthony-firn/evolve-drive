@@ -299,13 +299,21 @@ function stamp(now) {
   if (now || since >= gap) write(); else idle.trail = setTimeout(write, gap - since);
 }
 // Use after the limit (the first touch after the computer slept, before the timer ran) locks rather than counting.
+let quiet = false;
 for (const t of ['keydown', 'pointerdown', 'pointermove', 'wheel', 'focus', 'click', 'input']) {
   addEventListener(t, () => {
+    if (quiet) return;
     if (idle && Date.now() - idle.last > idle.ms) checkIdle();
     if (idle) { idle.last = Date.now(); stamp(false); }
   }, { capture: true, passive: true });
 }
 document.addEventListener('visibilitychange', checkIdle);
+/** Runs `fn` (which may move the focus) without counting it as use: the page putting the focus back after it drew
+ *  the list again for a sync is not someone using it, so it must not keep Drive from locking. */
+export function withoutUse(fn) {
+  quiet = true;
+  try { return fn(); } finally { quiet = false; }
+}
 
 // ---- other tabs ----
 let chan = null;
