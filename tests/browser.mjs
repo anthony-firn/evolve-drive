@@ -1157,10 +1157,19 @@ try {
     console.log('browser test: remember never_forget_survives_refresh ok (Labs switch keeps the sign-in at once, refresh and new tab open without the passphrase, W not extractable, record holds only D)');
 
     // ---- lock_in_one_tab_locks_all ----
-    await R.click('#btn-lock');
+    await R.eval(`document.getElementById('btn-lock').focus(); true`); await R.press('Enter'); // Lock, with the keyboard
     await locked(R, 'Lock'); await locked(R3, 'Lock in one tab locks the other');
     await locked(R5, 'and a tab opened before the switch was ticked (F1)');
     await statusHas(R3, 'Locked in another tab.', 'the other tab says why');
+    // a lock this tab did not start may come while someone types in it: the lock screen's first line takes the focus,
+    // not the passphrase field, so those keys go nowhere and Enter tries no passphrase; one Tab reaches the field
+    assert.equal(await R.eval('document.activeElement && document.activeElement.id'), 'pass', 'Lock pressed here: the passphrase field has the focus');
+    assert.equal(await R3.eval(`document.activeElement === document.querySelector('section > p')`), true, 'locked from another tab: the first line has the focus');
+    await R3.type('abc'); await R3.press('Enter'); await sleep(300);
+    assert.equal(await R3.eval(`document.getElementById('pass').value`), '', 'keys typed then go nowhere');
+    assert.equal(await R3.text('#status'), 'Locked in another tab.', 'and Enter tries no passphrase');
+    await R3.press('Tab');
+    assert.equal(await R3.eval('document.activeElement.id'), 'pass', 'one Tab reaches the field');
     assert.equal(await record(R), null, 'Lock deletes the kept sign-in');
     await R3.reload();
     assert.equal(await signedIn(R3, 'refresh after Lock'), false, 'a refresh after Lock asks');
@@ -1201,6 +1210,7 @@ try {
     for (let i = 0; i < 16; i++) { await R.mouse('mouseMoved', 200 + i * 3, 300, { buttons: 0 }); await sleep(450); } // 7 s of use, past the 5 s limit
     assert.ok((await R.eval(isUnlocked)) && (await R3.eval(isUnlocked)), 'use in one tab keeps both open past the limit');
     await locked(R, 'idle lock', 15000); await locked(R3, 'idle lock in the other tab', 15000);
+    assert.notEqual(await R.eval('document.activeElement && document.activeElement.id'), 'pass', 'an idle lock does not put the focus in the passphrase field');
     await locked(R5, 'idle lock in the tab from before the switch (F1)', 15000);
     assert.equal(await record(R), null, 'an idle lock deletes the record');
     assert.ok(/Locked after a time without use|Locked in another tab/.test(await R.text('#status')));

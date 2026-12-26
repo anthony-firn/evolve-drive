@@ -424,7 +424,8 @@ function dropKeys(seal) {
 /**
  * Lock with Remember on. `here`: this tab decided, so the lock is stamped, the records and cookie go and the other tabs
  * are told, before anything else; otherwise another tab did that already. Then the keys leave memory, and changes not
- * yet sent are kept (sealed by the engine before it is freed) for the next unlock.
+ * yet sent are kept (sealed by the engine before it is freed) for the next unlock. `why`, said on the lock screen, is
+ * given exactly for the locks the person did not start here (another tab, a time without use).
  */
 async function lockNow(here, why = '', out = false) {
   // "Open with a tap": the record holds only P, so it outlives the lock. The tab that locks keeps it again after the lock
@@ -435,7 +436,7 @@ async function lockNow(here, why = '', out = false) {
   dropKeys(auth.labsOn() ? (e) => {
     try { if (e.hasUnsent()) kept = { account: e.accountId(), bytes: e.exportCache() }; } catch { lost = true; }
   } : null);
-  unlockScreen();
+  unlockScreen(null, { notMine: !!why });
   say(why);
   await gone;
   if (tap && tap.share) {
@@ -711,13 +712,20 @@ const lockedLine = () => h('p', {}, mode === 'local' ? 'Locked. Stored in this b
 // On the lock screen of a device with a passkey: the way in without it.
 const lostLine = () => h('p', { class: 'muted', id: 'passkey-lost' }, passkey.LOST, ' ',
   h('button', { id: 'btn-passkey-kit', class: 'link', onclick: () => (mode === 'local' ? localKitScreen() : recoverScreen({ lost: true })) }, 'Use my Emergency Kit'));
-/** `held`: a Tap already made on the screen before (its record could not be used), so the passphrase is enough now. */
-function unlockScreen(held = null) {
+/**
+ * `held`: a Tap already made on the screen before (its record could not be used), so the passphrase is enough now.
+ * `notMine`: a lock this person did not start here (another tab, a time without use). It can come while they type in a
+ * cell or a dialog, so the first line takes the focus, not the passphrase field: the next keys go nowhere and Enter
+ * tries no passphrase. One Tab reaches the field. A lock they started (Lock, Log out) puts the focus in the field.
+ */
+function unlockScreen(held = null, { notMine = false } = {}) {
   const note = h('p', { class: 'muted', id: 'remember-unlock' });
   if (auth.labsOn()) rememberMode().then((e) => { note.textContent = auth.unlockNote(e); });
   const tapToo = hasPasskey();
+  const line = lockedLine();
+  if (notMine) { line.tabIndex = -1; line.dataset.autofocus = ''; }
   show(h('section', {},
-    lockedLine(),
+    line,
     form(() => guarded(async () => {
       const pass = document.getElementById('pass').value, sealed = localStorage.getItem(LS.device);
       if (!passkey.needsPasskey(sealed)) {
