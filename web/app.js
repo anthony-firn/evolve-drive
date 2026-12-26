@@ -259,8 +259,24 @@ const term = (plain, technical) => [plain, ' ', h('small', { class: 'term' }, te
 const SETUP_LABEL = () => term('Setup code, from whoever set up your storage server', '(setup code of the node)');
 // A screen's fields in a real form, so Enter in any of them presses its main button. `submit` runs on the submit event
 // only: the main button is type="submit" (the first in the form), every other button in it type="button". It never
-// navigates: preventDefault, method="dialog" outside a dialog, and the page policy's form-action 'none'.
-const form = (submit, ...kids) => h('form', { method: 'dialog', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); submit(); } }, ...kids);
+// navigates: preventDefault, method="dialog" outside a dialog, and the page policy's form-action 'none'. One submit at
+// a time: while `submit` runs (it returns its promise) the main button is disabled and another submit is ignored, so a
+// held Enter cannot unlock twice (the first engine left unfreed) or answer one pairing code twice.
+const form = (submit, ...kids) => {
+  let busy = false;
+  const f = h('form', { method: 'dialog', novalidate: true, onsubmit: async (ev) => {
+    ev.preventDefault();
+    if (busy) return;
+    busy = true;
+    const b = f.querySelector('button[type="submit"]'), had = !!b && document.activeElement === b;
+    if (b) b.disabled = true;
+    try { await submit(); } finally {
+      busy = false;
+      if (b) { b.disabled = false; if (had && b.isConnected && document.activeElement === document.body) b.focus(); } // a disabled button loses the focus
+    }
+  } }, ...kids);
+  return f;
+};
 
 async function start() {
   node = localStorage.getItem(LS.node) || '';

@@ -376,8 +376,21 @@ try {
     await typeIn(U, 'pass', 'not the passphrase'); await U.press('Enter');
     await statusSays(U, '/wrong passphrase/', 'Enter on the lock screen tries the passphrase');
     assert.ok(await U.eval('!!document.getElementById("btn-unlock")'), 'still locked');
+    // a held Enter repeats: the passphrase is tried once, not twice side by side (sync is slowed so the first try is
+    // still running when the second Enter comes)
+    await U.eval(`(() => { window.__unlocking = 0;
+      new MutationObserver((rs) => { for (const r of rs) for (const n of r.addedNodes) if (n.textContent === 'Unlocking...') window.__unlocking++; }).observe(document.getElementById('status'), { childList: true });
+      const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { if (/\\/updates\\?after=/.test(String(url))) await new Promise((r) => setTimeout(r, 500)); return real(url, opts); };
+      return true; })()`);
     await U.fill('#pass', ''); await typeIn(U, 'pass', PU); await U.press('Enter');
+    const waiting = await U.eval('document.getElementById("btn-unlock")?.disabled');
+    await U.press('Enter');
     await U.waitFor('document.getElementById("file-input")', 'Enter on the lock screen unlocks');
+    await sleep(800);
+    assert.equal(await U.eval('window.__unlocking'), 1, 'two quick Enters unlock once');
+    assert.equal(waiting, true, 'Unlock is disabled while the first try runs');
+    await U.eval('window.fetch = window.__realFetch; true');
     // Change passphrase (Labs): two different new passphrases are refused, nothing changes
     await U.eval(`localStorage.setItem('evd.labs.changePassphrase', 'on'); true`);
     await U.click('#btn-sync'); await U.waitFor('document.getElementById("btn-change-pass")', 'Change passphrase shown');
