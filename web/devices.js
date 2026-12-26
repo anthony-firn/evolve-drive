@@ -34,6 +34,7 @@ export function ago(secs, now = Date.now() / 1000) {
   return day(secs);
 }
 
+let screens = 0; // Devices screens opened; Back counts too, as no Devices screen
 /**
  * Draws the screen. `api`: { h, show, say, sameScreen(), engine(), call(method, path), acct(), sync(), back(), rename(), labs,
  * remember }.
@@ -45,12 +46,15 @@ export function ago(secs, now = Date.now() / 1000) {
  */
 export async function devicesScreen(api) {
   const { h, show, say } = api;
+  const self = ++screens;
   let confirming = null; // the key whose Revoke is waiting for a second click
-  // Each drawing waits for the node and the sections first. One that ends after the screen changed (Back was pressed,
-  // Drive locked, the drive list came back) draws nothing, so a late drawing never brings Devices back.
-  let left = false, drawn = null;
+  // Each drawing waits for the node and the sections first, and drawings can overlap (a switch, then Rename). Only the
+  // newest drawing of the newest Devices screen is shown, whichever ends first, and only while that screen is still up:
+  // the first drawing while the screen it started on is (Back, a lock or the drive list may come first), later ones
+  // while this screen's last drawing is on the page. So a late drawing never brings Devices back.
+  let drawing = 0, drawn = null;
   const draw = async () => {
-    const here = api.sameScreen();
+    const n = ++drawing, here = api.sameScreen();
     await api.sync(); // labels arrive with the drive
     const eng = api.engine();
     const me = eng.devicePub();
@@ -82,7 +86,7 @@ export async function devicesScreen(api) {
     const signIn = api.remember && rememberOn() ? await signInSection(api) : '';
     const codes = api.codes && api.codes.on() ? await api.codes.section(list.filter((d) => d.device !== me).map((d) => deviceName(d.device, labels))) : '';
     const keys = api.passkey && api.passkey.shown() ? await api.passkey.section() : '';
-    if (left || !here() || (drawn && !drawn.isConnected)) return;
+    if (self !== screens || n !== drawing || (drawn ? !drawn.isConnected : !here())) return;
     show(drawn = h('section', {},
       h('h2', {}, 'Devices'),
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),
@@ -102,7 +106,7 @@ export async function devicesScreen(api) {
       api.passkey ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-passkey', checked: api.passkey.on(),
         onchange: (ev) => { api.passkey.set(ev.target.checked); draw().catch((e) => say(String(e.message || e), true)); } }),
         ' Labs: unlock with a passkey as well as your passphrase (still being tested; this browser only; a passkey you add keeps being asked for until you remove it)')) : '',
-      h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => { left = true; api.back(); } }, 'Back'))));
+      h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => { screens++; api.back(); } }, 'Back'))));
   };
   const doRevoke = async (key, name) => {
     confirming = null;

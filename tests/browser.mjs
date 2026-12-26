@@ -786,6 +786,22 @@ try {
     await W.eval(`window.fetch = window.__realFetch; localStorage.removeItem('evd.labs.passkey'); true`);
     console.log('browser test: ux Devices late redraw ok (a switch\'s redraw that ends after Back leaves the drive on screen)');
 
+    // ---- two drawings of Devices overlap: the newer one is shown, though the older one ends first ----
+    await W.click('#btn-devices'); await W.waitFor('document.getElementById("labs-passkey")', 'Devices (overlap)');
+    await W.eval(`(() => { const real = window.__realFetch = window.fetch; let n = 0;
+      window.fetch = async (u, o) => { if (/\\/devices$/.test(String(u))) await new Promise((r) => setTimeout(r, ++n === 1 ? 1000 : 2500)); return real(u, o); }; return true; })()`);
+    await W.click('#labs-passkey'); // the first drawing reads the device names now; its device list comes in 1 s
+    await sleep(300);
+    await W.click('.dev-rename'); await W.waitFor('document.getElementById("ask-input")', 'rename (overlap)');
+    await W.eval(`document.getElementById('ask-input').value = 'Desk laptop'; document.getElementById('ask-ok').click(); true`);
+    // the drawing after the rename gets its list in 2.5 s, after the first one ended
+    await W.waitFor('document.querySelector("tr.dev .dev-label")?.textContent === "Desk laptop"', 'the newer drawing, with the new name', 8000);
+    assert.equal(await W.eval('!!document.getElementById("btn-passkey-add")'), true, 'and the switch\'s section');
+    await W.eval(`window.fetch = window.__realFetch; true`);
+    await W.click('#labs-passkey'); await W.waitFor('!document.getElementById("btn-passkey-add")', 'passkey section gone (overlap)');
+    await W.click('#btn-devices-back'); await W.waitFor('document.getElementById("file-input")', 'back at the drive (overlap)');
+    console.log('browser test: ux Devices overlapping redraws ok (a redraw that started later is shown even when an earlier one ends first)');
+
     // ---- a form screen's first field is described by the text above it, which the focus skipped ----
     const described = (d) => d.eval(`(() => { const a = document.activeElement, ids = (a.getAttribute('aria-describedby') || '').split(' ').filter(Boolean);
       return [a.id, ids.map((i) => document.getElementById(i).textContent).join(' | ')]; })()`);
