@@ -253,6 +253,10 @@ async function probeNode(url) {
 // ---- screens ----
 // Said next to every passphrase field that protects this device.
 const DEVICE_NOTE = 'This device keeps your Secret Key locked inside its keys, so on this device your passphrase alone protects your files: make it a strong one.';
+// A screen's fields in a real form, so Enter in any of them presses its main button. `submit` runs on the submit event
+// only: the main button is type="submit" (the first in the form), every other button in it type="button". It never
+// navigates: preventDefault, method="dialog" outside a dialog, and the page policy's form-action 'none'.
+const form = (submit, ...kids) => h('form', { method: 'dialog', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); submit(); } }, ...kids);
 
 async function start() {
   node = localStorage.getItem(LS.node) || '';
@@ -567,30 +571,32 @@ function localScreen({ sheet = false } = {}) {
   show(h('section', {},
     h('h2', {}, sheet ? 'Start a spreadsheet in this browser' : 'Start in this browser'),
     h('p', { class: 'muted' }, 'Clearing this site\'s data in your browser deletes the drive. Keep the Emergency Kit and use "Move to a node" when you want backups or a second device.'),
-    h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
-    h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
-    h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
-    h('div', {}, h('button', { id: 'btn-create-local', onclick: () => guarded(createLocal) }, sheet ? 'Create spreadsheet' : 'Create drive'), h('button', { onclick: welcomeScreen }, 'Back'))));
+    form(() => guarded(createLocal),
+      h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
+      h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
+      h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+      h('div', {}, h('button', { id: 'btn-create-local', type: 'submit' }, sheet ? 'Create spreadsheet' : 'Create drive'), h('button', { type: 'button', onclick: welcomeScreen }, 'Back')))));
 }
 
 function nodeScreen() {
   landOnSheet = false;
   show(h('section', {},
     h('h2', {}, 'Connect to your node'),
-    nodeField(),
-    h('h3', {}, 'New here'),
-    h('label', { for: 'setup-code' }, 'Setup code of the node'),
-    h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
-    h('p', { class: 'muted' }, 'The node prints it in its log when it first starts (and keeps it in its data folder as setup-code). It is asked once, to create the drive.'),
-    h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
-    h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
-    h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
-    h('div', {}, h('button', { id: 'btn-create', onclick: () => guarded(createAccount) }, 'Create drive')),
-    h('h3', {}, 'Already have a drive'),
-    h('div', {},
-      h('button', { id: 'btn-pair-new', onclick: () => guarded(pairNewDevice) }, 'Add this device with a code'),
-      h('button', { id: 'btn-recover', onclick: recoverScreen }, 'Use my Emergency Kit'),
-      h('button', { onclick: welcomeScreen }, 'Back'))));
+    form(() => guarded(createAccount),
+      nodeField(),
+      h('h3', {}, 'New here'),
+      h('label', { for: 'setup-code' }, 'Setup code of the node'),
+      h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+      h('p', { class: 'muted' }, 'The node prints it in its log when it first starts (and keeps it in its data folder as setup-code). It is asked once, to create the drive.'),
+      h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
+      h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
+      h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+      h('div', {}, h('button', { id: 'btn-create', type: 'submit' }, 'Create drive')),
+      h('h3', {}, 'Already have a drive'),
+      h('div', {},
+        h('button', { id: 'btn-pair-new', type: 'button', onclick: () => guarded(pairNewDevice) }, 'Add this device with a code'),
+        h('button', { id: 'btn-recover', type: 'button', onclick: recoverScreen }, 'Use my Emergency Kit'),
+        h('button', { type: 'button', onclick: welcomeScreen }, 'Back')))));
 }
 
 function newEngine(pass) {
@@ -661,11 +667,7 @@ function unlockScreen(held = null) {
   const tapToo = hasPasskey();
   show(h('section', {},
     lockedLine(),
-    h('label', { for: 'pass' }, 'Passphrase'),
-    h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),
-    tapToo ? h('p', { class: 'muted', id: 'passkey-unlock' }, passkey.ASKS) : '',
-    auth.labsOn() ? note : '',
-    h('div', {}, h('button', { id: 'btn-unlock', onclick: () => guarded(async () => {
+    form(() => guarded(async () => {
       const pass = document.getElementById('pass').value, sealed = localStorage.getItem(LS.device);
       if (!passkey.needsPasskey(sealed)) {
         say('Unlocking...');
@@ -687,14 +689,19 @@ function unlockScreen(held = null) {
       }
       say('');
       await opened(true);
-    }) }, 'Unlock'),
-    h('button', { id: 'btn-forget', onclick: () => {
-      const msg = mode === 'local'
-        ? 'Remove this device\'s keys? The encrypted drive stays in this browser, but you will not be able to open it without the keys. Only do this if you have your Emergency Kit.'
-        : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
-      if (confirm(msg)) { forgetDevice().catch(() => {}); node = ''; welcomeScreen(); }
-    } }, 'Remove this device'),
-    showLogOut() ? h('button', { id: 'btn-logout-locked', onclick: () => guarded(logOut) }, 'Log out') : ''),
+    }),
+      h('label', { for: 'pass' }, 'Passphrase'),
+      h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),
+      tapToo ? h('p', { class: 'muted', id: 'passkey-unlock' }, passkey.ASKS) : '',
+      auth.labsOn() ? note : '',
+      h('div', {}, h('button', { id: 'btn-unlock', type: 'submit' }, 'Unlock'),
+      h('button', { id: 'btn-forget', type: 'button', onclick: () => {
+        const msg = mode === 'local'
+          ? 'Remove this device\'s keys? The encrypted drive stays in this browser, but you will not be able to open it without the keys. Only do this if you have your Emergency Kit.'
+          : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
+        if (confirm(msg)) { forgetDevice().catch(() => {}); node = ''; welcomeScreen(); }
+      } }, 'Remove this device'),
+      showLogOut() ? h('button', { id: 'btn-logout-locked', type: 'button', onclick: () => guarded(logOut) }, 'Log out') : '')),
     tapToo ? lostLine() : ''));
   holdTap(held);
 }
@@ -743,11 +750,7 @@ function recoverScreen({ lost = false } = {}) {
   show(h('section', {},
     h('h2', {}, lost ? 'Use your Emergency Kit' : 'Sign in with the Emergency Kit'),
     lost ? h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the Secret Key from your Emergency Kit and the passphrase that goes with it.') : '',
-    nodeField(),
-    h('label', { for: 'rec-account' }, 'Account'), h('input', { id: 'rec-account', type: 'text', value: account }),
-    h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text' }),
-    h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
-    h('div', {}, h('button', { id: 'btn-recover-go', onclick: () => guarded(async () => {
+    form(() => guarded(async () => {
       await readNode();
       const acc = document.getElementById('rec-account').value.trim();
       const secret = document.getElementById('rec-secret').value;
@@ -783,7 +786,12 @@ function recoverScreen({ lost = false } = {}) {
       await driveScreen();
       if (lost) say('Signed in with your Emergency Kit. This device has new keys: under Devices, revoke its old entry.');
       if (held.code) { afterCode(held.code); registerOut(); }
-    }) }, 'Sign in'), h('button', { id: 'btn-recover-back', onclick: () => { kitHeld = null; if (lost) unlockScreen(); else nodeScreen(); } }, 'Back'))));
+    }),
+      nodeField(),
+      h('label', { for: 'rec-account' }, 'Account'), h('input', { id: 'rec-account', type: 'text', value: account }),
+      h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text' }),
+      h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
+      h('div', {}, h('button', { id: 'btn-recover-go', type: 'submit' }, 'Sign in'), h('button', { id: 'btn-recover-back', type: 'button', onclick: () => { kitHeld = null; if (lost) unlockScreen(); else nodeScreen(); } }, 'Back')))));
 }
 
 /** A lost passkey on a browser-only drive: the Kit (Secret Key and passphrase) opens the keyring kept in this browser. */
@@ -791,9 +799,7 @@ function localKitScreen() {
   show(h('section', {},
     h('h2', {}, 'Use your Emergency Kit'),
     h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the Secret Key from your Emergency Kit and your passphrase.'),
-    h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
-    h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password', autocomplete: 'current-password' }),
-    h('div', {}, h('button', { id: 'btn-recover-go', onclick: () => guarded(async () => {
+    form(() => guarded(async () => {
       const secret = document.getElementById('rec-secret').value, pass = document.getElementById('rec-pass').value;
       let acc = localStorage.getItem(LS.local) || '';
       if (!/^[0-9a-f]{64}$/.test(acc)) try { acc = JSON.parse(localStorage.getItem(LS.device)).account; } catch { /* below */ }
@@ -825,7 +831,10 @@ function localKitScreen() {
       say('');
       await opened(true);
       say('Signed in with your Emergency Kit. This device has new keys.');
-    }) }, 'Sign in'), h('button', { id: 'btn-recover-back', onclick: () => unlockScreen() }, 'Back'))));
+    }),
+      h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+      h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password', autocomplete: 'current-password' }),
+      h('div', {}, h('button', { id: 'btn-recover-go', type: 'submit' }, 'Sign in'), h('button', { id: 'btn-recover-back', type: 'button', onclick: () => unlockScreen() }, 'Back')))));
 }
 
 // ---- passkeys (Labs; web/passkey.js, docs/DESIGN.md "Signing in") ----
@@ -1154,20 +1163,20 @@ async function pairNewDevice(older = false) {
     try { e = p.accept(JSON.stringify(grant)); } catch { await fail(PAIR_FAIL); return; }
     pairRun++;
     document.getElementById('pair-wait').textContent = 'Paired. This device now has the keys.';
-    document.getElementById('pair-confirm').replaceChildren(
+    document.getElementById('pair-confirm').replaceChildren(form(() => guarded(async () => {
+      const pass = document.getElementById('pair-pass').value;
+      if (pass.trim().length < 8) { say('Use at least 8 characters.', true); return; }
+      engine = e; openedAt = Date.now();
+      try { engine.setDeviceLabel(document.getElementById('pair-label').value); } catch { /* the name is optional */ }
+      saveDevice(pass);
+      await driveScreen();
+    }),
       h('label', { for: 'pair-pass' }, 'Choose a passphrase for this device (8 or more characters)'),
       h('input', { id: 'pair-pass', type: 'password', autocomplete: 'new-password' }),
       h('label', { for: 'pair-label' }, 'Name for this device (shown in the Devices list of your other devices; kept inside your encrypted drive)'),
       h('input', { id: 'pair-label', type: 'text', autocomplete: 'off', maxlength: '60', value: defaultLabel() }),
       h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
-      h('div', {}, h('button', { id: 'btn-pair-confirm', onclick: () => guarded(async () => {
-        const pass = document.getElementById('pair-pass').value;
-        if (pass.trim().length < 8) { say('Use at least 8 characters.', true); return; }
-        engine = e; openedAt = Date.now();
-        try { engine.setDeviceLabel(document.getElementById('pair-label').value); } catch { /* the name is optional */ }
-        saveDevice(pass);
-        await driveScreen();
-      }) }, 'Finish')));
+      h('div', {}, h('button', { id: 'btn-pair-confirm', type: 'submit' }, 'Finish'))));
   });
 }
 
@@ -1517,11 +1526,12 @@ function changePassScreen() {
   show(h('section', {},
     h('h2', {}, 'Change passphrase'),
     h('p', {}, 'The new passphrase opens your drive with your Emergency Kit on a new device, and unlocks this device. Your Secret Key and your files stay the same. Your other signed-in devices keep unlocking with their own passphrase.'),
-    field('cp-old', 'Current passphrase (the one that works with your Emergency Kit)', 'current-password'),
-    field('cp-new', 'New passphrase (8 or more characters)', 'new-password'),
-    field('cp-new2', 'New passphrase again', 'new-password'),
-    h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
-    h('div', {}, h('button', { id: 'btn-cp-go', onclick: () => guarded(changePassphrase) }, 'Change passphrase'), h('button', { id: 'btn-cp-back', onclick: () => driveScreen() }, 'Back'))));
+    form(() => guarded(changePassphrase),
+      field('cp-old', 'Current passphrase (the one that works with your Emergency Kit)', 'current-password'),
+      field('cp-new', 'New passphrase (8 or more characters)', 'new-password'),
+      field('cp-new2', 'New passphrase again', 'new-password'),
+      h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
+      h('div', {}, h('button', { id: 'btn-cp-go', type: 'submit' }, 'Change passphrase'), h('button', { id: 'btn-cp-back', type: 'button', onclick: () => driveScreen() }, 'Back')))));
 }
 
 async function changePassphrase() {
@@ -1611,10 +1621,11 @@ function approveScreen() {
   show(h('section', {},
     h('h2', {}, 'Add a device'),
     h('p', {}, 'On the new device choose "Connect to your node", then "Add this device with a code", and type the code it shows here. Only that code lets it in; it is checked on both devices before anything is shared.'),
-    h('label', { for: 'approve-code' }, 'Code'), h('input', { id: 'approve-code', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'ABCD-EFGH-JKLM' }),
-    h('p', { class: 'muted' }, 'A lost or stolen device keeps the keys it already has. Treat it as compromising the whole account until key rotation exists (not built yet).'),
-    h('div', { id: 'approve-result' }),
-    h('div', {}, h('button', { id: 'btn-approve-lookup', onclick: () => guarded(approveLookup) }, 'Continue'), h('button', { onclick: () => driveScreen() }, 'Back'))));
+    form(() => guarded(approveLookup),
+      h('label', { for: 'approve-code' }, 'Code'), h('input', { id: 'approve-code', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'ABCD-EFGH-JKLM' }),
+      h('p', { class: 'muted' }, 'A lost or stolen device keeps the keys it already has. Treat it as compromising the whole account until key rotation exists (not built yet).'),
+      h('div', { id: 'approve-result' }),
+      h('div', {}, h('button', { id: 'btn-approve-lookup', type: 'submit' }, 'Continue'), h('button', { type: 'button', onclick: () => driveScreen() }, 'Back')))));
 }
 
 async function approveLookup() {
@@ -1628,7 +1639,7 @@ async function approveLookup() {
   }
   if (req.v == null) { // an older app: nothing is answered unless chosen
     result.replaceChildren(h('p', { class: 'warn', id: 'approve-older' }, PAIR_OLDER),
-      h('div', {}, h('button', { id: 'btn-approve-older', onclick: () => guarded(() => approveAnswer(code, np, req, true, result)) }, PAIR_OLDER_OK)));
+      h('div', {}, h('button', { id: 'btn-approve-older', type: 'button', onclick: () => guarded(() => approveAnswer(code, np, req, true, result)) }, PAIR_OLDER_OK)));
     return;
   }
   await approveAnswer(code, np, req, false, result);
@@ -1665,11 +1676,12 @@ function moveScreen() {
   show(h('section', {},
     h('h2', {}, 'Move to a node'),
     h('p', {}, 'Copies this encrypted drive (keys sealed as before, every file and every change, in order) to your node, then uses the node from now on. Nothing is decrypted on the way.'),
-    nodeField(),
-    h('label', { for: 'setup-code' }, 'Setup code of the node'),
-    h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
-    h('p', { id: 'move-progress', class: 'muted' }),
-    h('div', {}, h('button', { id: 'btn-move-go', onclick: () => guarded(moveToNode) }, 'Move'), h('button', { onclick: () => driveScreen() }, 'Back'))));
+    form(() => guarded(moveToNode),
+      nodeField(),
+      h('label', { for: 'setup-code' }, 'Setup code of the node'),
+      h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+      h('p', { id: 'move-progress', class: 'muted' }),
+      h('div', {}, h('button', { id: 'btn-move-go', type: 'submit' }, 'Move'), h('button', { type: 'button', onclick: () => driveScreen() }, 'Back')))));
 }
 
 async function moveToNode() {

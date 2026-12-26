@@ -235,6 +235,7 @@ try {
     await U.waitFor(`document.getElementById("node").value === ${JSON.stringify(baseU)}`, 'node address (ux)');
     await U.fill('#setup-code', SETUP); await U.fill('#pass', PU); await U.click('#btn-create');
     await U.waitFor('document.getElementById("kit-secret")', 'Emergency Kit (ux)');
+    const uKit = { account: await U.text('#kit-account'), secret: await U.text('#kit-secret') };
     await U.click('#kit-saved'); await U.click('#btn-kit-continue');
     await U.waitFor('document.getElementById("file-input")', 'drive (ux)');
 
@@ -351,6 +352,73 @@ try {
     await openedBudget('double-click on the row', 4);
     assert.equal(await U.eval(`${rowOf('budget.csv')}.querySelector('.sz').textContent`), csvSize, 'the file itself stays as it was');
     console.log('browser test: ux open a .csv file ok (Open as spreadsheet first in its menu, not for other files; Enter on its name and a double-click open it; one new spreadsheet with the rows each time, the file kept)');
+
+    // ---- Enter in a field presses the screen's main button, on every screen with fields ----
+    const typeIn = async (d, id, text) => { await d.eval(`document.getElementById(${JSON.stringify(id)}).focus(); true`); await d.type(text); };
+    const statusSays = (d, re, what) => d.waitFor(`${re}.test(document.getElementById("status").textContent)`, what);
+    // the lock screen: a wrong passphrase is refused, the right one opens the drive
+    await U.click('#btn-lock');
+    await U.waitFor('document.getElementById("btn-unlock")', 'lock screen (Enter)');
+    await typeIn(U, 'pass', 'not the passphrase'); await U.press('Enter');
+    await statusSays(U, '/wrong passphrase/', 'Enter on the lock screen tries the passphrase');
+    assert.ok(await U.eval('!!document.getElementById("btn-unlock")'), 'still locked');
+    await U.fill('#pass', ''); await typeIn(U, 'pass', PU); await U.press('Enter');
+    await U.waitFor('document.getElementById("file-input")', 'Enter on the lock screen unlocks');
+    // Change passphrase (Labs): two different new passphrases are refused, nothing changes
+    await U.eval(`localStorage.setItem('evd.labs.changePassphrase', 'on'); true`);
+    await U.click('#btn-sync'); await U.waitFor('document.getElementById("btn-change-pass")', 'Change passphrase shown');
+    await U.click('#btn-change-pass'); await U.waitFor('document.getElementById("cp-old")', 'Change passphrase screen');
+    await typeIn(U, 'cp-old', PU); await U.press('Tab'); await U.type('new passphrase one'); await U.press('Tab'); await U.type('new passphrase two');
+    await U.press('Enter');
+    await statusSays(U, '/two new passphrases are not the same/', 'Enter on Change passphrase submits it');
+    await U.click('#btn-cp-back'); await U.waitFor('document.getElementById("file-input")', 'back from Change passphrase');
+    await U.eval(`localStorage.removeItem('evd.labs.changePassphrase'); true`);
+    // a passkey's passphrase dialog (Labs): Enter checks the passphrase
+    await U.eval(`localStorage.setItem('evd.labs.passkey', 'on'); true`);
+    await U.click('#btn-devices'); await U.waitFor('document.getElementById("btn-passkey-add")', 'Add a passkey');
+    await U.click('#btn-passkey-add'); await U.waitFor('document.activeElement && document.activeElement.id === "pk-pass"', 'the passphrase dialog');
+    await U.type('not the passphrase'); await U.press('Enter');
+    await statusSays(U, '/wrong passphrase/', 'Enter in the passkey passphrase dialog checks it');
+    assert.equal(await U.eval('!!document.getElementById("pk-pass")'), false, 'the dialog closed');
+    assert.deepEqual(await U.eval('JSON.parse(localStorage.getItem("evd.device")).v'), 2, 'no passkey added');
+    await U.eval(`localStorage.removeItem('evd.labs.passkey'); true`);
+    await U.click('#btn-devices-back'); await U.waitFor('document.getElementById("file-input")', 'back from Devices');
+    // pairing: the code on Add a device, then the new device's passphrase
+    const W = await newDevice('W');
+    await W.view(1000, 760);
+    await connect(W, baseU);
+    await W.click('#btn-pair-new'); await W.waitFor('document.getElementById("pair-code")', 'pairing code (Enter)');
+    const wCode = await W.text('#pair-code');
+    await U.click('#btn-add-device'); await U.waitFor('document.getElementById("approve-code")', 'Add a device (Enter)');
+    await typeIn(U, 'approve-code', wCode); await U.press('Enter');
+    await W.waitFor('document.getElementById("pair-pass")', 'Enter on Add a device sends the code');
+    await typeIn(W, 'pair-pass', 'paired passphrase one'); await W.press('Enter');
+    await W.waitFor('document.getElementById("file-input")', 'Enter on the new device finishes pairing');
+    await U.waitFor('document.getElementById("btn-add-device") && document.getElementById("status").textContent.includes("Device added")', 'U finished approving (Enter)');
+    // the node screen and the Emergency Kit: Create drive is tried (this node holds a drive already), then Sign in
+    const V = await newDevice('V');
+    await V.view(1000, 760);
+    await connect(V, baseU);
+    await V.waitFor(`document.getElementById("node").value === ${JSON.stringify(baseU)}`, 'node address (Enter)');
+    await typeIn(V, 'setup-code', SETUP); await V.press('Tab'); await V.type('another passphrase'); await V.press('Enter');
+    await statusSays(V, '/not accepting new drives/', 'Enter on the node screen tries Create drive');
+    await V.click('#btn-recover'); await V.waitFor('document.getElementById("rec-account")', 'Emergency Kit screen (Enter)');
+    await typeIn(V, 'rec-account', uKit.account); await V.press('Tab'); await V.type(uKit.secret); await V.press('Tab'); await V.type(PU);
+    await V.press('Enter');
+    await V.waitFor('document.getElementById("file-input") && [...document.querySelectorAll("#list .name")].some((e) => e.textContent === "budget.csv")', 'Enter on the Emergency Kit screen signs in');
+    // this browser only: Create drive, then Move to a node (an empty setup code is refused)
+    const L = await newDevice('L');
+    await L.view(1000, 760);
+    await L.open(baseU + '/');
+    await L.waitFor('document.getElementById("btn-start-local")', 'welcome (Enter)');
+    await L.click('#btn-start-local'); await L.waitFor('document.getElementById("btn-create-local")', 'passphrase screen (Enter)');
+    await typeIn(L, 'pass', 'local passphrase one'); await L.press('Enter');
+    await L.waitFor('document.getElementById("kit-secret")', 'Enter creates the drive in this browser');
+    await L.click('#kit-saved'); await L.click('#btn-kit-continue'); await L.waitFor('document.getElementById("btn-move")', 'drive in this browser (Enter)');
+    await L.click('#btn-move'); await L.waitFor('document.getElementById("btn-move-go")', 'Move to a node screen');
+    await typeIn(L, 'setup-code', ''); await L.press('Enter');
+    await L.waitFor('document.getElementById("status").className === "error" && /code/.test(document.getElementById("status").textContent)', 'Enter on Move to a node submits it');
+    console.log('browser test: ux Enter submits ok (lock screen, Change passphrase, passkey passphrase, Add a device and the new device, node screen, Emergency Kit, this-browser drive, Move to a node)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
