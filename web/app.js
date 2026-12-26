@@ -797,6 +797,13 @@ async function storeSeal(next, from) {
 async function addPasskey() {
   if (localStorage.getItem(LS.secret)) throw new Error('This device\'s keys are still being moved to the new format. Lock Drive and unlock it once, then add a passkey.');
   const host = location.hostname;
+  if (!hasPasskey()) {
+    // the first passkey seals this device's keys under a new salt, so the passphrase is stretched again (core prepare_reseal)
+    const pass = await passkey.askPassphrase(h, 'Adding a passkey locks this device\'s keys again, so Drive needs your passphrase once.');
+    if (pass == null) return 'Nothing was changed.';
+    say('Checking your passphrase (this takes a moment)...');
+    engine.prepareReseal(localStorage.getItem(LS.device), pass);
+  }
   say('Your browser asks for your passkey, maybe twice: once to make it, once to check it.');
   const r = await passkey.enrol(host, passkey.slots(localStorage.getItem(LS.device)), mode === 'local');
   const from = localStorage.getItem(LS.device); // read again after the taps
@@ -813,15 +820,13 @@ async function removePasskey(id) {
   const last = list.length === 1;
   if (!confirm(last ? 'This device will open with the passphrase alone. Remove this passkey?' : 'Remove this passkey? It will no longer open Drive on this device.')) return;
   const idBytes = Uint8Array.from(id.match(/../g) || [], (x) => parseInt(x, 16));
-  let next;
-  try { next = engine.removePasskeySlot(from, idBytes); }
-  catch (e) {
-    if (!e || e.message !== 'passphrase needed') throw e; // opened with D alone: P is not known yet
+  if (last) { // sealed again from the passphrase, under a new salt (core prepare_reseal)
     const pass = await passkey.askPassphrase(h, 'This device will open with the passphrase alone, so Drive checks it first.');
     if (pass == null) return;
-    engine.learnPassShare(from, pass);
-    next = engine.removePasskeySlot(from, idBytes);
+    say('Checking your passphrase (this takes a moment)...');
+    engine.prepareReseal(from, pass);
   }
+  const next = engine.removePasskeySlot(from, idBytes);
   // with no passkey left, "Open with a tap" goes too (it would come back silently with a passkey added later)
   if (last && auth.settings().tap) auth.saveSettings({ ...auth.settings(), tap: false });
   await storeSeal(next, from);

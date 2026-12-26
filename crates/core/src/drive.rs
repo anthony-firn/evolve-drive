@@ -74,11 +74,13 @@ struct DeviceState {
 /// opens it, so nothing (no Secret Key) is stored beside it; D alone opens it too (`Drive::resume`), which is what a
 /// remembered sign-in keeps, wrapped. The additional data is "evolve-drive/v2/device-state\n<account>".
 ///
-/// `v: 3` is the same seal while a passkey is enrolled: the passphrase share P = derive("evolve-drive v2 device key", A)
-/// (v2's D) and the passkey share B (32 random bytes) together give D = derive("evolve-drive v3 device key: passphrase
-/// and passkey", P || B), the state also holds B, and each of `slots` keeps B sealed under a key from one passkey's PRF
-/// output. Opening needs the passphrase and one tap. The additional data is "evolve-drive/v3/device-state\n<account>".
-/// A v2 seal has no slots (and none is written), so a device without a passkey stores exactly what it stored before.
+/// `v: 3` is the same seal while a passkey is enrolled: the passphrase share P = derive("evolve-drive v3 passphrase
+/// share", A), never v2's D (its own context, and its own salt: the first passkey and the last one's removal each seal
+/// under a new salt), and the passkey share B (32 random bytes) together give D = derive("evolve-drive v3 device key:
+/// passphrase and passkey", P || B); the state also holds B, and each of `slots` keeps B sealed under a key from one
+/// passkey's PRF output. Opening needs the passphrase and one tap. The additional data is
+/// "evolve-drive/v3/device-state\n<account>". A v2 seal has no slots (and none is written), so a device without a passkey
+/// stores exactly what it stored before.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceSeal {
     pub v: u32,
@@ -107,7 +109,7 @@ pub struct PasskeySlot {
     pub added: u64,
 }
 
-/// P, the passphrase share of a v2 or v3 seal (v2's D). Wiped when dropped.
+/// P, the passphrase share of a v3 seal: what "Open with a tap" keeps. It opens no v2 seal. Wiped when dropped.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct PassShare(pub [u8; 32]);
 
@@ -123,10 +125,12 @@ impl PassShare {
 }
 
 const PASSKEY_D: &str = "evolve-drive v3 device key: passphrase and passkey";
+const PASS_SHARE: &str = "evolve-drive v3 passphrase share";
 const SLOT_KEY: &str = "evolve-drive v3 passkey slot";
 /// Most passkeys one device keeps.
 pub const MAX_SLOTS: usize = 16;
-/// Asked of the page before the last passkey goes when P is not in memory (the drive was resumed with D).
+/// Asked of the page before the first passkey is added or the last one removed: the seal then made is under a new salt,
+/// so the passphrase is stretched again (`prepare_reseal`).
 pub const PASSPHRASE_NEEDED: &str = "passphrase needed";
 const WRONG_PASSKEY: &str = "that passkey does not open this device";
 
@@ -179,10 +183,20 @@ impl DeviceSeal {
         hex::decode(&self.salt).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| Error("bad salt".into()))
     }
 
-    /// P from the passphrase (Argon2id with this seal's settings and salt, then BLAKE3 derive).
+    /// P of a v3 seal from the passphrase: Argon2id with this seal's settings and salt, then BLAKE3 derive with P's own
+    /// context.
     pub fn pass_share(&self, passphrase: &str) -> Result<PassShare> {
         let salt = self.checked_salt()?;
-        Ok(PassShare(device_key_v2(passphrase, self.kdf, &salt)?.0))
+        if self.v != 3 {
+            return err(NO_PASSKEY);
+        }
+        Ok(pass_share_of(&stretch(passphrase, self.kdf, &salt)?))
+    }
+
+    /// D of a v2 seal from the passphrase.
+    fn v2_key(&self, passphrase: &str) -> Result<DeviceKey> {
+        let salt = self.checked_salt()?;
+        Ok(v2_key_of(&stretch(passphrase, self.kdf, &salt)?))
     }
 
     /// B, from the PRF output an authenticator gave for the slot of `credential_id` (both from the page).
@@ -211,16 +225,33 @@ impl DeviceKey {
 
 const DEVICE_V2: &str = "evolve-drive v2 device key";
 const WRONG_DEVICE_PASS: &str = "wrong passphrase";
+const NO_PASSKEY: &str = "this device has no passkey";
 const RESUMED_WRONG: &str = "the remembered sign-in does not open this device's keys";
 
 fn device_aad(account: &str) -> Vec<u8> {
     format!("evolve-drive/v2/device-state\n{account}").into_bytes()
 }
 
-/// D from the passphrase: Argon2id (v1's passphrase rule), then BLAKE3 derive. Callers check `kdf` first.
-fn device_key_v2(passphrase: &str, kdf: KdfParams, salt: &[u8]) -> Result<DeviceKey> {
-    let a = Zeroizing::new(argon2id(legacy_passphrase(passphrase).as_bytes(), salt, kdf, 32)?);
-    Ok(DeviceKey(derive(DEVICE_V2, &a)))
+/// A, the passphrase stretched for one seal: Argon2id with its settings and salt (v1's passphrase rule). Callers check
+/// `kdf` first.
+fn stretch(passphrase: &str, kdf: KdfParams, salt: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(argon2id(legacy_passphrase(passphrase).as_bytes(), salt, kdf, 32)?))
+}
+/// v2's D from A.
+fn v2_key_of(a: &[u8]) -> DeviceKey {
+    DeviceKey(derive(DEVICE_V2, a))
+}
+/// v3's P from A: another context than v2's D, so P never opens a v2 seal, even one under the same salt.
+fn pass_share_of(a: &[u8]) -> PassShare {
+    PassShare(derive(PASS_SHARE, a))
+}
+
+/// The passphrase stretched again under a new salt (`prepare_reseal`), for the next seal the first passkey or the last
+/// one's removal writes. Wiped when dropped.
+struct Fresh {
+    kdf: KdfParams,
+    salt: [u8; 16],
+    a: Zeroizing<Vec<u8>>,
 }
 
 const SHEET_MAGIC: &[u8] = b"EVSH";
@@ -253,8 +284,10 @@ pub struct Drive {
     device_key: Option<DeviceKey>,
     /// B, while this device's seal is v3 (read from the state).
     slot_share: Option<SlotShare>,
-    /// P, once known in this session: the passphrase was typed, or a tap record gave it.
+    /// P, once known in this session (v3 only): the passphrase was typed, or a tap record gave it.
     pass_share: Option<PassShare>,
+    /// From `prepare_reseal`, until the next seal is written.
+    fresh: Option<Fresh>,
     doc: LoroDoc,
     acked_counter: i32,
     inflight_counter: i32,
@@ -280,6 +313,7 @@ impl Drive {
             device_key: None,
             slot_share: None,
             pass_share: None,
+            fresh: None,
             doc: LoroDoc::new(),
             acked_counter: 0,
             inflight_counter: 0,
@@ -408,8 +442,8 @@ impl Drive {
         }
         kdf.check()?;
         let salt: [u8; 16] = random();
-        let p = PassShare(device_key_v2(passphrase, kdf, &salt)?.0);
-        self.write_seal(kdf, salt, p, None, vec![])
+        let a = stretch(passphrase, kdf, &salt)?;
+        self.write_seal(kdf, salt, &a, None, vec![])
     }
 
     /// Seals this device again under a new passphrase (a passphrase change), with a new salt. `current` is the seal stored
@@ -423,18 +457,21 @@ impl Drive {
         self.check_own(current)?;
         kdf.check()?;
         let salt: [u8; 16] = random();
-        let p = PassShare(device_key_v2(passphrase, kdf, &salt)?.0);
+        let a = stretch(passphrase, kdf, &salt)?;
         let b = self.slot_share.clone();
-        self.write_seal(kdf, salt, p, b, current.slots.clone())
+        self.write_seal(kdf, salt, &a, b, current.slots.clone())
     }
 
-    /// Seals this drive's state: v2 under P, or with B v3 under both shares (B in the state, and `slots`). Keeps the new
-    /// D, B and P.
-    fn write_seal(&mut self, kdf: KdfParams, salt: [u8; 16], p: PassShare, b: Option<SlotShare>, slots: Vec<PasskeySlot>) -> Result<DeviceSeal> {
+    /// Seals this drive's state from A (the passphrase stretched under `salt`): v2 under v2's D, or with B v3 under both
+    /// shares (P from A, B in the state, and `slots`). Keeps the new D, B and P (none for v2).
+    fn write_seal(&mut self, kdf: KdfParams, salt: [u8; 16], a: &[u8], b: Option<SlotShare>, slots: Vec<PasskeySlot>) -> Result<DeviceSeal> {
         let v = if b.is_some() { 3 } else { 2 };
-        let key = match &b {
-            Some(b) => both_shares(&p, b),
-            None => DeviceKey(p.0),
+        let (key, p) = match &b {
+            Some(b) => {
+                let p = pass_share_of(a);
+                (both_shares(&p, b), Some(p))
+            }
+            None => (v2_key_of(a), None),
         };
         let account = self.account_id();
         let st = DeviceState { keyring: self.keyring.clone(), device: self.device.clone(), secret_key: Some(self.secret_key.clone()), b: b.clone() };
@@ -442,7 +479,8 @@ impl Drive {
         let ct = seal(&key.0, &seal_aad(v, &account), &plain);
         self.device_key = Some(key);
         self.slot_share = b;
-        self.pass_share = Some(p);
+        self.pass_share = p;
+        self.fresh = None;
         Ok(DeviceSeal { v, account, kdf, salt: hex::encode(salt), ct: hex::encode(ct), slots })
     }
 
@@ -452,10 +490,7 @@ impl Drive {
         if seal.v == 3 {
             return err("this device also needs its passkey");
         }
-        let p = seal.pass_share(passphrase)?;
-        let mut d = Drive::open_device(seal, DeviceKey(p.0), WRONG_DEVICE_PASS)?;
-        d.pass_share = Some(p);
-        Ok(d)
+        Drive::open_device(seal, seal.v2_key(passphrase)?, WRONG_DEVICE_PASS)
     }
 
     /// Opens a v3 seal with the passphrase and B, which one tap gave (`DeviceSeal::open_slot`).
@@ -526,30 +561,58 @@ impl Drive {
         Ok(())
     }
 
-    /// P, once known in this session (for a tap record, or the last passkey's removal).
+    /// P, once known in this session (v3 only; for a tap record).
     pub fn pass_share(&self) -> Option<&PassShare> {
         self.pass_share.as_ref()
     }
 
-    /// Checks `passphrase` against this drive's D and keeps P, for a drive opened with D alone. `seal` is the one stored.
-    pub fn learn_pass_share(&mut self, seal: &DeviceSeal, passphrase: &str) -> Result<()> {
+    /// Checks `passphrase` against `seal` (the one stored, which must be this drive's) and this drive's D; P on a v3 seal.
+    fn check_passphrase(&self, seal: &DeviceSeal, passphrase: &str) -> Result<Option<PassShare>> {
         self.check_own(seal)?;
-        let p = seal.pass_share(passphrase)?;
-        let d = match &self.slot_share {
-            Some(b) => both_shares(&p, b),
-            None => DeviceKey(p.0),
+        let (d, p) = match &self.slot_share {
+            Some(b) => {
+                let p = seal.pass_share(passphrase)?;
+                (both_shares(&p, b), Some(p))
+            }
+            None => (seal.v2_key(passphrase)?, None),
         };
         if !self.device_key.as_ref().is_some_and(|k| ct_eq(&k.0, &d.0)) {
             return err(WRONG_DEVICE_PASS);
         }
-        self.pass_share = Some(p);
+        Ok(p)
+    }
+
+    /// Checks `passphrase` against this drive's D and keeps P, for a v3 drive opened with D alone ("Open with a tap" then
+    /// needs P). `seal` is the one stored.
+    pub fn learn_pass_share(&mut self, seal: &DeviceSeal, passphrase: &str) -> Result<()> {
+        if self.slot_share.is_none() {
+            return err(NO_PASSKEY);
+        }
+        self.pass_share = self.check_passphrase(seal, passphrase)?;
+        Ok(())
+    }
+
+    /// Before the first passkey is added or the last one removed: checks `passphrase` against `current`, the seal stored
+    /// now (it must open with this drive's D), and stretches it again under a new salt for the seal `add_passkey` or
+    /// `remove_passkey` then writes. That seal so shares no salt, and no key, with any earlier one: P kept for "Open with
+    /// a tap" opens no v2 copy of this device, and nothing from the v3 seal opens the v2 seal after it. On a v3 seal it
+    /// also keeps P. Two Argon2id runs.
+    pub fn prepare_reseal(&mut self, current: &DeviceSeal, passphrase: &str) -> Result<()> {
+        let p = self.check_passphrase(current, passphrase)?;
+        if p.is_some() {
+            self.pass_share = p;
+        }
+        let salt: [u8; 16] = random();
+        let a = stretch(passphrase, current.kdf, &salt)?;
+        self.fresh = Some(Fresh { kdf: current.kdf, salt, a });
         Ok(())
     }
 
     /// Adds a passkey to `current`, the seal stored now (it must open with this drive's D): the credential id, the relying
     /// party id, the PRF input `salt` and the PRF output `prf` the authenticator gave for it (both taps agreed on it). The
-    /// first passkey makes B and seals the state again as v3 under both shares, with the same salt and settings, so P
-    /// stays; later ones add a slot holding the same B and leave the rest as it was. Returns the seal to store.
+    /// first passkey makes B and seals the state again as v3 under both shares, with the same settings and the new salt of
+    /// `prepare_reseal` (`PASSPHRASE_NEEDED` without it); later ones add a slot holding the same B and leave the rest as
+    /// it was. Returns the seal to store.
     pub fn add_passkey(&mut self, current: &DeviceSeal, rp_id: &str, credential_id: &[u8], salt: &[u8; 32], prf: &[u8; 32], added: u64) -> Result<DeviceSeal> {
         self.check_own(current)?;
         if rp_id.is_empty() || rp_id.len() > 253 || !rp_id.bytes().all(|c| c.is_ascii_graphic()) {
@@ -568,10 +631,10 @@ impl Drive {
         let (mut out, b) = match &self.slot_share {
             Some(b) => (current.clone(), b.clone()),
             None => {
-                // a v2 seal: its D is P
-                let p = PassShare(self.device_key.as_ref().ok_or_else(|| Error("this device is not open".into()))?.0);
+                // a v2 seal: v3 from the passphrase stretched again under a new salt
+                let Some(f) = self.fresh.take() else { return err(PASSPHRASE_NEEDED) };
                 let b = SlotShare(random());
-                (self.write_seal(current.kdf, current.checked_salt()?, p, Some(b.clone()), vec![])?, b)
+                (self.write_seal(f.kdf, f.salt, &f.a, Some(b.clone()), vec![])?, b)
             }
         };
         let mut slot = PasskeySlot { id, rp_id: rp_id.into(), salt: hex::encode(salt), wrapped: String::new(), added };
@@ -582,8 +645,8 @@ impl Drive {
 
     /// Removes the passkey `credential_id` from `current`, the seal stored now (it must open with this drive's D). The
     /// others stay and B does not change (an older copy of the seal already opens with that passkey and the
-    /// passphrase). The last one seals the state again as v2 under P alone, which needs P: `PASSPHRASE_NEEDED` when this
-    /// drive was opened with D alone (`learn_pass_share` first).
+    /// passphrase). The last one seals the state again as v2 from the passphrase under a new salt (`prepare_reseal`
+    /// first, else `PASSPHRASE_NEEDED`).
     pub fn remove_passkey(&mut self, current: &DeviceSeal, credential_id: &[u8]) -> Result<DeviceSeal> {
         self.check_own(current)?;
         let id = hex::encode(credential_id);
@@ -595,11 +658,11 @@ impl Drive {
             out.slots.retain(|s| s.id != id);
             return Ok(out);
         }
-        let Some(p) = self.pass_share.clone() else { return err(PASSPHRASE_NEEDED) };
-        self.write_seal(current.kdf, current.checked_salt()?, p, None, vec![])
+        let Some(f) = self.fresh.take() else { return err(PASSPHRASE_NEEDED) };
+        self.write_seal(f.kdf, f.salt, &f.a, None, vec![])
     }
 
-    /// D, once this drive was opened or sealed with device seal v2 (the web app wraps it for a remembered sign-in).
+    /// D, once this drive was opened or sealed with device seal v2 or v3 (the web app wraps it for a remembered sign-in).
     pub fn device_key(&self) -> Option<&DeviceKey> {
         self.device_key.as_ref()
     }
@@ -1370,7 +1433,11 @@ mod tests {
     fn passkey(n: u8) -> (Vec<u8>, [u8; 32], [u8; 32]) {
         (vec![n; 20 + n as usize], [n.wrapping_add(100); 32], random())
     }
+    /// Adds a passkey as the page does: the first one after the passphrase was typed again (`prepare_reseal`).
     fn add(d: &mut Drive, s: &DeviceSeal, k: &(Vec<u8>, [u8; 32], [u8; 32])) -> DeviceSeal {
+        if s.v == 2 {
+            d.prepare_reseal(s, PASS).unwrap();
+        }
         d.add_passkey(s, "localhost", &k.0, &k.1, &k.2, 1_766_000_000_000).unwrap()
     }
     fn msg<T>(r: Result<T>) -> String {
@@ -1381,8 +1448,14 @@ mod tests {
     fn slot_wrap_unwrap() {
         let (mut d, s2) = v2_device();
         let k = passkey(1);
+        // The first passkey needs the passphrase stretched again (prepare_reseal), and a wrong one is refused.
+        assert_eq!(msg(d.add_passkey(&s2, "localhost", &k.0, &k.1, &k.2, 0)), PASSPHRASE_NEEDED);
+        assert_eq!(msg(d.prepare_reseal(&s2, "local pass phrasf")), "wrong passphrase");
+        assert_eq!(msg(d.add_passkey(&s2, "localhost", &k.0, &k.1, &k.2, 0)), PASSPHRASE_NEEDED);
         let s3 = add(&mut d, &s2, &k);
-        assert_eq!((s3.v, s3.slots.len(), s3.kdf, s3.salt.as_str(), s3.account.as_str()), (3, 1, s2.kdf, s2.salt.as_str(), s2.account.as_str()));
+        // v3 with one slot, the same settings and account, and a new salt.
+        assert_eq!((s3.v, s3.slots.len(), s3.kdf, s3.account.as_str()), (3, 1, s2.kdf, s2.account.as_str()));
+        assert_ne!(s3.salt, s2.salt);
         let slot = &s3.slots[0];
         assert_eq!((slot.id.as_str(), slot.rp_id.as_str(), slot.salt.as_str(), slot.added), (hex::encode(&k.0).as_str(), "localhost", hex::encode(k.1).as_str(), 1_766_000_000_000));
         // The right PRF output for that credential opens the slot and gives the B the state holds.
@@ -1469,7 +1542,7 @@ mod tests {
         let nob = DeviceState { keyring: d.keyring.clone(), device: d.device.clone(), secret_key: Some(d.secret_key.clone()), b: None };
         let t = DeviceSeal { ct: hex::encode(seal(&o.device_key().unwrap().0, &seal_aad(3, &s3.account), &serde_json::to_vec(&nob).unwrap())), ..s3.clone() };
         assert_eq!(msg(Drive::resume(&t, o.device_key().unwrap().clone())), "unreadable device keys");
-        let withb = DeviceSeal { ct: hex::encode(seal(&p.0, &device_aad(&s2.account), &serde_json::to_vec(&st).unwrap())), ..s2.clone() };
+        let withb = DeviceSeal { ct: hex::encode(seal(&s2.v2_key(PASS).unwrap().0, &device_aad(&s2.account), &serde_json::to_vec(&st).unwrap())), ..s2.clone() };
         assert_eq!(msg(Drive::unlock_v2(&withb, PASS)), "unreadable device keys");
         // No error carries the passphrase, B or a key.
         for e in [msg(Drive::unlock_with_tap(&s3, "local pass phrasf", &b)), msg(Drive::unlock_v2(&s3, PASS)), msg(s3.open_slot(&k.0, &[0; 32]))] {
@@ -1534,51 +1607,99 @@ mod tests {
     #[test]
     fn last_slot_removal_reseals() {
         let (mut d, s2) = v2_device();
-        let p = s2.pass_share(PASS).unwrap();
+        let d2 = d.device_key().unwrap().clone();
         let k = passkey(1);
         let s3 = add(&mut d, &s2, &k);
-        // A drive opened with D alone does not know P: it asks for the passphrase before the last passkey goes.
-        let mut r = Drive::resume(&s3, d.device_key().unwrap().clone()).unwrap();
-        assert_eq!(msg(r.remove_passkey(&s3, &k.0)), PASSPHRASE_NEEDED);
-        assert_eq!(msg(r.learn_pass_share(&s3, "local pass phrasf")), "wrong passphrase");
-        assert!(r.pass_share().is_none());
-        r.learn_pass_share(&s3, PASS).unwrap();
-        let back = r.remove_passkey(&s3, &k.0).unwrap();
-        // Sealed again as v2 under P alone: same salt and settings, no slots, no B; the passphrase alone opens it.
-        assert_eq!((back.v, back.slots.len(), &back.salt, back.kdf), (2, 0, &s3.salt, s3.kdf));
-        assert_ne!(back.ct, s3.ct);
-        assert!(!serde_json::to_string(&back).unwrap().contains("slots"));
-        let o = Drive::unlock_v2(&back, PASS).unwrap();
-        assert!(o.slot_share.is_none() && o.keyring.same_secrets(&d.keyring));
-        assert_eq!(o.device_key().unwrap().0, p.0, "D is P again");
-        assert_eq!(r.device_key().unwrap().0, p.0);
-        assert!(r.slot_share.is_none());
-        // The old v3 seal's slot no longer matters: the passkey's B does not open the new seal.
         let b = s3.open_slot(&k.0, &k.2).unwrap();
+        // The last passkey goes only after the passphrase was typed again (prepare_reseal), also for a drive that knows P.
+        let mut o = Drive::unlock_with_tap(&s3, PASS, &b).unwrap();
+        assert!(o.pass_share().is_some());
+        assert_eq!(msg(o.remove_passkey(&s3, &k.0)), PASSPHRASE_NEEDED);
+        // A drive opened with D alone: a wrong passphrase is refused and nothing is kept.
+        let mut r = Drive::resume(&s3, d.device_key().unwrap().clone()).unwrap();
+        assert_eq!(msg(r.prepare_reseal(&s3, "local pass phrasf")), "wrong passphrase");
+        assert!(r.pass_share().is_none());
+        assert_eq!(msg(r.remove_passkey(&s3, &k.0)), PASSPHRASE_NEEDED);
+        r.prepare_reseal(&s3, PASS).unwrap();
+        assert_eq!(r.pass_share().unwrap().0, s3.pass_share(PASS).unwrap().0, "it learns P on the way");
+        let back = r.remove_passkey(&s3, &k.0).unwrap();
+        // Sealed again as v2 from the passphrase: the same settings, no slots, no B, no P, and a new salt (neither the v3
+        // seal's nor the first v2 seal's); the passphrase alone opens it.
+        assert_eq!((back.v, back.slots.len(), back.kdf), (2, 0, s3.kdf));
+        assert!(back.salt != s3.salt && back.salt != s2.salt);
+        assert!(!serde_json::to_string(&back).unwrap().contains("slots"));
+        let o2 = Drive::unlock_v2(&back, PASS).unwrap();
+        assert!(o2.slot_share.is_none() && o2.keyring.same_secrets(&d.keyring));
+        assert_eq!(o2.device_key().unwrap().0, r.device_key().unwrap().0);
+        assert!(r.slot_share.is_none() && r.pass_share().is_none());
+        assert_ne!(r.device_key().unwrap().0, d2.0, "not the first v2 seal's key again");
+        // The old v3 seal's slot no longer matters: the passkey's B does not open the new seal.
         assert!(Drive::unlock_with_tap(&back, PASS, &b).is_err());
-        // A drive opened with the passphrase and a tap knows P and removes the last one at once.
-        let mut o3 = Drive::unlock_with_tap(&s3, PASS, &b).unwrap();
-        let again = o3.remove_passkey(&s3, &k.0).unwrap();
-        assert!(again.v == 2 && Drive::unlock_v2(&again, PASS).is_ok());
-        // Then a passkey can be added again from there.
-        let s3e = add(&mut o3, &again, &passkey(2));
-        assert_eq!(s3e.v, 3);
-        // learn_pass_share works on v2 too (D is P).
-        let mut r2 = Drive::resume(&s2, DeviceKey(p.0)).unwrap();
-        r2.learn_pass_share(&s2, PASS).unwrap();
-        assert_eq!(r2.pass_share().unwrap().0, p.0);
+        // A drive opened with the passphrase and a tap removes the last one the same way.
+        o.prepare_reseal(&s3, PASS).unwrap();
+        let again = o.remove_passkey(&s3, &k.0).unwrap();
+        assert!(again.v == 2 && again.salt != back.salt && Drive::unlock_v2(&again, PASS).is_ok());
+        // Then a passkey can be added again from there: the passphrase again, a new salt again.
+        assert_eq!(msg(o.add_passkey(&again, "localhost", &passkey(2).0, &k.1, &k.2, 0)), PASSPHRASE_NEEDED);
+        let s3e = add(&mut o, &again, &passkey(2));
+        assert!(s3e.v == 3 && s3e.salt != again.salt && s3e.salt != s3.salt);
+        // What prepare_reseal kept goes with the next seal: after a passphrase change it cannot seal under the old one.
+        let (mut e, e2) = v2_device();
+        let e3 = add(&mut e, &e2, &k);
+        e.prepare_reseal(&e3, PASS).unwrap();
+        let e3b = e.reseal_device(&e3, "another pass phrase", KdfParams::FAST).unwrap();
+        assert_eq!(msg(e.remove_passkey(&e3b, &k.0)), PASSPHRASE_NEEDED);
+        // A stale seal (another tab changed it) cannot be prepared from.
+        assert!(msg(e.prepare_reseal(&e3, PASS)).contains("changed in another tab"));
+        // learn_pass_share is for a v3 seal only (a v2 seal has no P).
+        let mut r2 = Drive::resume(&s2, d2).unwrap();
+        assert_eq!(msg(r2.learn_pass_share(&s2, PASS)), NO_PASSKEY);
+        assert!(r2.pass_share().is_none());
     }
 
     #[test]
-    fn tap_record_holds_only_a() {
-        // "Open with a tap": the record keeps only the passphrase share P (a function of the passphrase and this seal's
+    fn tap_share_opens_no_v2_seal() {
+        // A copy of the browser profile gives P (the "Open with a tap" record holds it) and may hold older copies of this
+        // device's seal, or a sign-in kept from before the first passkey (v2's D). None of them may open anything
+        // without a tap: P opens no v2 seal (the one from before the first passkey, the one after the last passkey went,
+        // nor one under the v3 seal's own salt), and v2's D taken as P does not open the v3 seal, even with the tap.
+        let (mut d, s2) = v2_device();
+        let d2 = d.device_key().unwrap().clone();
+        let k = passkey(1);
+        let s3 = add(&mut d, &s2, &k);
+        let p = d.pass_share().unwrap().clone();
+        let b = s3.open_slot(&k.0, &k.2).unwrap();
+        assert!(Drive::resume(&s2, DeviceKey(p.0)).is_err(), "P opens the v2 seal from before the first passkey");
+        assert!(Drive::resume_with_tap(&s3, PassShare(d2.0), &b).is_err(), "v2's D with a tap opens the v3 seal");
+        // Even under the same salt: P and v2's D come from A under different contexts.
+        let salt: [u8; 16] = hex::decode(&s3.salt).unwrap().try_into().unwrap();
+        let st = DeviceState { keyring: d.keyring.clone(), device: d.device.clone(), secret_key: Some(d.secret_key.clone()), b: None };
+        let k2 = v2_key_of(&stretch(PASS, s3.kdf, &salt).unwrap());
+        let same_salt = DeviceSeal { v: 2, slots: vec![], ct: hex::encode(seal(&k2.0, &device_aad(&s3.account), &serde_json::to_vec(&st).unwrap())), ..s3.clone() };
+        assert!(Drive::unlock_v2(&same_salt, PASS).is_ok(), "the passphrase opens it");
+        assert!(Drive::resume(&same_salt, DeviceKey(p.0)).is_err(), "P opens a v2 seal under the v3 seal's salt");
+        assert!(!ct_eq(&p.0, &k2.0));
+        // The last passkey goes, with "Open with a tap" on: the record's P opens neither the v2 seal made then nor, with
+        // the tap, the v3 seal's successor.
+        d.prepare_reseal(&s3, PASS).unwrap();
+        let back = d.remove_passkey(&s3, &k.0).unwrap();
+        assert!(Drive::resume(&back, DeviceKey(p.0)).is_err(), "P opens the v2 seal made after the last passkey");
+        assert!(Drive::resume_with_tap(&back, p.clone(), &b).is_err());
+        // With the tap P opens the v3 seal it belongs to, and nothing else does.
+        assert!(Drive::resume_with_tap(&s3, p, &b).is_ok());
+    }
+
+    #[test]
+    fn tap_record_holds_only_p() {
+        // "Open with a tap": the record keeps only the passphrase share P (a function of the passphrase and the v3 seal's
         // salt alone), never D or B. P alone opens nothing; with one tap (B) it opens the seal, and no passphrase is asked.
         let (mut d, s2) = v2_device();
         let k = passkey(1);
         let s3 = add(&mut d, &s2, &k);
         let p = d.pass_share().unwrap().clone();
         assert_eq!(p.0, s3.pass_share(PASS).unwrap().0, "P depends on the passphrase and the salt only");
-        assert_eq!(p.0, s2.pass_share(PASS).unwrap().0, "and does not change when a passkey is added");
+        assert_eq!(msg(s2.pass_share(PASS)), NO_PASSKEY, "a v2 seal has no P");
+        assert!(Drive::unlock_v2(&s2, PASS).unwrap().pass_share().is_none());
         assert_ne!(p.0, d.device_key().unwrap().0, "P is not D");
         let b = s3.open_slot(&k.0, &k.2).unwrap();
         assert_ne!(p.0, b.0);

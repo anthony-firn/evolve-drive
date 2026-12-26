@@ -146,7 +146,7 @@ export function section(api) {
     h('p', { class: 'muted', id: 'passkey-limits' }, limits(api.local)));
 }
 
-/** A passphrase dialog (removing the last passkey, or turning on "Open with a tap", after a sign-in kept without it). */
+/** A passphrase dialog (adding the first passkey, removing the last one, or turning on "Open with a tap" after a sign-in kept without it). */
 export function askPassphrase(h, intro) {
   return new Promise((resolve) => {
     const input = h('input', { id: 'pk-pass', type: 'password', autocomplete: 'current-password' });

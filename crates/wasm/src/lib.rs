@@ -226,13 +226,21 @@ impl Engine {
     pub fn pass_share(&self) -> Option<js_sys::Uint8Array> {
         self.d.pass_share().map(|p| js_sys::Uint8Array::from(&p.0[..]))
     }
-    /// Checks `passphrase` against this device and keeps P (a drive opened with D alone, before its last passkey goes).
+    /// Checks `passphrase` against this device and keeps P (a device with a passkey opened with D alone, before "Open with
+    /// a tap" is turned on).
     #[wasm_bindgen(js_name = learnPassShare)]
     pub fn learn_pass_share(&mut self, seal_json: &str, passphrase: &str) -> Result<(), JsError> {
         js(self.d.learn_pass_share(&seal_of(seal_json)?, passphrase))
     }
+    /// Before the first passkey is added or the last one removed: checks `passphrase` against the stored seal and
+    /// stretches it again under a new salt for the seal that follows (core `prepare_reseal`).
+    #[wasm_bindgen(js_name = prepareReseal)]
+    pub fn prepare_reseal(&mut self, seal_json: &str, passphrase: &str) -> Result<(), JsError> {
+        js(self.d.prepare_reseal(&seal_of(seal_json)?, passphrase))
+    }
     /// Adds a passkey to the stored seal `seal_json`: its relying party id, credential id, PRF input `salt` (32 bytes)
-    /// and the PRF output `prf` both taps agreed on (zeroed first thing). Returns the seal to store (v3).
+    /// and the PRF output `prf` both taps agreed on (zeroed first thing). The first one needs `prepareReseal` before
+    /// ("passphrase needed"). Returns the seal to store (v3).
     #[wasm_bindgen(js_name = addPasskeySlot)]
     pub fn add_passkey_slot(&mut self, seal_json: &str, rp_id: &str, credential_id: &[u8], salt: &[u8], prf: &mut [u8], added: f64) -> Result<String, JsError> {
         let prf = prf_of(prf)?;
@@ -240,8 +248,8 @@ impl Engine {
         let added = if added.is_finite() && added >= 0.0 && added <= MAX_SAFE_INTEGER { added as u64 } else { 0 };
         Ok(json(&js(self.d.add_passkey(&seal_of(seal_json)?, rp_id, credential_id, &salt, &prf, added))?))
     }
-    /// Removes a passkey from the stored seal. Fails with "passphrase needed" for the last one when P is not known
-    /// (`learnPassShare` first). Returns the seal to store (v2 after the last one).
+    /// Removes a passkey from the stored seal. Fails with "passphrase needed" for the last one unless `prepareReseal` came
+    /// first. Returns the seal to store (v2 after the last one).
     #[wasm_bindgen(js_name = removePasskeySlot)]
     pub fn remove_passkey_slot(&mut self, seal_json: &str, credential_id: &[u8]) -> Result<String, JsError> {
         Ok(json(&js(self.d.remove_passkey(&seal_of(seal_json)?, credential_id))?))

@@ -1235,6 +1235,17 @@ try {
     const setStored = async (d, origin, key, value) => { await d.open(`${origin}/hosts.json`); await d.eval(`localStorage.setItem(${JSON.stringify(key)}, ${JSON.stringify(value)}); true`); };
     const clearCookies = (d) => cdp.send('Storage.clearCookies', { browserContextId: d.ctx });
     const engineSays = (d, body) => d.eval(`(async () => { const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href); const pk = await import(new URL('passkey.js', location.href).href); const sealed = localStorage.getItem('evd.device'); try { ${body} } catch (e) { return 'error: ' + String(e.message || e); } })()`);
+    // In engineSays: `p()` opens the kept tap record with W (as a copy of the profile could) and gives P; `un(hex)` bytes.
+    const READ_P = `
+      const db = await new Promise((ok) => { const r = indexedDB.open('evd-session'); r.onupgradeneeded = () => r.transaction.abort(); r.onsuccess = () => ok(r.result); });
+      const get = (k) => new Promise((ok) => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => ok(r.result); });
+      const w = await get('W'), rec = await get('rec'); db.close();
+      const b64 = (x) => Uint8Array.from(atob(x), (c) => c.charCodeAt(0));
+      const un = (x) => Uint8Array.from(x.match(/../g), (b) => parseInt(b, 16));
+      const aad = new TextEncoder().encode(['evd-session/v1', rec.account, rec.mode, rec.marker, rec.t, 'tap'].join(String.fromCharCode(10)));
+      const p = async () => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(rec.iv), additionalData: aad }, w, b64(rec.ct)));`;
+    // The passphrase dialog (the first passkey, the last one's removal, Open with a tap after a sign-in kept without it).
+    const passDialog = async (d, pass, what) => { await d.waitFor('document.getElementById("pk-pass")', `${what}: the passphrase dialog`); await d.fill('#pk-pass', pass); await d.click('#pk-pass-ok'); };
 
     // ---- flag_off_unchanged: a drive on a node-served localhost page, an authenticator attached, the Labs switch off ----
     const K = await pkDevice('PK');
@@ -1265,9 +1276,17 @@ try {
     assert.equal(await K.text('#passkey-none'), 'No passkey yet: this device opens with your passphrase alone.');
     assert.match(await K.text('#passkeys'), /opens only with your passphrase and a tap of your passkey/);
     assert.match(await K.text('#passkey-limits'), /does not protect a device that is already unlocked/);
-    // first a passkey whose answer at create differs from the get(): refused after both taps, nothing stored
-    await K.eval('window.__atCreate = "fake"; true');
+    // the first passkey asks for the passphrase before any tap (its seal gets a new salt): a wrong one changes nothing
     await K.click('#btn-passkey-add');
+    await passDialog(K, 'passkey passphrase two', 'the first passkey');
+    await statusHas(K, 'wrong passphrase', 'a wrong passphrase before the first passkey');
+    assert.deepEqual(await wa(K), { create: 0, get: 0 }, 'no tap before the passphrase is right');
+    assert.deepEqual(await sealOf(K), s0, 'nothing changed');
+    // then a passkey whose answer at create differs from the get(): refused after both taps, nothing stored
+    await K.eval('window.__atCreate = "fake"; true');
+    await quiet(K);
+    await K.click('#btn-passkey-add');
+    await passDialog(K, PK, 'a passkey with two different answers');
     await statusHas(K, 'two different keys', 'a passkey with two different answers');
     assert.deepEqual(await wa(K), { create: 1, get: 1 });
     assert.deepEqual(await sealOf(K), s0, 'nothing changed');
@@ -1276,6 +1295,7 @@ try {
     await K.eval('window.__atCreate = "strip"; true');
     await quiet(K);
     await K.click('#btn-passkey-add');
+    await passDialog(K, PK, 'enrolment');
     await statusHas(K, 'Passkey added.', 'enrolment');
     assert.equal(await K.text('#status'), 'Passkey added. This device now needs your passphrase and this passkey. Your Emergency Kit still opens your drive on a new device.');
     assert.deepEqual(await wa(K), { create: 2, get: 2 }, 'two taps: create, then get with the same salt');
@@ -1283,7 +1303,8 @@ try {
     await seen(K);
     const prf1 = (await K.eval('window.__prf')).at(-1); // the get() of the first passkey
     const s1 = await sealOf(K);
-    assert.deepEqual([s1.v, s1.slots.length, s1.kdf, s1.salt, s1.account], [3, 1, s0.kdf, s0.salt, s0.account], 'v3 with one passkey, the same salt and settings');
+    assert.deepEqual([s1.v, s1.slots.length, s1.kdf, s1.account], [3, 1, s0.kdf, s0.account], 'v3 with one passkey, the same settings');
+    assert.ok(/^[0-9a-f]{32}$/.test(s1.salt) && s1.salt !== s0.salt, 'a new salt');
     const slot1 = s1.slots[0];
     assert.deepEqual(Object.keys(slot1).sort(), ['added', 'id', 'rp_id', 'salt', 'wrapped']);
     assert.equal(slot1.rp_id, 'localhost', 'the relying party is the page\'s own host');
@@ -1298,7 +1319,7 @@ try {
     await K.click('#btn-passkey-add');
     await statusHas(K, 'already opens this device', 'the same passkey twice');
     assert.deepEqual((await sealOf(K)).slots, s1.slots, 'nothing added');
-    console.log(`browser test: passkey enrol_two_taps_when_create_lacks_results ok (create with only "enabled", then one get: two taps; v3 with one slot, same salt; results that differ refused; the same authenticator refused; the virtual authenticator itself ${nativeAtCreate ? 'gives' : 'does not give'} PRF results at create)`);
+    console.log(`browser test: passkey enrol_two_taps_when_create_lacks_results ok (the passphrase first, a wrong one refused before any tap; create with only "enabled", then one get: two taps; v3 with one slot, a new salt; results that differ refused; the same authenticator refused; the virtual authenticator itself ${nativeAtCreate ? 'gives' : 'does not give'} PRF results at create)`);
 
     // ---- unlock_needs_both ----
     await back(K);
@@ -1343,21 +1364,17 @@ try {
     const trec = await record(K);
     assert.deepEqual([trec.tap, trec.mode, atob(trec.ct).length], [true, 'never', 48], 'a tap record: 32 bytes wrapped under W');
     assert.equal(JSON.parse(await K.eval('localStorage.getItem("evd.remember")')).tap, true);
-    // what it holds is P: alone it opens nothing, with one tap it opens the drive
-    assert.deepEqual(await engineSays(K, `
-      const db = await new Promise((ok) => { const r = indexedDB.open('evd-session'); r.onupgradeneeded = () => r.transaction.abort(); r.onsuccess = () => ok(r.result); });
-      const get = (k) => new Promise((ok) => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => ok(r.result); });
-      const w = await get('W'), rec = await get('rec'); db.close();
-      const un = (x) => Uint8Array.from(atob(x), (c) => c.charCodeAt(0));
-      const aad = new TextEncoder().encode(['evd-session/v1', rec.account, rec.mode, rec.marker, rec.t, 'tap'].join(String.fromCharCode(10)));
-      const p = async () => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: un(rec.iv), additionalData: aad }, w, un(rec.ct)));
+    // what it holds is P: alone it opens nothing, nor the v2 seal from before the passkey (a backup, or a copy of the
+    // profile made then); with one tap it opens the drive
+    assert.deepEqual(await engineSays(K, `${READ_P}
       const out = [];
       try { m.Engine.resume(sealed, await p()); out.push('opened alone'); } catch { out.push('refused alone'); }
+      try { m.Engine.resume(${JSON.stringify(JSON.stringify(s0))}, await p()); out.push('opened the v2 seal from before'); } catch { out.push('refused by the v2 seal from before'); }
       const r = await pk.tap(pk.slots(sealed), location.hostname);
       const t = m.Tap.open(sealed, r.id, r.prf);
       const e = m.Engine.resumeWithTap(sealed, await p(), t);
       out.push(e.accountId() === rec.account ? 'opened with a tap' : 'another account'); e.free(); t.free();
-      return out;`), ['refused alone', 'opened with a tap'], 'the tap record holds only the passphrase share');
+      return out;`), ['refused alone', 'refused by the v2 seal from before', 'opened with a tap'], 'the tap record holds only the passphrase share');
     await back(K);
     await K.reload();
     await tapScreen(K, 'a refresh: the tap screen');
@@ -1402,7 +1419,7 @@ try {
     await unlockWith(KR, PK, 'the passphrase and a tap after Log out');
     assert.equal((await wa(KR)).get, 1);
     await K2.close();
-    console.log('browser test: passkey tap_reopen_after_restart ok (the record holds only P: alone it opens nothing, with a tap it opens; a refresh, a restart, a second tab and Lock take one tap and no passphrase; Log out deletes it and asks for both)');
+    console.log('browser test: passkey tap_reopen_after_restart ok (the record holds only P: alone it opens nothing, nor the v2 seal from before the passkey; with a tap it opens; a refresh, a restart, a second tab and Lock take one tap and no passphrase; Log out deletes it and asks for both)');
 
     // ---- second_authenticator_then_remove ----
     const a2 = await addAuth(KR);
@@ -1440,13 +1457,9 @@ try {
     await back(KR);
     await KR.click('#btn-lock'); await tapScreen(KR, 'after the removal');
     await KR.click('#btn-passkey-tap'); await unlocked(KR, 'the second passkey still opens it');
-    // the last one, from a sign-in kept without "Open with a tap" (resumed with D alone): the passphrase is asked first
-    await devicesOf(KR);
-    await KR.click('#remember-tap');
-    await statusHas(KR, 'Saved.', 'Open with a tap off');
-    assert.notEqual((await record(KR)).tap, true, 'a record of D again');
-    await KR.reload();
-    await unlocked(KR, 'resumed with D alone');
+    // the last one, with "Open with a tap" on: the passphrase is asked first (always: the v2 seal gets a new salt)
+    const tapP = await engineSays(KR, `${READ_P} return Array.from(await p(), (b) => b.toString(16).padStart(2, '0')).join('');`);
+    assert.ok(/^[0-9a-f]{64}$/.test(tapP), 'the tap record opens to 32 bytes');
     await devicesOf(KR);
     await KR.eval('window.confirm = (m) => { window.__confirmed = m; return true; }; true');
     await KR.click('.pk-remove');
@@ -1456,18 +1469,29 @@ try {
     await KR.fill('#pk-pass', 'passkey passphrase two'); await KR.click('#pk-pass-ok');
     await statusHas(KR, 'wrong passphrase', 'a wrong passphrase removes nothing');
     assert.equal((await sealOf(KR)).v, 3);
+    assert.equal(JSON.parse(await KR.eval('localStorage.getItem("evd.remember")')).tap, true, 'Open with a tap stays on');
     await KR.waitFor('!document.querySelector(".shade")', 'the dialog closed');
     await KR.click('.pk-remove');
-    await KR.waitFor('document.getElementById("pk-pass")', 'asked again');
-    await KR.fill('#pk-pass', PK); await KR.click('#pk-pass-ok');
+    await passDialog(KR, PK, 'asked again');
     await statusHas(KR, 'Passkey removed. This device opens with your passphrase alone.', 'the last passkey removed');
     const s4 = await sealOf(KR);
-    assert.deepEqual([s4.v, Object.keys(s4).sort(), s4.salt, s4.kdf], [2, ['account', 'ct', 'kdf', 'salt', 'v'], s0.salt, s0.kdf], 'sealed again as v2, the same salt');
+    assert.deepEqual([s4.v, Object.keys(s4).sort(), s4.kdf], [2, ['account', 'ct', 'kdf', 'salt', 'v'], s0.kdf], 'sealed again as v2');
+    assert.ok(s4.salt !== s0.salt && s4.salt !== s1.salt, 'under a new salt: neither the first v2 seal\'s nor the v3 seal\'s');
+    assert.notEqual(JSON.parse(await KR.eval('localStorage.getItem("evd.remember")')).tap, true, 'Open with a tap goes off with the last passkey');
+    assert.notEqual((await record(KR)).tap, true, 'the kept record is of the new D, not P');
+    // the old tap record's P (as a copy of the profile taken before would hold it) opens neither v2 seal
+    assert.deepEqual(await engineSays(KR, `const un = (x) => Uint8Array.from(x.match(/../g), (b) => parseInt(b, 16)); const out = [];
+      for (const [s, what] of [[sealed, 'the new v2 seal'], [${JSON.stringify(JSON.stringify(s0))}, 'the first v2 seal']]) {
+        try { m.Engine.resume(s, un(${JSON.stringify(tapP)})); out.push('P opens ' + what); } catch { out.push('P refused by ' + what); }
+      }
+      return out;`), ['P refused by the new v2 seal', 'P refused by the first v2 seal']);
     await back(KR);
+    await KR.reload();
+    await unlocked(KR, 'resumed with the new D');
     await KR.click('#btn-lock'); // Never forget: Lock deletes the record of D
     await unlockWith(KR, PK, 'the passphrase alone opens it again');
     assert.equal((await wa(KR)).get, 0, 'no tap');
-    console.log('browser test: passkey second_authenticator_then_remove ok (a second authenticator adds a slot with the same sealed keys; each opens alone; removing the first leaves its passkey opening nothing and the second working; the last asks for the passphrase when resumed with D, refuses a wrong one, then seals v2 with the same salt and the passphrase alone opens it)');
+    console.log('browser test: passkey second_authenticator_then_remove ok (a second authenticator adds a slot with the same sealed keys; each opens alone; removing the first leaves its passkey opening nothing and the second working; the last, with Open with a tap on, asks for the passphrase, refuses a wrong one, then seals v2 under a new salt, turns Open with a tap off and keeps D instead of P; the old P opens neither v2 seal; the passphrase alone opens it)');
 
     // ---- no_prf_authenticator_refused ----
     await presence(KR, a1R, false); await presence(KR, a2, false);
@@ -1475,6 +1499,7 @@ try {
     await devicesOf(KR);
     const w0 = await wa(KR);
     await KR.click('#btn-passkey-add');
+    await passDialog(KR, PK, 'an authenticator without PRF');
     await statusHas(KR, 'can\'t add a key to your unlock', 'an authenticator without PRF');
     assert.match(await KR.text('#status'), /^This browser or passkey can't add a key to your unlock\. Use authenticator codes, or a longer passphrase\./);
     assert.deepEqual(await wa(KR), { create: w0.create + 1, get: w0.get }, 'refused after one tap, no second one');
@@ -1486,6 +1511,7 @@ try {
     await presence(KR, a1R, true);
     await quiet(KR);
     await KR.click('#btn-passkey-add');
+    await passDialog(KR, PK, 'a passkey again');
     await statusHas(KR, 'Passkey added.', 'a passkey again');
     await seen(KR);
     await back(KR);
@@ -1526,6 +1552,7 @@ try {
     await L.click('#btn-signin');
     await L.waitFor('document.getElementById("btn-passkey-add")', 'local: the Sign-in screen offers a passkey');
     await L.click('#btn-passkey-add');
+    await passDialog(L, PKL, 'local: enrolment');
     await statusHas(L, 'Passkey added. This device now needs your passphrase and this passkey. Your Emergency Kit still opens your drive.', 'local: enrolment');
     await seen(L);
     assert.equal((await sealOf(L)).v, 3);

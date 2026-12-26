@@ -314,24 +314,32 @@ browser or passkey that cannot do the PRF extension is refused at enrolment ("Th
 your unlock. Use authenticator codes, or a longer passphrase."; a browser-only drive: "Use a longer passphrase."),
 found at run time only: no user agent checks.
 
-*Keys.* A = Argon2id(passphrase, salt) as before; P, the passphrase share, = derive("evolve-drive v2 device key", A),
-which is exactly v2's D; B, the passkey share, = 32 random bytes made with the first passkey. With a passkey the seal
-is `v: 3`: D = derive("evolve-drive v3 device key: passphrase and passkey", P || B), AAD
-`evolve-drive/v3/device-state\n<account>`, and the state holds B too. Each passkey adds a slot to the seal, `{id, rp_id,
+*Keys.* A = Argon2id(passphrase, salt) as before; P, the passphrase share, = derive("evolve-drive v3 passphrase share",
+A); B, the passkey share, = 32 random bytes made with the first passkey. With a passkey the seal is `v: 3`: D =
+derive("evolve-drive v3 device key: passphrase and passkey", P || B), AAD `evolve-drive/v3/device-state\n<account>`, and
+the state holds B too. Each passkey adds a slot to the seal, `{id, rp_id,
 salt, wrapped, added}`: the credential id, its relying party id, a 32-byte PRF input, and B sealed (XChaCha20-Poly1305)
 under derive("evolve-drive v3 passkey slot", PRF output || credential id) with AAD
-`evolve-drive/v3/passkey-slot\n<account>\n<rp_id>\n<id>\n<salt>`. At most 16 slots. (The design had D =
-derive(A || B); P || B is the same idea, but lets a device resumed with v2's D add a passkey without asking for the
-passphrase, and keeps the tap record of P exactly what a v2 resume already held. `v: 3` makes an older version say
-"unknown device seal format" rather than "wrong passphrase".) A device without a passkey keeps its v2 seal byte for byte.
+`evolve-drive/v3/passkey-slot\n<account>\n<rp_id>\n<id>\n<salt>`. At most 16 slots. `v: 3` makes an older version say
+"unknown device seal format" rather than "wrong passphrase". A device without a passkey keeps its v2 seal byte for byte.
+
+*Why P has its own context and salt.* "Open with a tap" keeps P on disk, so P must open nothing but the v3 seal, and that
+only with B. P comes from A under its own context, never v2's ("evolve-drive v2 device key"), and the first passkey and
+the last one's removal each seal under a new salt. So P opens no v2 seal of this device: not the one from before the
+first passkey (a backup, or a copy of the profile made then), not the one after the last passkey went, not even one under
+the v3 seal's salt; and v2's D (a sign-in kept from before the first passkey) taken as P opens nothing, even with a tap.
+The cost: the first passkey and the last one's removal ask for the passphrase, since a new salt means stretching it
+again (`prepare_reseal`: checked against the stored seal, then Argon2id under the new salt; two runs), even right after
+an unlock, as the page keeps no passphrase.
 
 *Adding one* (unlocked, Devices screen or a browser-only drive's Sign-in screen). `create()` with rp id = host, a random
 user id per passkey, algorithms -8, -7, -257, resident key discouraged, user verification required (hmac-secret gives
 other outputs without it), the device's passkeys excluded, attestation none, and the PRF input. Then always one `get()`
 with the same input (two taps at most): if `create()` gave a PRF output and the `get()` gives another, it is refused,
-and nothing is stored before both agree. The first passkey makes B and seals v3 under the same salt; the next ones add
-a slot. A stale tab cannot overwrite a newer seal: the stored seal must open with the keys in memory, and the page
-stores only if it is still the one it read. A v1 device (plain Secret Key beside it) moves to v2 first (unlock once).
+and nothing is stored before both agree. The first passkey asks for the passphrase before the taps (see above), makes B
+and seals v3 under a new salt; the next ones add a slot and ask for no passphrase. A stale tab cannot overwrite a newer
+seal: the stored seal must open with the keys in memory, and the page stores only if it is still the one it read. A v1
+device (plain Secret Key beside it) moves to v2 first (unlock once).
 
 *Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after
 Unlock." The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong
@@ -341,16 +349,17 @@ not open this device" leave it locked.
 *Removing one.* Removes its slot and rewrites the seal with the same B and sealed state (rotating B adds nothing: an old
 copy was already open to that passkey and the passphrase), then tells the passkey manager where the browser can
 (`signalUnknownCredential`), else asks the person to delete it there. The last one: "This device will open with the
-passphrase alone. Remove this passkey?", then seals v2 again with the same salt; that needs P, so a drive resumed with
-D asks for the passphrase first.
+passphrase alone. Remove this passkey?", then the passphrase (always), then a v2 seal from the passphrase under a new
+salt. With "Open with a tap" on, the setting goes off with it and the kept record becomes one of the new D (or none).
 
 *Open with a tap* (with "stay signed in" and a passkey, where Drive has its address to itself; under Until I log out,
 the idle limit and Until I close the browser). The kept record then holds P instead of D (`tap: true`, AAD
 `...\n<time>\ntap`, `evd.remember` gets `tap: true`). P opens nothing without a tap, so the record outlives Lock, the
 idle limit and the browser closing: open tabs lock as chosen, and each new load (refresh, new tab, restart, after Lock)
 shows "Tap your passkey to open Drive." with **Open Drive** and **Use my passphrase**. The tab that locks writes the
-record again after the lock time and tells the other tabs. A disk copy or a hostile script gets P only, nothing without
-the tap. Log out deletes it, and asks for the passphrase and a tap again.
+record again after the lock time and tells the other tabs. A disk copy or a hostile script gets P only: with this device's
+v3 seal nothing without the tap, and with any v2 copy of it nothing at all (see Keys). Log out deletes it, and asks for
+the passphrase and a tap again.
 
 *Lost passkey.* The lock screen says "Lost your passkey? Use your Emergency Kit. Your files are safe; this device gets
 new keys." and opens the Kit sign-in with the account (and node) filled in. On a node: the Kit opens the keyring, this
