@@ -264,18 +264,23 @@ try {
     await U.press('Enter');
     await menuOpen(U, 'New, by Enter');
     assert.deepEqual(await U.eval(`[...document.querySelectorAll('.menu .mi')].map((b) => b.id)`), ['mi-newfolder', 'mi-newsheet', 'mi-upload']);
-    // while a menu is open, what sync brings waits: the menu stays
+    // while a menu is open, what sync brings (from the other tab, through the node) waits: the menu stays
+    await U.eval(`document.getElementById('btn-new').dataset.mark = 'before the menu closed'; true`);
     await fromU2('While the menu is open');
     await sleep(POLL * 3 + 200);
     assert.ok(await U.eval('!!document.querySelector(".menu")'), 'the menu stays open through polls');
     assert.equal(await listed(U, 'While the menu is open'), false, 'not drawn while the menu is open');
-    // an upload that draws the list meanwhile replaces New; Escape still gives the focus back to New
+    await U.press('Escape'); await menuGone(U);
+    assert.equal(await focusOf(U), 'btn-new', 'Escape gives the focus back to New');
+    assert.equal(await U.eval(`document.getElementById('btn-new').dataset.mark || ''`), 'before the menu closed', 'nothing drew the list while the menu was open');
+    await arrives('While the menu is open');
+    assert.equal(await focusOf(U), 'btn-new', 'the change kept back is drawn after the menu closed; New keeps the focus');
+    // an upload that draws the list while the menu is open replaces New; Escape still gives the focus back to New
+    await U.press('Enter'); await menuOpen(U, 'New again, by Enter');
     await U.setFiles('#file-input', [notePath]);
     await U.waitFor('[...document.querySelectorAll("#list .name")].some((e) => e.textContent === "note.txt")', 'the note uploaded');
     await U.press('Escape'); await menuGone(U);
-    assert.equal(await focusOf(U), 'btn-new', 'Escape gives the focus back to New');
-    await arrives('While the menu is open');
-    assert.equal(await focusOf(U), 'btn-new', 'the change kept back is drawn after the menu closed; New keeps the focus');
+    assert.equal(await focusOf(U), 'btn-new', 'Escape gives the focus back to the new New');
     // a control in a row keeps the focus through a redraw: found again by the row's id
     await tabTo(U, 'row:From the other tab:rowmenu');
     await fromU2('Second from the other tab'); await arrives('Second from the other tab');
