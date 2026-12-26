@@ -872,11 +872,16 @@ function localKitScreen() {
 // ---- passkeys (Labs; web/passkey.js, docs/DESIGN.md "Signing in") ----
 // Writes a new seal only if the stored one is still the one it was made from (another tab may have changed it), reads it
 // back, and only then has the engine take on its keys and keeps the sign-in again (the device key changes with the first
-// and the last passkey). A seal not stored changes nothing: the engine still holds the stored seal's keys.
+// and the last passkey, and with a new passphrase). A seal not stored changes nothing: the engine still holds the stored
+// seal's keys. This tab sees another tab's write only between tasks, so it waits for one first: a write made while it
+// was busy (stretching a passphrase) is seen. The errors say which failed (`elsewhere`, `notKept`).
 async function storeSeal(next, from) {
-  if (localStorage.getItem(LS.device) !== from) throw new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.');
+  const ep = epoch;
+  await new Promise((ok) => setTimeout(ok, 0));
+  if (ep !== epoch) throw new Error('Locked.'); // guarded() says nothing for work a lock stopped
+  if (!from || localStorage.getItem(LS.device) !== from) throw Object.assign(new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.'), { elsewhere: true });
   localStorage.setItem(LS.device, next);
-  if (localStorage.getItem(LS.device) !== next) throw new Error('The browser did not keep the new keys.');
+  if (localStorage.getItem(LS.device) !== next) throw Object.assign(new Error('The browser did not keep the new keys.'), { notKept: true });
   engine.adoptSeal(next);
   if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
 }
@@ -1605,21 +1610,28 @@ async function changePassphrase() {
   say('Changing the passphrase (this takes a moment)...');
   const already = await replaceKeyring(oldPass, newPass);
   try {
-    const sealed = engine.resealDevice(newPass, localStorage.getItem(LS.device)); // keeps this device's passkeys
-    localStorage.setItem(LS.device, sealed);
-    if (localStorage.getItem(LS.device) !== sealed) throw new Error('not kept');
-    // only once the new seal reads back: until then the engine keeps the stored seal's keys (a retry works over it, and
-    // a tap record kept at Lock still opens it)
-    engine.adoptSeal(sealed);
+    await resealUnder(newPass);
     dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret));
   }
   catch { throw new Error('Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again to finish.'); }
-  // a kept sign-in holds the device key of the old seal: keep the new one instead
-  if (auth.labsOn()) await keepSignIn(await rememberMode()).catch(() => {});
   say(already
     ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
     : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');
   await driveScreen();
+}
+
+// This device's keys sealed again under `newPass`, over the seal stored now (it keeps the passkeys that seal names), and
+// stored only if that seal is still the one stored (storeSeal): another tab may add or remove a passkey while the new
+// passphrase is stretched. Then the stored seal is read again and sealed over, a few times at most. Until a seal is
+// stored the engine keeps the stored seal's keys (a retry works over it, and a tap record kept at Lock still opens it);
+// storeSeal also keeps the sign-in again, which held the old seal's device key.
+const RESEAL_TRIES = 3;
+async function resealUnder(newPass) {
+  for (let i = 1; ; i++) {
+    const from = localStorage.getItem(LS.device);
+    try { return await storeSeal(engine.resealDevice(newPass, from), from); }
+    catch (e) { if (!e.elsewhere || i >= RESEAL_TRIES) throw e; }
+  }
 }
 
 // The keyring the node holds and its version (response header), fetched with the recovery token as Emergency Kit

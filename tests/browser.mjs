@@ -2073,6 +2073,84 @@ try {
     await unlocked(KR, 'back at the drive, the first passphrase again');
     console.log('browser test: passkey passphrase_change_seal_not_kept ok (a new seal the browser did not keep leaves the stored one: Lock keeps a tap record that opens it, Change passphrase again finishes with no reload, the passkey kept, the new passphrase and a tap open it, then changed back)');
 
+    // ---- passphrase_change_two_tabs: a passkey removed or added in one tab while another tab changes the passphrase ----
+    // The changing tab seals over the seal stored when it starts, and stretching the new passphrase takes a moment. It
+    // stores its seal only over that same seal, else reads the stored one again: a passkey removed meanwhile stays removed,
+    // one added stays. Each race: the changing tab's read of the seal tells the first tab (a storage event), which removes
+    // or adds a passkey while the changing tab is still busy (held 3 s here, as a slow stretch would).
+    const hexOf = 'const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");';
+    const r1 = await engineSays(KR, `${hexOf} const r = await pk.tap(pk.slots(sealed), location.hostname); return { id: hex(r.id), prf: hex(r.prf) };`);
+    assert.equal(r1.id, lostId, 'the tap the other tab replays is of the passkey this device has');
+    const B = await pkDevice('PK3', KR.ctx);
+    await B.open(lh + '/');
+    await tapScreen(B, 'the other tab: the tap screen');
+    await B.eval(`window.__replay = ${JSON.stringify(r1)}; true`);
+    await B.click('#btn-passkey-tap'); await unlocked(B, 'the other tab opens with a tap');
+    const changeIn = async (d, cur, next) => {
+      if (!(await d.eval('!!document.getElementById("cp-old")'))) { await quiet(d); await d.click('#btn-change-pass'); await d.waitFor('document.getElementById("cp-old")', 'the Change passphrase screen'); }
+      await quiet(d);
+      await d.fill('#cp-old', cur); await d.fill('#cp-new', next); await d.fill('#cp-new2', next);
+      await d.click('#btn-cp-go');
+    };
+    // in the changing tab: its first read of the seal after the node took the new keyring tells the other tabs, then holds
+    const holdAfterRead = (d) => d.eval(`(() => {
+      const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { const r = await real(url, opts); if (/\\/keyring$/.test(String(url)) && opts && opts.method === 'PUT') window.__armed = true; return r; };
+      const get = window.__realGet = Storage.prototype.getItem, set = Storage.prototype.setItem;
+      Storage.prototype.getItem = function (k) {
+        const v = get.call(this, k);
+        if (this === localStorage && k === 'evd.device' && window.__armed) {
+          window.__armed = false;
+          set.call(localStorage, 'test.race', String(Date.now()));
+          const until = Date.now() + 3000; while (Date.now() < until) { /* busy */ }
+        }
+        return v;
+      };
+      return true; })()`);
+    const release = (d) => d.eval(`(() => { Storage.prototype.getItem = window.__realGet; window.fetch = window.__realFetch; localStorage.removeItem('test.race'); return true; })()`);
+    const onRace = (d, act) => d.eval(`(() => { addEventListener('storage', function on(ev) { if (ev.key !== 'test.race' || !ev.newValue) return; removeEventListener('storage', on); window.confirm = () => true; ${act} }); return true; })()`);
+    const slotIds = async (d) => ((await sealOf(d)).slots || []).map((x) => x.id);
+    // each tab: Lock in one locks both; then each opens with its passphrase (and a tap), not the tap record
+    const viaPassphrase = async (d, pass, what) => { await tapScreen(d, `${what}: the tap screen`); await d.click('#btn-passkey-pass'); await unlockWith(d, pass, what); };
+    const races = [];
+    const race = async (what, act, cur, next) => {
+      await onRace(KR, act);
+      await holdAfterRead(B);
+      await changeIn(B, cur, next);
+      await statusHas(KR, `Passkey ${what}.`, `the first tab: a passkey ${what} during the change`);
+      races.push({ what, want: await slotIds(KR) });
+      await statusHas(B, 'Passphrase changed.', `the other tab changed the passphrase (a passkey ${what} meanwhile)`);
+      races.at(-1).got = await slotIds(B);
+      await release(B);
+      await B.click('#btn-lock');
+      await viaPassphrase(KR, next, `the new passphrase opens the first tab (a passkey ${what})`);
+      await viaPassphrase(B, next, `the new passphrase opens the other tab (a passkey ${what})`);
+    };
+    // a second passkey first, so one can be removed without the passphrase
+    await devicesOf(KR);
+    await presence(KR, a1R, false); await presence(KR, a2, true);
+    await KR.click('#btn-passkey-add');
+    await statusHas(KR, 'Passkey added.', 'a second passkey before the races');
+    await presence(KR, a1R, true); await presence(KR, a2, false);
+    const extra = (await slotIds(KR))[1];
+    await race('removed', `document.querySelector('#passkey-list .pk[data-id="${extra}"] .pk-remove').click();`, PK, PKN);
+    await devicesOf(KR);
+    await presence(KR, a1R, false); await presence(KR, a2, true);
+    await race('added', `document.getElementById('btn-passkey-add').click();`, PKN, PK);
+    await presence(KR, a1R, true); await presence(KR, a2, false);
+    await seen(KR);
+    assert.deepEqual(races.map((r) => [r.what, r.got]), races.map((r) => [r.what, r.want]), 'the passkeys the first tab left are the ones stored after the other tab\'s change');
+    assert.deepEqual(races.map((r) => r.want.length), [1, 2], 'one removed, then one added');
+    // the passkey added during the change goes again, so the next steps start from one passkey
+    const added = races[1].want[1];
+    await devicesOf(KR);
+    await KR.eval(`window.confirm = () => true; document.querySelector('#passkey-list .pk[data-id="${added}"] .pk-remove').click(); true`);
+    await statusHas(KR, 'Passkey removed.', 'the added passkey removed again');
+    await back(KR);
+    assert.deepEqual(await slotIds(KR), [lostId]);
+    await B.close();
+    console.log('browser test: passkey passphrase_change_two_tabs ok (a passkey removed in one tab while the other changed the passphrase stays removed, one added stays; the new passphrase opens both tabs)');
+
     await newFolder(KR, 'Before The Kit');
     await KR.click('#btn-lock'); await tapScreen(KR, 'locked, the passkey then lost');
     await KR.eval('window.__getFails = true; true');
