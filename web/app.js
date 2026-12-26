@@ -1,7 +1,7 @@
 // Evolve Drive web app. All crypto is in the WASM core; this file draws the page and talks to the node.
 // The spreadsheet screen (Evolve Grid) is web/sheet.js.
 // Page text is only ever set with textContent: file names are user data.
-import { openSheet, fileName } from './sheet.js';
+import { openSheet, fileName, importCsvText, MAX_CSV_BYTES } from './sheet.js';
 import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask, closeMenu } from './menu.js';
 import { LocalStore } from './localstore.js';
 import { devicesScreen, signInSection, deviceName } from './devices.js';
@@ -1342,7 +1342,32 @@ const doRename = (e) => guarded(async () => {
 });
 const doDelete = (e) => guarded(async () => { if (confirm(`Delete ${e.name}?`)) { engine.remove(e.id); await syncRender(); } });
 const doMove = (e, to) => guarded(async () => { engine.move(e.id, to || undefined); await syncRender(); });
-const doOpen = (e) => { if (e.kind === 'folder') goFolder(e.id); else if (e.kind === 'sheet') openSheetEntry(e); else guarded(() => download(e)); };
+const doOpen = (e) => { if (e.kind === 'folder') goFolder(e.id); else if (e.kind === 'sheet') openSheetEntry(e); else if (isCsv(e)) openCsv(e); else guarded(() => download(e)); };
+// A .csv file opens as a new spreadsheet beside it, made by Grid's Import CSV; the file itself stays as it is.
+const isCsv = (e) => e.kind === 'file' && /\.csv$/i.test(e.name);
+const opening = new Set(); // ids of .csv files being opened: a double-click makes one spreadsheet, not two
+function openCsv(e) {
+  if (opening.has(e.id)) return;
+  opening.add(e.id);
+  guarded(async () => {
+    const here = sameScreen();
+    if (e.size > MAX_CSV_BYTES) throw new Error('That file is larger than 20 MB, too large to open as a spreadsheet.');
+    say(`Opening ${e.name}...`);
+    const text = await new Blob(await fileParts(e)).text();
+    if (!here()) return;
+    const name = e.name.replace(/\.csv$/i, '').trim() || 'Imported';
+    const sid = engine.newSheet(cwd || undefined, name);
+    try {
+      const blank = JSON.parse(engine.sheetTabs(sid))[0].id;
+      importCsvText(engine, sid, e.name, text);
+      engine.sheetDeleteTab(sid, blank); // the spreadsheet holds the file's rows only
+    } catch (err) { engine.remove(sid); throw err; }
+    await sync();
+    if (!here()) return;
+    openSheetEntry(JSON.parse(engine.get(sid)));
+    say(`Opened ${e.name} as a new spreadsheet, ${name}. The file itself stays as it was.`);
+  }).finally(() => opening.delete(e.id));
+}
 const doNewFolder = () => guarded(async () => {
   const n = await ask('New folder', '', 'Create'); if (n == null) return;
   engine.mkdir(cwd || undefined, n); await syncRender();
@@ -1362,7 +1387,8 @@ const newItems = () => [
 function itemMenu(e) {
   const dests = [{ label: 'Drive (top level)', icon: 'folder', run: () => doMove(e, '') }, ...allFolders().filter((f) => f.id !== e.id).map((f) => ({ label: f.label, icon: 'folder', run: () => doMove(e, f.id) }))];
   return [
-    { id: 'mi-open', label: e.kind === 'file' ? 'Download' : 'Open', icon: e.kind === 'file' ? 'download' : e.kind === 'folder' ? 'folder' : 'sheet', run: () => doOpen(e) },
+    isCsv(e) ? { id: 'mi-open-sheet', label: 'Open as spreadsheet', icon: 'sheet', run: () => openCsv(e) } : null,
+    { id: 'mi-open', label: e.kind === 'file' ? 'Download' : 'Open', icon: e.kind === 'file' ? 'download' : e.kind === 'folder' ? 'folder' : 'sheet', run: () => (e.kind === 'file' ? guarded(() => download(e)) : doOpen(e)) },
     { id: 'mi-rename', label: 'Rename', icon: 'edit', hint: 'F2', run: () => doRename(e) },
     { id: 'mi-move', label: 'Move to...', icon: 'move', sub: dests },
     '-', ...newItems(), '-',
@@ -1371,10 +1397,11 @@ function itemMenu(e) {
 
 function row(e) {
   const open = (ev) => { ev.preventDefault(); doOpen(e); };
-  const cls = e.kind === 'folder' ? 'name' : e.kind === 'sheet' ? 'name sheet-link' : 'name';
-  const nameCell = e.kind === 'file' ? h('span', { class: cls }, e.name) : h('a', { href: hashFor(e.kind === 'folder' ? 'folder' : 'file', e.id), class: cls, onclick: open }, e.name);
+  const cls = e.kind === 'folder' ? 'name' : e.kind === 'sheet' ? 'name sheet-link' : isCsv(e) ? 'name csv-link' : 'name';
+  const nameCell = e.kind === 'file' && !isCsv(e) ? h('span', { class: cls }, e.name) : h('a', { href: hashFor(e.kind === 'folder' ? 'folder' : 'file', e.id), class: cls, onclick: open }, e.name);
   const more = h('button', { type: 'button', class: 'iconbtn rowmenu', title: `Actions for ${e.name}`, 'aria-label': `Actions for ${e.name}`, 'aria-haspopup': 'menu', onclick: () => openMenuAt(more, itemMenu(e)) }, icon('more'));
-  return h('tr', { 'data-id': e.id, 'data-kind': e.kind },
+  // a .csv file also opens with a double-click anywhere on its row (its name is a link, like a spreadsheet's)
+  return h('tr', { 'data-id': e.id, 'data-kind': e.kind, ondblclick: isCsv(e) ? (ev) => { if (!ev.target.closest('.rowmenu')) openCsv(e); } : null },
     h('td', { class: 'ic', title: e.kind === 'folder' ? 'Folder' : e.kind === 'sheet' ? 'Spreadsheet' : 'File' }, icon(e.kind === 'folder' ? 'folder' : e.kind === 'sheet' ? 'sheet' : 'file', `ico k-${e.kind}`)),
     h('td', { class: 'nm' }, nameCell),
     h('td', { class: 'sz muted' }, e.kind === 'file' ? fmtSize(e.size) : ''),
@@ -1433,13 +1460,18 @@ async function upload(files) {
   if (here()) render();
 }
 
-async function download(e) {
-  say(`Downloading ${e.name}...`);
+/** A file's bytes, decrypted chunk by chunk. */
+async function fileParts(e) {
   const dl = engine.openFile(e.manifest, await call('GET', `${acct()}/blobs/${e.manifest}`, null, { raw: true }));
   const parts = [];
   const ids = dl.chunkIds();
   for (let i = 0; i < ids.length; i++) parts.push(dl.decryptChunk(i, await call('GET', `${acct()}/blobs/${ids[i]}`, null, { raw: true })));
-  const url = URL.createObjectURL(new Blob(parts, { type: 'application/octet-stream' }));
+  return parts;
+}
+
+async function download(e) {
+  say(`Downloading ${e.name}...`);
+  const url = URL.createObjectURL(new Blob(await fileParts(e), { type: 'application/octet-stream' }));
   const a = h('a', { href: url, download: fileName(e.name) });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 30000);

@@ -307,6 +307,50 @@ try {
     await U.eval(`import('./auth.js').then((a) => { a.stopIdle(); localStorage.removeItem('evd.active'); return true; })`);
     await U.view(1000, 760);
     console.log('browser test: ux focus through sync ok (no redraw without changes; after one the same New, row button or Lock has the focus, Enter presses New, scroll kept; a menu stays open through polls and Escape returns to New; a deleted row leaves the focus on the list)');
+
+    // ---- a .csv file in the list opens as a spreadsheet: from its menu, with Enter on its name, with a double-click ----
+    const csvPath = join(tmp, 'budget.csv');
+    writeFileSync(csvPath, 'Item,Amount\nRent,1200\nGroceries,400\nPhone,45\nBus pass,60\n');
+    const rowOf = (name) => `[...document.querySelectorAll('#list tr')].find((r) => r.querySelector('.name').textContent === ${JSON.stringify(name)})`;
+    const sheetsNamed = (name) => U.eval(`[...document.querySelectorAll('#list tr[data-kind="sheet"] .name')].filter((e) => e.textContent === ${JSON.stringify(name)}).length`);
+    const at = (sel) => U.eval(`(() => { const b = ${sel}.getBoundingClientRect(); return { x: b.left + b.width / 2, y: b.top + b.height / 2 }; })()`);
+    const dblclick = async (p) => {
+      await U.mouse('mouseMoved', p.x, p.y);
+      for (const clickCount of [1, 2]) { await U.mouse('mousePressed', p.x, p.y, { clickCount }); await U.mouse('mouseReleased', p.x, p.y, { clickCount }); }
+    };
+    const gridCell = (r, c) => U.eval(`document.querySelector('#grid .c[data-r="${r}"][data-c="${c}"]')?.textContent ?? ''`);
+    const openedBudget = async (how, count) => {
+      await U.waitFor('document.getElementById("vp") && document.querySelector(\'#grid .c[data-r="1"][data-c="0"]\')?.textContent === "Rent"', `budget.csv open as a spreadsheet (${how})`);
+      assert.deepEqual([await gridCell(0, 0), await gridCell(0, 1), await gridCell(1, 1), await gridCell(4, 0), await gridCell(4, 1)], ['Item', 'Amount', '1200', 'Bus pass', '60'], `the rows of the file (${how})`);
+      assert.equal(await U.text('#sheet-title'), 'budget');
+      assert.deepEqual(await U.eval('[...document.querySelectorAll("#tabs .tab:not(.tabadd)")].map((t) => t.textContent.replace(/[\\u00d7]|Delete\\?/g, ""))'), ['budget'], 'one tab, the file\'s rows only');
+      assert.match(await U.text('#status'), /^Opened budget\.csv as a new spreadsheet, budget\./);
+      await U.click('#btn-back');
+      await U.waitFor(`document.getElementById("file-input") && !!${rowOf('budget.csv')}`, `back at the drive (${how})`);
+      assert.equal(await sheetsNamed('budget'), count, `one new spreadsheet each time (${how})`);
+    };
+    await U.setFiles('#file-input', [csvPath]);
+    await U.waitFor(`!!${rowOf('budget.csv')}`, 'budget.csv uploaded');
+    const csvSize = await U.eval(`${rowOf('budget.csv')}.querySelector('.sz').textContent`);
+    // only a .csv file has Open as spreadsheet, first in its menu
+    await U.eval(`${rowOf('note.txt')}.querySelector('.rowmenu').click()`); await menuOpen(U, 'menu of note.txt');
+    assert.equal(await U.eval('!!document.getElementById("mi-open-sheet")'), false, 'no Open as spreadsheet for a .txt file');
+    await U.press('Escape'); await menuGone(U);
+    await U.eval(`${rowOf('budget.csv')}.querySelector('.rowmenu').click()`); await menuOpen(U, 'menu of budget.csv');
+    assert.deepEqual(await U.eval(`[...document.querySelectorAll('.menu .mi')].slice(0, 2).map((b) => [b.id, b.textContent])`), [['mi-open-sheet', 'Open as spreadsheet'], ['mi-open', 'Download']]);
+    await U.click('#mi-open-sheet');
+    await openedBudget('menu', 1);
+    // Enter on its name, reached with Tab
+    await tabTo(U, 'row:budget.csv:name');
+    await U.press('Enter');
+    await openedBudget('Enter', 2);
+    // a double-click on its name (the first click already opens it) and on its size: one spreadsheet each
+    await dblclick(await at(`${rowOf('budget.csv')}.querySelector('.name')`));
+    await openedBudget('double-click on the name', 3);
+    await dblclick(await at(`${rowOf('budget.csv')}.querySelector('.sz')`));
+    await openedBudget('double-click on the row', 4);
+    assert.equal(await U.eval(`${rowOf('budget.csv')}.querySelector('.sz').textContent`), csvSize, 'the file itself stays as it was');
+    console.log('browser test: ux open a .csv file ok (Open as spreadsheet first in its menu, not for other files; Enter on its name and a double-click open it; one new spreadsheet with the rows each time, the file kept)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

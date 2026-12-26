@@ -80,6 +80,17 @@ export function fileName(name, ext = '') {
   return (base || 'download') + ext;
 }
 
+export const MAX_CSV_BYTES = 20 * 1024 * 1024;
+/** Import CSV: `text`, from the file `name`, into a new tab of spreadsheet `id` named after the file. Returns the tab
+ *  id. Also used to open a .csv file of the drive list as a spreadsheet (app.js). */
+export function importCsvText(engine, id, name, text) {
+  // delimiters plus line breaks: an upper bound of the cell count, cheap to compute
+  let cells = 1;
+  for (let i = 0; i < text.length; i++) { const ch = text.charCodeAt(i); if (ch === 44 || ch === 10) cells++; }
+  if (cells > MAX_CSV_CELLS) throw new Error(`That CSV has about ${cells.toLocaleString()} cells; the limit is ${MAX_CSV_CELLS.toLocaleString()}.`);
+  return engine.sheetImportCsv(id, name.replace(/\.[^.]*$/, '').slice(0, 31) || 'Imported', text);
+}
+
 export function colName(i) {
   let s = '';
   for (i += 1; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s;
@@ -819,15 +830,9 @@ export function openSheet(ctx) {
   }
   async function importCsv(file) {
     if (!file) return;
-    if (file.size > 20 * 1024 * 1024) throw new Error('That file is larger than 20 MB.');
+    if (file.size > MAX_CSV_BYTES) throw new Error('That file is larger than 20 MB.');
     say(`Importing ${file.name}...`);
-    const text = await file.text();
-    // delimiters plus line breaks: an upper bound of the cell count, cheap to compute
-    let cells = 1;
-    for (let i = 0; i < text.length; i++) { const ch = text.charCodeAt(i); if (ch === 44 || ch === 10) cells++; }
-    if (cells > MAX_CSV_CELLS) throw new Error(`That CSV has about ${cells.toLocaleString()} cells; the limit is ${MAX_CSV_CELLS.toLocaleString()}.`);
-    const name = file.name.replace(/\.[^.]*$/, '').slice(0, 31) || 'Imported';
-    tab = E().sheetImportCsv(id, name, text);
+    tab = importCsvText(E(), id, file.name, await file.text());
     anchor = focus = { r: 0, c: 0 };
     csvInput.value = '';
     changed();
