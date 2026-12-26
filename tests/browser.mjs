@@ -544,9 +544,11 @@ try {
     assert.equal(paths[0].look, paths[1].look, 'their first buttons look the same');
     assert.equal(await N.eval('document.querySelectorAll("section button.primary").length'), 0, 'no button stands out as the main one');
     // the order a keyboard reaches them in is unchanged: theme, this browser, new spreadsheet, your node, setup guide
-    const order = [];
-    await N.eval('document.activeElement.blur(); true');
-    for (let i = 0; i < 5; i++) { await N.press('Tab'); order.push(await N.eval('document.activeElement.id || document.activeElement.textContent')); }
+    // (from the top: the screen gives its heading the focus, and a blur would leave Tab going on from there)
+    await N.eval(`document.getElementById('theme-pick').focus(); true`);
+    const order = ['theme-pick'];
+    assert.equal(await N.eval('document.activeElement.id'), 'theme-pick');
+    for (let i = 0; i < 4; i++) { await N.press('Tab'); order.push(await N.eval('document.activeElement.id || document.activeElement.textContent')); }
     assert.deepEqual(order, ['theme-pick', 'btn-start-local', 'btn-new-sheet', 'btn-connect-node', 'setup guide']);
     await N.view(420, 760);
     const narrow = await N.eval(`[...document.querySelectorAll('section .choice')].map((c) => Math.round(c.getBoundingClientRect().top))`);
@@ -632,6 +634,49 @@ try {
     await U.eval(`window.fetch = window.__realFetch; fetch('/v2/pair/' + window.__olderNp, { method: 'DELETE', headers: { 'x-evd-pair-owner': window.__olderOwner } }).then(() => true)`);
     await U.waitFor('!document.getElementById("btn-approve-lookup") || !document.getElementById("btn-approve-lookup").disabled', 'Add a device stopped waiting', 100000);
     console.log('browser test: ux older-app pairing ok (two quick presses of "Pair with the older app anyway" answer the code once; Continue waits meanwhile)');
+
+    // ---- a new screen takes the focus: its first field, or else its heading ----
+    // Enter on a button that opens another screen: the keyboard goes on from the new screen, not from the top of the page
+    const F = await newDevice('F');
+    await F.view(1000, 760);
+    await F.open(baseU + '/');
+    await F.waitFor('document.getElementById("btn-connect-node")', 'welcome (focus)');
+    await tabTo(F, 'btn-connect-node'); await F.press('Enter');
+    await F.waitFor('document.getElementById("setup-code")', 'node screen (focus)');
+    assert.equal(await focusOf(F), 'node', 'Use your storage server: the address field has the focus');
+    const G = await newDevice('G');
+    await G.view(1000, 760);
+    await G.open(baseU + '/');
+    await G.waitFor('document.getElementById("btn-start-local")', 'welcome (focus, this browser)');
+    await tabTo(G, 'btn-start-local'); await G.press('Enter');
+    await G.waitFor('document.getElementById("btn-create-local")', 'passphrase screen (focus)');
+    assert.equal(await focusOf(G), 'pass', 'Start in this browser: the passphrase field has the focus');
+    await G.type('focus passphrase one'); await G.press('Enter');
+    await G.waitFor('document.getElementById("kit-secret")', 'Emergency Kit (focus)');
+    assert.equal(await focusOf(G), 'h2:Your Emergency Kit', 'Create drive: the Emergency Kit\'s heading has the focus');
+    await tabTo(G, 'kit-saved'); await G.press(' ');
+    await tabTo(G, 'btn-kit-continue'); await G.press('Enter');
+    await G.waitFor('document.getElementById("btn-move")', 'drive in this browser (focus)');
+    assert.equal(await focusOf(G), 'a:Drive', 'Continue: the drive\'s place (Drive) has the focus');
+    await G.press('Tab');
+    assert.equal(await focusOf(G), 'btn-new', 'the next Tab reaches New');
+    // Devices: its heading, so the first Tab reaches the first device's buttons; a switch drawn again keeps the focus
+    await tabTo(W, 'btn-devices'); await W.press('Enter');
+    await W.waitFor('document.getElementById("btn-devices-back")', 'Devices (focus)');
+    assert.equal(await focusOf(W), 'h2:Devices', 'Devices: its heading has the focus');
+    await W.press('Tab');
+    assert.equal(await focusOf(W), 'button:Rename', 'the next Tab reaches Rename');
+    // (each switch draws Devices again once its passkey section is read: wait for that, as Back during it is undone)
+    await tabTo(W, 'labs-passkey'); await W.press(' ');
+    await W.waitFor('document.getElementById("labs-passkey").checked && document.getElementById("btn-passkey-add")', 'the passkey switch is on');
+    assert.equal(await focusOf(W), 'labs-passkey', 'Devices drawn again: the switch keeps the focus');
+    await W.press(' ');
+    await W.waitFor('!document.getElementById("labs-passkey").checked && !document.getElementById("btn-passkey-add")', 'the passkey switch is off');
+    assert.equal(await focusOf(W), 'labs-passkey', 'and again when it is switched off');
+    await tabTo(W, 'btn-devices-back'); await W.press('Enter');
+    await W.waitFor('document.getElementById("file-input")', 'back from Devices (focus)');
+    assert.equal(await focusOf(W), 'a:Drive', 'back at the drive: its place has the focus');
+    console.log('browser test: ux new screen focus ok (Use your storage server: the address; Start in this browser: the passphrase; Create drive: the Emergency Kit heading; Continue and back from Devices: the Drive crumb, then New; Devices: its heading, then Rename; a switch keeps the focus)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

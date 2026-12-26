@@ -47,7 +47,26 @@ function h(tag, attrs = {}, ...kids) {
 // or sync never replaces a screen opened meanwhile (Add a device, Devices...).
 let screen = 0;
 const sameScreen = () => { const s = screen; return () => s === screen; };
-function show(...nodes) { screen++; dropTap(); document.getElementById('btn-undo-move')?.remove(); $app.replaceChildren(...nodes); }
+function show(...nodes) {
+  const was = document.activeElement, same = was && was !== document.body && $app.contains(was) ? was.id : '';
+  screen++; dropTap(); document.getElementById('btn-undo-move')?.remove(); $app.replaceChildren(...nodes);
+  arrive(same);
+}
+// A screen drawn in place of another takes the focus the old one lost with it, so the keyboard goes on from the new
+// screen and a screen reader says where it is: the control with the same id when a screen is drawn again (a switch on
+// Devices), else what the screen marks data-autofocus (the grid of a spreadsheet), its first field to type in, or its
+// heading (on the drive screen: the crumb of the folder shown). Not when the focus is somewhere that was not replaced
+// (a dialog, the theme menu). The page moving the focus is not use for auto-lock.
+const FIELD = 'input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=hidden]):not(:disabled), textarea:not(:disabled)';
+function arrive(same = '') {
+  if (document.activeElement && document.activeElement !== document.body) return;
+  const seen = (e) => !!e && e.getClientRects().length > 0;
+  const to = [same && $app.querySelector('#' + CSS.escape(same)), $app.querySelector('[data-autofocus]'),
+    [...$app.querySelectorAll(FIELD)].find(seen), $app.querySelector('h2, h3, [aria-current="page"]')].find(seen);
+  if (!to) return;
+  if (to.matches('h2, h3')) to.tabIndex = -1;
+  auth.withoutUse(() => to.focus());
+}
 // B from a tap on the lock screen (a Tap, in the engine's memory), so a mistyped passphrase needs no second tap. Freed, and
 // so zeroed, when the screen changes, after TAP_HOLD_MS, after TAP_TRIES wrong passphrases, or when the tab is hidden; a
 // tap that completes in a tab already hidden is not kept at all (no visibilitychange would come to drop it).
@@ -1368,8 +1387,9 @@ function openSheetEntry(e, { route = null } = {}) {
 function crumbs() {
   const parts = [];
   for (let id = cwd; id;) { const e = JSON.parse(engine.get(id)); parts.unshift(e); id = e.parent; }
-  return h('nav', { id: 'crumbs' }, h('a', { href: '#/', 'data-crumb': '', onclick: (ev) => { ev.preventDefault(); goFolder(''); } }, 'Drive'),
-    ...parts.flatMap((e) => [' / ', h('a', { href: hashFor('folder', e.id), 'data-crumb': e.id, onclick: (ev) => { ev.preventDefault(); goFolder(e.id); } }, e.name)]));
+  const here = (id) => (id === (cwd || '') ? 'page' : null); // the folder shown
+  return h('nav', { id: 'crumbs' }, h('a', { href: '#/', 'data-crumb': '', 'aria-current': here(''), onclick: (ev) => { ev.preventDefault(); goFolder(''); } }, 'Drive'),
+    ...parts.flatMap((e) => [' / ', h('a', { href: hashFor('folder', e.id), 'data-crumb': e.id, 'aria-current': here(e.id), onclick: (ev) => { ev.preventDefault(); goFolder(e.id); } }, e.name)]));
 }
 
 /**
@@ -1498,7 +1518,7 @@ async function syncRender() { const here = sameScreen(); await sync(); if (here(
 
 function render() {
   drawnAt = engine.cursor();
-  const restore = keepFocus();
+  const fresh = !document.getElementById('listwrap'), restore = keepFocus(); // fresh: from another screen
   const entries = JSON.parse(engine.list(cwd || undefined));
   const byId = (tr) => { const id = tr && tr.dataset.id; return id ? entries.find((x) => x.id === id) : null; };
   const wrap = h('div', { id: 'listwrap', tabindex: '-1' },
@@ -1527,6 +1547,7 @@ function render() {
       h('button', { id: 'btn-lock', onclick: () => { if (auth.labsOn()) return guarded(() => lockNow(true)); dropKeys(); unlockScreen(); } }, 'Lock'),
       showLogOut() ? h('button', { id: 'btn-logout', onclick: () => guarded(logOut) }, 'Log out') : ''));
   restore();
+  if (fresh) arrive();
 }
 
 async function upload(files) {

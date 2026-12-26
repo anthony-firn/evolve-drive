@@ -164,7 +164,7 @@ export function openSheet(ctx) {
   const $corner = h('div', { class: 'corner' });
   const $vp = h('div', { id: 'vp', class: 'vp' }, $body, $colhead, $rowhead, $corner);
   const $spacer = h('div', { class: 'spacer' });
-  const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet' }, $vp, $spacer);
+  const $grid = h('div', { id: 'grid', class: 'grid', tabindex: '0', role: 'grid', 'aria-label': 'Spreadsheet', 'data-autofocus': true }, $vp, $spacer);
   const $tabs = h('div', { id: 'tabs', class: 'tabsbar' });
   const $wait = h('p', { id: 'sheet-wait', class: 'muted' }, 'Waiting for this spreadsheet to sync...');
   const B = {};
