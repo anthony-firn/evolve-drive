@@ -1834,6 +1834,19 @@ mod tests {
         assert!(msg(d.reseal_device(Some(&keyring), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "another keyring under D");
         let device = under_d(DeviceState { keyring: d.keyring.clone(), device: DeviceKeys::generate(), secret_key: Some(d.secret_key.clone()), b: None });
         assert!(msg(d.reseal_device(Some(&device), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "other device keys under D");
+        let with_b = under_d(DeviceState { keyring: d.keyring.clone(), device: d.device.clone(), secret_key: Some(d.secret_key.clone()), b: Some(SlotShare(random())) });
+        assert!(msg(d.reseal_device(Some(&with_b), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "a B under D, this drive having none");
+        // with a passkey: under this drive's D, another B or none is not its own; the same B is
+        let (mut p, ps2) = v2_device();
+        let ps3 = add(&mut p, &ps2, &passkey(7));
+        let forge = |p: &Drive, b: Option<SlotShare>| {
+            let st = DeviceState { keyring: p.keyring.clone(), device: p.device.clone(), secret_key: Some(p.secret_key.clone()), b };
+            DeviceSeal { ct: hex::encode(seal(&p.device_key().unwrap().0, &seal_aad(3, &ps3.account), &serde_json::to_vec(&st).unwrap())), ..ps3.clone() }
+        };
+        let (same_b, other_b, no_b) = (forge(&p, p.slot_share.clone()), forge(&p, Some(SlotShare(random()))), forge(&p, None));
+        assert!(p.reseal_device(Some(&same_b), "third pass phrase", KdfParams::FAST).is_ok(), "the same B under D");
+        assert!(msg(p.reseal_device(Some(&other_b), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "another B under D");
+        assert!(msg(p.reseal_device(Some(&no_b), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "no B under D, this drive having one");
         let k2b = kit.reseal_device(Some(&k2), "another pass phrase", KdfParams::FAST).unwrap();
         kit.adopt_seal(&k2b).unwrap();
         // a drive opened from v1 holds no D: it changes nothing over a v2 seal (it seals v2 with no seal stored)
