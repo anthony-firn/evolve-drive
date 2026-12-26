@@ -2111,6 +2111,7 @@ try {
     await dropSealWrite();
     await changeTo(PK, PKN);
     await statusHas(KR, notKept, 'a new seal the browser did not keep');
+    assert.equal(await KR.text('#status'), 'Your node has the new passphrase, but this device could not store its keys under it, so it still unlocks with its current passphrase. Open Change passphrase again and type the same passphrases to finish.');
     assert.deepEqual(await sealOf(KR), sk0, 'the stored seal unchanged');
     await KR.click('#btn-cp-back'); await unlocked(KR, 'back at the drive after a seal not kept');
     await KR.click('#btn-lock'); await tapScreen(KR, 'Lock after a seal not kept: the tap screen');
@@ -2388,6 +2389,21 @@ try {
     await L.waitFor('document.getElementById("btn-start-local")', 'local: removed');
     await credGone(L, aL, goneL, 'Remove this device told the passkey manager the passkey is unused');
     console.log('browser test: passkey lost_passkey_kit_recovery_node_and_local ok (node: the Kit screen filled in from the lock screen, files there, new keys, the old entry listed; browser-only: the keyring kept in this browser opens with the Kit, a wrong passphrase refused, files there after a reload; the Kit turns Open with a tap off, and the Kit and Remove this device tell the passkey manager the old passkeys are unused)');
+
+    // ---- passphrase_change_device_removed: this device removed in another tab during the change (its keys deleted there,
+    // as Remove this device deletes them): the start screen says the node already has the new passphrase ----
+    const X = await pkDevice('PKX', KR.ctx);
+    await X.open(lh + '/');
+    await X.waitFor('document.getElementById("btn-unlock") || document.getElementById("btn-passkey-tap") || document.getElementById("file-input")', 'the other tab loaded');
+    await onRace(X, `for (const k of Object.keys(localStorage)) if (k.startsWith('evd.')) localStorage.removeItem(k);`);
+    await holdAfterRead(KR);
+    await changeIn(KR, PK, PKN);
+    await KR.waitFor('document.getElementById("btn-start-local")', 'the start screen after the removal');
+    await statusHas(KR, 'Your node has the new passphrase', 'the start screen says what the node has');
+    assert.equal(await KR.text('#status'), 'This device was removed in another tab during the passphrase change. Your node has the new passphrase: use it with your Emergency Kit from now on.');
+    await release(KR);
+    await X.close();
+    console.log('browser test: passkey passphrase_change_device_removed ok (removed in another tab during the change: the start screen says the node has the new passphrase)');
 
     // ---- shared_origin_hides_passkeys: a static copy as on www.evolvetech.dev, and one on 127.0.0.1 listing no host ----
     const wwwK = await staticCopy('["drive.evolvetech.dev"]');
