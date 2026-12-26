@@ -1352,6 +1352,38 @@ try {
     await K.click('#btn-sync'); await statusHas(K, 'Synced.', 'syncs after a passkey unlock (the same device keys)');
     console.log('browser test: passkey unlock_needs_both ok (the passphrase alone refused by the engine; no passkey, or another key from it, stays locked; the right passkey with a wrong passphrase stays locked and the retry needs no second tap; both open it and it syncs)');
 
+    // ---- v1_state_beside_v3_seal: a device state from an earlier version, with its plain Secret Key, beside the seal ----
+    // (an older version can write one there). The passphrase must not open the device past the passkey through it, nothing
+    // may be sealed over the passkey, and it goes only after a tap unlock shows the seal holds the same Secret Key.
+    const plantV1 = (make) => engineSays(K, `const e = ${make}; localStorage.setItem('evd.sealedState', e.sealState(${JSON.stringify(PK)})); localStorage.setItem('evd.secretKey', e.secretKey()); e.free(); return 'planted';`);
+    const oldState = () => K.eval('[!!localStorage.getItem("evd.sealedState"), !!localStorage.getItem("evd.secretKey")]');
+    assert.equal(await plantV1(`m.Engine.unlockWithTap(sealed, ${JSON.stringify(PK)}, await (async () => { const r = await pk.tap(pk.slots(sealed), location.hostname); return m.Tap.open(sealed, r.id, r.prf); })())`), 'planted');
+    const sV = await sealOf(K);
+    await K.click('#btn-lock'); await locked(K, 'v1 beside v3: Lock');
+    await K.eval('window.__getFails = true; true');
+    await quiet(K);
+    await K.fill('#pass', PK); await K.click('#btn-unlock');
+    await statusHas(K, 'No passkey answered', 'v1 beside v3: the passphrase alone');
+    assert.ok(await K.eval('!!document.getElementById("btn-unlock")'), 'v1 beside v3: still locked without the passkey');
+    assert.deepEqual(await sealOf(K), sV, 'v1 beside v3: nothing sealed over the passkey');
+    assert.deepEqual(await oldState(), [true, true], 'v1 beside v3: the old state stays until a tap unlock');
+    await K.eval('window.__getFails = false; true');
+    await quiet(K);
+    await K.click('#btn-unlock');
+    await unlocked(K, 'v1 beside v3: the passphrase and a tap open it');
+    assert.deepEqual(await sealOf(K), sV, 'v1 beside v3: the seal unchanged, the passkey kept');
+    assert.deepEqual(await oldState(), [false, false], 'v1 beside v3: the old state and its plain key go after the tap unlock (same Secret Key)');
+    // one holding another Secret Key is not this device's: it stays, and still opens nothing past the passkey
+    assert.equal(await plantV1(`m.Engine.createAccount('another account passphrase')`), 'planted');
+    await K.click('#btn-lock'); await locked(K, 'v1 of another account beside v3: Lock');
+    await quiet(K);
+    await K.fill('#pass', PK); await K.click('#btn-unlock');
+    await unlocked(K, 'v1 of another account beside v3: the passphrase and a tap');
+    assert.deepEqual(await sealOf(K), sV, 'another account\'s v1: the seal unchanged');
+    assert.deepEqual(await oldState(), [true, true], 'another account\'s v1: kept');
+    await K.eval('localStorage.removeItem("evd.sealedState"); localStorage.removeItem("evd.secretKey"); true');
+    console.log('browser test: passkey v1_state_beside_v3_seal ok (the passphrase with no passkey stays locked and seals nothing over the v3 seal; a tap unlock keeps the seal and removes the old state and its plain key when they hold the same Secret Key, keeps them otherwise)');
+
     // ---- tap_reopen_after_restart: Never forget (localhost is dedicated) with "Open with a tap" ----
     await devicesOf(K);
     await K.click('#labs-remember');

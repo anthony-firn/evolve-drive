@@ -162,7 +162,7 @@ const forgetDevice = async () => {
 // plain text beside it (evd.secretKey). While both are here they come first, even if a v2 seal exists too (an older
 // version may have written them after it, or a move to v2 was cut short): the unlock opens v1 and moves it to v2 (see
 // moveToV2). If the passphrase does not open v1, the v2 seal is tried. The plain key is deleted only once a stored,
-// checked v2 seal holds that same Secret Key.
+// checked v2 seal holds that same Secret Key. Never for a seal with a passkey (see the unlock screen and dropOldState).
 function openDevice(pass) {
   const sealed = localStorage.getItem(LS.device), v1 = localStorage.getItem(LS.state), sk = localStorage.getItem(LS.secret);
   if (v1 && sk) {
@@ -186,7 +186,7 @@ function openDevice(pass) {
 function moveToV2(e, pass) {
   let wrote = null;
   try {
-    const s = e.sealDevice(pass);
+    const s = e.sealDevice(pass, localStorage.getItem(LS.device)); // the core refuses to seal v2 over a seal with a passkey
     const back = Engine.unlockV2(s, pass);
     const same = back.accountId() === e.accountId() && back.devicePub() === e.devicePub() && back.recoveryToken() === e.recoveryToken();
     back.free();
@@ -203,6 +203,13 @@ function moveToV2(e, pass) {
 // The plain Secret Key goes once the open engine `e` (from the stored v2 seal) holds the same one: same recovery token.
 function dropPlainKeyIfHeld(e, sk) {
   try { if (sk && recoveryTokenFor(sk) === e.recoveryToken()) localStorage.removeItem(LS.secret); } catch { /* not a key: left alone */ }
+}
+// A device state from an earlier version beside a seal with a passkey (an older version can write one there) opens with
+// the passphrase and its plain Secret Key alone. It is never opened or moved there, and goes, with that key, once a tap
+// unlock shows the seal holds the same Secret Key. One holding another Secret Key is not this device's: it stays.
+function dropOldState(e) {
+  const sk = localStorage.getItem(LS.secret);
+  try { if (sk && recoveryTokenFor(sk) === e.recoveryToken()) { localStorage.removeItem(LS.state); localStorage.removeItem(LS.secret); } } catch { /* not a key: left alone */ }
 }
 
 // ---- node address ----
@@ -642,13 +649,12 @@ function unlockScreen(held = null) {
     auth.labsOn() ? note : '',
     h('div', {}, h('button', { id: 'btn-unlock', onclick: () => guarded(async () => {
       const pass = document.getElementById('pass').value, sealed = localStorage.getItem(LS.device);
-      const v3 = passkey.slots(sealed).length > 0;
-      // a device state from an earlier version, with its plain Secret Key, comes first (openDevice); else a passkey's tap
-      if (!v3 || (localStorage.getItem(LS.state) && localStorage.getItem(LS.secret))) {
+      if (!passkey.needsPasskey(sealed)) {
         say('Unlocking...');
-        try { engine = openDevice(pass); } catch (err) { if (!v3) throw err; }
-      }
-      if (!engine) {
+        engine = openDevice(pass);
+      } else {
+        // only the seal opens a device with a passkey, with a tap: a device state from an earlier version beside it is
+        // never opened or moved here (that would seal v2 over the passkey); it goes after the tap (dropOldState)
         if (!heldTap) {
           say('Tap your passkey...');
           const t = await tapFor(sealed);
@@ -658,6 +664,7 @@ function unlockScreen(held = null) {
         say('Unlocking...');
         engine = Engine.unlockWithTap(sealed, pass, heldTap); // a wrong passphrase keeps the tap for the next try
         dropTap();
+        dropOldState(engine);
       }
       say('');
       await opened(true);
@@ -704,6 +711,7 @@ async function tapOpen() {
   if (!engine) { unlockScreen(tap); say('Type your passphrase to open Drive.'); return; } // the tap is kept for it
   tap.free();
   if (auth.lockedSince(t0)) { dropKeys(); unlockScreen(); return; } // a lock that landed meanwhile wins
+  dropOldState(engine);
   say('');
   await opened(false, t0, true); // the tap counts as use
 }

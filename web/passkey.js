@@ -34,6 +34,11 @@ const b64u = (u8) => btoa(String.fromCharCode(...u8)).replace(/\+/g, '-').replac
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 
+/** Whether the stored seal needs a passkey (v3), whatever its slots look like. */
+export function needsPasskey(sealJson) {
+  try { const s = JSON.parse(sealJson); return !!s && s.v === 3; } catch { return false; }
+}
+
 /** The passkeys of the stored seal (v3), `{ id, rp_id, salt, added }` with hex id and salt, or [] (v2: none). */
 export function slots(sealJson) {
   try {

@@ -205,6 +205,12 @@ up by an earlier version holds the v1 state (`evd.sealedState`) with the Secret 
 Change passphrase writes v2 and deletes a plain key only if the new seal holds that same Secret Key. A device that is
 never unlocked again keeps its plain copy, since the passphrase is needed to seal it.
 
+With a passkey (a `v: 3` seal, see Passkeys) none of this runs: the unlock takes the passkey and never opens or moves v1,
+since moving it would seal v2 over the passkey (and the core refuses to: a drive opened from v1 cannot open the v3 seal it
+would replace). v1 and its plain key go once a tap unlock shows the seal holds the same Secret Key (same recovery token);
+v1 holding another Secret Key stays. An older version can write v1 there; until then that copy opens with the passphrase
+alone, which the page cannot prevent (see Passkeys, Limits).
+
 **Rolling back below this version is one-way.** The v1 state stays, but once the plain Secret Key is gone it no longer
 opens: a version from before this one shows the lock screen and cannot unlock until it is updated again (or the device
 signs in again with the Emergency Kit or another device). Moving Drive's storage to another address (the
@@ -369,7 +375,10 @@ v2 again, and the registration kept for "Move to a node" names the new device ke
 signs).
 
 *Limits.* A script on Drive's own address can ask for the tap while the person is there; the passkey proves a tap, not
-which page asked, hence the rule on where. The PRF output reaches the page's memory as bytes the page zeroes; it is
+which page asked, hence the rule on where. Nothing anchors the seal: whoever can write this browser's storage, or puts
+back an old copy of it, can replace the v3 seal with an older v2 seal (from before the first passkey) or add a v1 state
+with its plain Secret Key, and the device then opens with the passphrase alone. Drive cannot detect that rollback: no
+counter or record outside the browser says which seal is current. The PRF output reaches the page's memory as bytes the page zeroes; it is
 never stored or logged. Platform authenticators synced to other devices (iCloud Keychain, Google Password Manager) carry
 the passkey with the account they sync with: the factor is then that account plus the device.
 
