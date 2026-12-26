@@ -224,7 +224,8 @@ function dropPlainKeyIfHeld(e, sk) {
 }
 // A device state from an earlier version beside a seal with a passkey (an older version can write one there) opens with
 // the passphrase and its plain Secret Key alone. It is never opened or moved there, and goes, with that key, once a tap
-// unlock shows the seal holds the same Secret Key. One holding another Secret Key is not this device's: it stays.
+// unlock shows the seal holds the same Secret Key, or once a passphrase change is stored on this device (it would still
+// open with the old passphrase). One holding another Secret Key is not this device's: it stays.
 function dropOldState(e) {
   const sk = localStorage.getItem(LS.secret);
   try { if (sk && recoveryTokenFor(sk) === e.recoveryToken()) { localStorage.removeItem(LS.state); localStorage.removeItem(LS.secret); } } catch { /* not a key: left alone */ }
@@ -1626,7 +1627,7 @@ async function changePassphrase() {
   const already = await replaceKeyring(oldPass, newPass);
   try {
     await resealUnder(newPass);
-    dropPlainKeyIfHeld(engine, localStorage.getItem(LS.secret));
+    dropOldState(engine); // stored and read back: a v1 state from before would still open with the old passphrase
   } catch (e) {
     // another tab changed this device's keys: still changing them after the tries, or under a new device key (a first
     // passkey, the last one removed, another passphrase change), which this tab's keys no longer open until a reload

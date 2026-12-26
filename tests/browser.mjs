@@ -789,12 +789,18 @@ try {
     await statusHas(R, 'Passphrase changed.', 'Change passphrase stores the first seal');
     const firstSeal = JSON.parse(await R.eval('localStorage.getItem("evd.device")'));
     assert.deepEqual([firstSeal.v, firstSeal.account, await R.eval('localStorage.getItem("evd.secretKey")')], [2, seal.account, null], 'a v2 seal of this account, the plain key gone');
+    assert.equal(await R.eval('localStorage.getItem("evd.sealedState")'), null, 'no v1 state left');
+    assert.deepEqual(await R.eval(`(async () => {
+      const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href), v1 = localStorage.getItem('evd.sealedState'), out = [];
+      try { m.Engine.unlockV2(localStorage.getItem('evd.device'), ${JSON.stringify(PR)}).free(); out.push('the seal'); } catch { /* refused */ }
+      if (v1) try { m.Engine.unlock(v1, ${JSON.stringify(PR)}, ${JSON.stringify(rSecret)}).free(); out.push('the v1 state with the Secret Key'); } catch { /* refused */ }
+      return out; })()`), [], 'the old passphrase opens nothing on this device');
     await R.reload();
     await unlock(R, PR2, 'the new passphrase opens the stored seal');
     await changeR(PR2, PR);
     await statusHas(R, 'Passphrase changed.', 'changed back');
     await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
-    console.log('browser test: remember first_seal_by_passphrase_change ok (no seal beside a v1 state: Change passphrase stores a v2 seal of this account, the plain key goes, the new passphrase opens it)');
+    console.log('browser test: remember first_seal_by_passphrase_change ok (no seal beside a v1 state: Change passphrase stores a v2 seal of this account, the v1 state and the plain key go, the old passphrase opens nothing, the new one opens it)');
 
     // ---- stale_tab_not_over_kit_seal: a tab whose keys are out of date does not seal them over the new device keys
     // another tab's Emergency Kit sign-in stored (both v2, no passkey: only the core's check of its own seal stops it) ----
