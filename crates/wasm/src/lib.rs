@@ -215,17 +215,18 @@ impl Engine {
     }
     /// Device seal v2 for `localStorage` `evd.device`: this device's keys and the Secret Key, under `passphrase`
     /// (Argon2id, 64 MiB, 3 passes). Also keeps its device key D for `deviceKey`, at once. `current`, the seal stored
-    /// now, is given when a v1 device moves to v2: the core refuses to seal v2 over a seal with a passkey. A passphrase
-    /// change uses `resealDevice`.
+    /// now, is given when a v1 device moves to v2: the core refuses to seal v2 over a seal with a passkey (a drive opened
+    /// from v1 does not hold its keys), and seals over a v2 seal (the v1 state comes first). A passphrase change uses
+    /// `resealDevice`, which seals over no seal it does not hold.
     #[wasm_bindgen(js_name = sealDevice)]
     pub fn seal_device(&mut self, passphrase: &str, current: Option<String>) -> Result<String, JsError> {
         let seal = match stored(current) {
-            Some(c) => {
+            Some(c) if c.v == 3 => {
                 let s = js(self.d.reseal_device(Some(&c), passphrase, KdfParams::DEFAULT))?;
                 js(self.d.adopt_seal(&s))?; // kept at once, as seal_device does
                 s
             }
-            None => js(self.d.seal_device(passphrase, KdfParams::DEFAULT))?,
+            _ => js(self.d.seal_device(passphrase, KdfParams::DEFAULT))?,
         };
         Ok(json(&seal))
     }

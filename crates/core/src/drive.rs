@@ -459,19 +459,21 @@ impl Drive {
     }
 
     /// Seals this device again under a new passphrase (a passphrase change), with a new salt. `current` is the seal stored
-    /// now (none if there is none, or it is unreadable). With a passkey it must open with this drive's D (so no passkey
-    /// another tab removed comes back, and none it added is lost); its slots and B stay, so no tap is needed. Without one
-    /// (and with `current` v2 or none) the seal is v2, as from `seal_device`. Returns the seal to store; this drive takes
+    /// now (none if there is none, or it is unreadable). It must open with this drive's D and hold its keys, v2 as v3: so
+    /// no passkey another tab removed comes back, none it added is lost, and a tab whose keys are out of date does not
+    /// seal them over newer ones (another tab's Emergency Kit sign-in gives this device new keys, still v2). A passkey's
+    /// slots and B stay, so no tap is needed; without one the seal is v2, as from `seal_device`. With no seal (a device
+    /// whose move from v1 did not finish) a drive without a passkey seals v2. Returns the seal to store; this drive takes
     /// on its keys only at `adopt_seal`, so a seal the page could not store leaves it on the stored seal's D and P (a
     /// change can be made again over it, and a tap record written meanwhile still opens it).
     pub fn reseal_device(&mut self, current: Option<&DeviceSeal>, passphrase: &str, kdf: KdfParams) -> Result<DeviceSeal> {
         let slots = match current {
-            Some(c) if c.v == 3 || self.slot_share.is_some() => {
+            Some(c) => {
                 self.check_own(c)?;
                 c.slots.clone()
             }
             None if self.slot_share.is_some() => return err("this device has a passkey: seal it again with its current seal"),
-            _ => vec![],
+            None => vec![],
         };
         kdf.check()?;
         let salt: [u8; 16] = random();
@@ -1804,6 +1806,27 @@ mod tests {
         assert!(e2c.v == 2 && Drive::resume(&e2b, e.device_key().unwrap().clone()).is_ok(), "not yet");
         e.adopt_seal(&e2c).unwrap();
         assert!(Drive::resume(&e2c, e.device_key().unwrap().clone()).is_ok());
+    }
+
+    #[test]
+    fn passphrase_change_only_over_own_seal() {
+        // A drive without a passkey whose keys are out of date (another tab signed in with the Emergency Kit: the same
+        // keyring, new device keys, sealed v2) must not seal its old keys over the newer seal; nor over another drive's.
+        let (mut d, s2) = v2_device();
+        let mut kit = Drive::from_parts(d.keyring.clone(), DeviceKeys::generate(), SecretKey(d.secret_key.0));
+        let k2 = kit.seal_device(PASS, KdfParams::FAST).unwrap();
+        assert!(msg(d.reseal_device(Some(&k2), "another pass phrase", KdfParams::FAST)).contains("changed in another tab"));
+        let (_, other) = v2_device();
+        assert!(msg(d.reseal_device(Some(&other), "another pass phrase", KdfParams::FAST)).contains("changed in another tab"));
+        // its own seal, and the Kit drive over its own, still change
+        let s2b = d.reseal_device(Some(&s2), "another pass phrase", KdfParams::FAST).unwrap();
+        d.adopt_seal(&s2b).unwrap();
+        let k2b = kit.reseal_device(Some(&k2), "another pass phrase", KdfParams::FAST).unwrap();
+        kit.adopt_seal(&k2b).unwrap();
+        // a drive opened from v1 holds no D: it changes nothing over a v2 seal (it seals v2 with no seal stored)
+        let mut old = Drive::unlock(&d.seal_state(PASS, KdfParams::FAST).unwrap(), PASS, &d.secret_key_display()).unwrap();
+        assert!(msg(old.reseal_device(Some(&s2b), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"));
+        assert_eq!(old.reseal_device(None, "third pass phrase", KdfParams::FAST).unwrap().v, 2);
     }
 
     #[test]

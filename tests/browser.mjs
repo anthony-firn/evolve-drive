@@ -796,6 +796,37 @@ try {
     await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
     console.log('browser test: remember first_seal_by_passphrase_change ok (no seal beside a v1 state: Change passphrase stores a v2 seal of this account, the plain key goes, the new passphrase opens it)');
 
+    // ---- stale_tab_not_over_kit_seal: a tab whose keys are out of date does not seal them over the new device keys
+    // another tab's Emergency Kit sign-in stored (both v2, no passkey: only the core's check of its own seal stops it) ----
+    await R.eval('localStorage.setItem("evd.labs.changePassphrase", "on"); true');
+    const ownSeal = await R.eval('localStorage.getItem("evd.device")');
+    const R6 = await newDevice('R6', R.ctx);
+    await R6.view(1000, 760);
+    await R6.open(baseR + '/');
+    await locked(R6, 'the other tab: lock screen');
+    // in the other tab, the seal an Emergency Kit sign-in stores: this account's keyring read with the Kit, new device keys
+    const kitSeal = await R6.eval(`(async () => {
+      const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href);
+      const acc = JSON.parse(localStorage.getItem('evd.device')).account;
+      const r = await fetch('/v1/accounts/' + acc + '/keyring', { headers: { 'x-evd-recovery': m.recoveryTokenFor(${JSON.stringify(rSecret)}) }, cache: 'no-store' });
+      if (!r.ok) return 'keyring ' + r.status;
+      const e = m.Engine.recover(acc, await r.text(), ${JSON.stringify(PR)}, ${JSON.stringify(rSecret)});
+      const s = e.sealDevice(${JSON.stringify(PR)}); e.free(); localStorage.setItem('evd.device', s); return s; })()`);
+    assert.ok(kitSeal.startsWith('{'), `the other tab stored new keys (${kitSeal.slice(0, 20)})`);
+    await changeR(PR, PR2);
+    await statusHas(R, 'Your node has the new passphrase', 'the out-of-date tab changes the node, then stops');
+    assert.equal(await R.text('#status'), 'Your node has the new passphrase, but this device\'s keys were changed in another tab at the same time, so this device still unlocks with its current passphrase. Reload this page, then open Change passphrase again and type the same passphrases to finish.');
+    assert.equal(await R.eval('localStorage.getItem("evd.device")'), kitSeal, 'the other tab\'s new keys are kept');
+    // as if that sign-in never happened: this tab's own seal back, then the same passphrases finish the change
+    await R6.eval(`localStorage.setItem('evd.device', ${JSON.stringify(ownSeal)}); true`);
+    await R6.close();
+    await changeR(PR, PR2);
+    await statusHas(R, 'This device now unlocks with it too.', 'the same passphrases finish it over this tab\'s own seal');
+    await changeR(PR2, PR);
+    await statusHas(R, 'Passphrase changed.', 'changed back (stale tab)');
+    await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
+    console.log('browser test: remember stale_tab_not_over_kit_seal ok (a tab without a passkey whose keys are out of date changes the node, then says another tab changed this device\'s keys and seals nothing over the new keys)');
+
     // ---- the move to v2 never loses the only working key: a browser-only drive, switch off ----
     const M = await newDevice('M');
     await M.view(1000, 760);
