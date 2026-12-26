@@ -81,6 +81,8 @@ export function fileName(name, ext = '') {
 }
 
 export const MAX_CSV_BYTES = 20 * 1024 * 1024;
+/** The tab a CSV file is imported into is named after the file. */
+export const csvTabName = (name) => name.replace(/\.[^.]*$/, '').slice(0, 31) || 'Imported';
 /** Import CSV: `text`, from the file `name`, into a new tab of spreadsheet `id` named after the file. Returns the tab
  *  id. Also used to open a .csv file of the drive list as a spreadsheet (app.js). */
 export function importCsvText(engine, id, name, text) {
@@ -88,7 +90,7 @@ export function importCsvText(engine, id, name, text) {
   let cells = 1;
   for (let i = 0; i < text.length; i++) { const ch = text.charCodeAt(i); if (ch === 44 || ch === 10) cells++; }
   if (cells > MAX_CSV_CELLS) throw new Error(`That CSV has about ${cells.toLocaleString()} cells; the limit is ${MAX_CSV_CELLS.toLocaleString()}.`);
-  return engine.sheetImportCsv(id, name.replace(/\.[^.]*$/, '').slice(0, 31) || 'Imported', text);
+  return engine.sheetImportCsv(id, csvTabName(name), text);
 }
 
 export function colName(i) {

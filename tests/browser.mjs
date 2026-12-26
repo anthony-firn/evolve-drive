@@ -370,6 +370,25 @@ try {
     await dblclick(await at(`${rowOf('budget.csv')}.querySelector('.sz')`));
     await openedBudget('double-click on the row', 4);
     assert.equal(await U.eval(`${rowOf('budget.csv')}.querySelector('.sz').textContent`), csvSize, 'the file itself stays as it was');
+    // the spreadsheet goes beside the file, also when another folder is opened while the file is still being read
+    await U.eval(`(() => { const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { if (/\\/blobs\\//.test(String(url))) await new Promise((r) => setTimeout(r, 1500)); return real(url, opts); };
+      return true; })()`);
+    await U.eval(`${rowOf('budget.csv')}.querySelector('.name').click()`);
+    await U.eval(`[...document.querySelectorAll('#list .name')].find((e) => e.textContent === 'Fourth from the other tab').click()`);
+    await U.waitFor('document.querySelectorAll("#crumbs a").length === 2', 'another folder opened meanwhile');
+    await openedBudget('another folder opened meanwhile', 5);
+    await U.eval('window.fetch = window.__realFetch; true');
+    // Sheet1.csv: its tab is named after it, though the blank spreadsheet's own first tab had that name
+    const sheet1Path = join(tmp, 'Sheet1.csv');
+    writeFileSync(sheet1Path, 'Name,Count\nPlums,3\n');
+    await U.setFiles('#file-input', [sheet1Path]);
+    await U.waitFor(`!!${rowOf('Sheet1.csv')}`, 'Sheet1.csv uploaded');
+    await U.eval(`${rowOf('Sheet1.csv')}.querySelector('.name').click()`);
+    await U.waitFor('document.getElementById("vp") && document.querySelector(\'#grid .c[data-r="1"][data-c="0"]\')?.textContent === "Plums"', 'Sheet1.csv open as a spreadsheet');
+    assert.deepEqual(await U.eval('[...document.querySelectorAll("#tabs .tab:not(.tabadd)")].map((t) => t.textContent.replace(/[\\u00d7]|Delete\\?/g, ""))'), ['Sheet1'], 'the tab is named Sheet1, not Sheet1 (2)');
+    await U.click('#btn-back');
+    await U.waitFor(`document.getElementById("file-input") && !!${rowOf('Sheet1.csv')}`, 'back at the drive (Sheet1.csv)');
     console.log('browser test: ux open a .csv file ok (Open as spreadsheet first in its menu, not for other files; Enter on its name and a double-click open it; one new spreadsheet with the rows each time, the file kept)');
 
     // ---- Enter in a field presses the screen's main button, on every screen with fields ----

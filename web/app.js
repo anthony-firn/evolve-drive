@@ -1,7 +1,7 @@
 // Evolve Drive web app. All crypto is in the WASM core; this file draws the page and talks to the node.
 // The spreadsheet screen (Evolve Grid) is web/sheet.js.
 // Page text is only ever set with textContent: file names are user data.
-import { openSheet, fileName, importCsvText, MAX_CSV_BYTES } from './sheet.js';
+import { openSheet, fileName, importCsvText, csvTabName, MAX_CSV_BYTES } from './sheet.js';
 import { icon, openMenu, openMenuAt, onContext, isMenuKey, ask, closeMenu } from './menu.js';
 import { LocalStore } from './localstore.js';
 import { devicesScreen, signInSection, deviceName } from './devices.js';
@@ -1409,11 +1409,13 @@ function openCsv(e) {
     const text = await new Blob(await fileParts(e)).text();
     if (!here()) return;
     const name = e.name.replace(/\.csv$/i, '').trim() || 'Imported';
-    const sid = engine.newSheet(cwd || undefined, name);
+    const sid = engine.newSheet(e.parent || undefined, name); // beside the file, even if another folder opened meanwhile
     try {
       const blank = JSON.parse(engine.sheetTabs(sid))[0].id;
-      importCsvText(engine, sid, e.name, text);
+      const tab = importCsvText(engine, sid, e.name, text);
       engine.sheetDeleteTab(sid, blank); // the spreadsheet holds the file's rows only
+      // the import named the tab "Sheet1 (2)" if the file is Sheet1.csv: with the blank tab gone it takes the file's name
+      try { engine.sheetRenameTab(sid, tab, csvTabName(e.name)); } catch { /* the import's own name stays */ }
     } catch (err) { engine.remove(sid); throw err; }
     await sync();
     if (!here()) return;
