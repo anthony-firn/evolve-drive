@@ -161,6 +161,7 @@ export async function remember(key, account, e) {
   const marker = e.mode === 'close' && !tap ? hex(crypto.getRandomValues(new Uint8Array(16))) : '';
   const t = Math.max(Date.now(), lockedAt() + 1);
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad(account, e.mode, marker, t, tap) }, w, key));
+  if (lockedAt() >= t) return; // locked meanwhile (here or in another tab): the record would open nothing, so none is kept
   const rec = { v: 1, account, mode: e.mode, marker, t, iv: b64(iv), ct: b64(ct), ...(tap ? { tap } : {}) };
   if (marker) setCookie(marker);
   if (e.store === 'tab') sessionStorage.setItem(TAB, JSON.stringify(rec));

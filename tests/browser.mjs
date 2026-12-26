@@ -2449,6 +2449,12 @@ try {
     await new Promise((r) => setTimeout(r, 2500)); // past the end of the change and a few poll ticks
     assert.ok(await KR.eval('!!(document.getElementById("btn-unlock") || document.getElementById("btn-passkey-tap"))'), 'still the lock screen');
     assert.equal(await KR.text('#status'), 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.');
+    // the sign-in being kept when the lock came is not written after it (it would open nothing)
+    assert.equal(await KR.eval(`(async () => {
+      if (!(await indexedDB.databases()).some((x) => x.name === 'evd-session')) return false;
+      const db = await new Promise((ok, no) => { const r = indexedDB.open('evd-session'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+      try { if (!db.objectStoreNames.contains('kv')) return false; return await new Promise((ok) => { const g = db.transaction('kv').objectStore('kv').get('rec'); g.onsuccess = () => ok(!!g.result); g.onerror = () => ok(false); }); } finally { db.close(); }
+    })()`), false, 'no sign-in kept after the lock');
     await unholdSignIn(KR);
     await openWith(KR, PKN, 'the new passphrase opens it (locked while the sign-in was kept)');
     await changeIn(KR, PKN, PK);
