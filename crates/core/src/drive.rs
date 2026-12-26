@@ -134,6 +134,9 @@ pub const MAX_SLOTS: usize = 16;
 pub const PASSPHRASE_NEEDED: &str = "passphrase needed";
 const WRONG_PASSKEY: &str = "that passkey does not open this device";
 
+/// The error for a seal that is not this drive's own (another tab changed this device's keys; the page says so).
+pub const NOT_OWN_SEAL: &str = "this device's keys were changed in another tab: reload the page and try again";
+
 fn seal_aad(v: u32, account: &str) -> Vec<u8> {
     if v == 3 { format!("evolve-drive/v3/device-state\n{account}").into_bytes() } else { device_aad(account) }
 }
@@ -601,7 +604,7 @@ impl Drive {
     /// Whether `seal` is this device's seal as this drive knows it: it opens with this drive's D and holds these keys
     /// (and B, or none). A seal another tab changed since (a new passphrase, a first or a last passkey) does not.
     fn check_own(&self, seal: &DeviceSeal) -> Result<()> {
-        let stale = || Error("this device's keys were changed in another tab: reload the page and try again".into());
+        let stale = || Error(NOT_OWN_SEAL.into());
         seal.check_format()?;
         let key = self.device_key.as_ref().ok_or_else(stale)?;
         let ct = hex::decode(&seal.ct).map_err(|_| stale())?;
@@ -1816,11 +1819,21 @@ mod tests {
         let mut kit = Drive::from_parts(d.keyring.clone(), DeviceKeys::generate(), SecretKey(d.secret_key.0));
         let k2 = kit.seal_device(PASS, KdfParams::FAST).unwrap();
         assert!(msg(d.reseal_device(Some(&k2), "another pass phrase", KdfParams::FAST)).contains("changed in another tab"));
-        let (_, other) = v2_device();
+        let (o, other) = v2_device();
         assert!(msg(d.reseal_device(Some(&other), "another pass phrase", KdfParams::FAST)).contains("changed in another tab"));
         // its own seal, and the Kit drive over its own, still change
         let s2b = d.reseal_device(Some(&s2), "another pass phrase", KdfParams::FAST).unwrap();
         d.adopt_seal(&s2b).unwrap();
+        // a seal under this drive's own D (so it opens) that holds another keyring, or other device keys, is not its own
+        // either; the same keys sealed the same way are
+        let dk = d.device_key().unwrap().clone();
+        let under_d = |st: DeviceState| DeviceSeal { ct: hex::encode(seal(&dk.0, &seal_aad(s2b.v, &s2b.account), &serde_json::to_vec(&st).unwrap())), ..s2b.clone() };
+        let own = under_d(DeviceState { keyring: d.keyring.clone(), device: d.device.clone(), secret_key: Some(d.secret_key.clone()), b: None });
+        assert!(d.reseal_device(Some(&own), "third pass phrase", KdfParams::FAST).is_ok(), "the same keys under D");
+        let keyring = under_d(DeviceState { keyring: o.keyring.clone(), device: d.device.clone(), secret_key: Some(d.secret_key.clone()), b: None });
+        assert!(msg(d.reseal_device(Some(&keyring), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "another keyring under D");
+        let device = under_d(DeviceState { keyring: d.keyring.clone(), device: DeviceKeys::generate(), secret_key: Some(d.secret_key.clone()), b: None });
+        assert!(msg(d.reseal_device(Some(&device), "third pass phrase", KdfParams::FAST)).contains("changed in another tab"), "other device keys under D");
         let k2b = kit.reseal_device(Some(&k2), "another pass phrase", KdfParams::FAST).unwrap();
         kit.adopt_seal(&k2b).unwrap();
         // a drive opened from v1 holds no D: it changes nothing over a v2 seal (it seals v2 with no seal stored)

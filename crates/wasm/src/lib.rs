@@ -61,8 +61,8 @@ pub struct Tap {
 fn seal_of(json: &str) -> Result<DeviceSeal, JsError> {
     serde_json::from_str(json).map_err(|_| JsError::new("unreadable device keys"))
 }
-/// The seal stored now, for sealing over it: none if there is none or it is unreadable (it is sealed over as before,
-/// unless this device has a passkey: the core refuses).
+/// The seal stored now, for the move from v1 to seal over it: none if there is none or it is unreadable (it is sealed
+/// over as before, unless this device has a passkey: the core refuses).
 fn stored(current: Option<String>) -> Option<DeviceSeal> {
     opt(current).and_then(|c| serde_json::from_str(&c).ok())
 }
@@ -232,10 +232,15 @@ impl Engine {
     }
     /// A passphrase change: seals this device again under `passphrase` over `current`, the seal stored now; a device with
     /// a passkey keeps its passkeys (v3; core `reseal_device`). Returns the seal to store; `adoptSeal` once it is stored,
-    /// so a seal the browser did not keep leaves this engine on the stored one.
+    /// so a seal the browser did not keep leaves this engine on the stored one. A stored seal it cannot read is refused
+    /// as one it does not hold (another version of the app may have written it); none stored is sealed over.
     #[wasm_bindgen(js_name = resealDevice)]
     pub fn reseal_device(&mut self, passphrase: &str, current: Option<String>) -> Result<String, JsError> {
-        Ok(json(&js(self.d.reseal_device(stored(current).as_ref(), passphrase, KdfParams::DEFAULT))?))
+        let current = match opt(current) {
+            Some(c) => Some(serde_json::from_str::<DeviceSeal>(&c).map_err(|_| JsError::new(core::drive::NOT_OWN_SEAL))?),
+            None => None,
+        };
+        Ok(json(&js(self.d.reseal_device(current.as_ref(), passphrase, KdfParams::DEFAULT))?))
     }
     /// P (32 bytes), the passphrase share, once known in this session: for a tap record. Copied from its own memory
     /// straight into a JS array; the page zeroes it right after.

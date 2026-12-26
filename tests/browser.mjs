@@ -833,6 +833,25 @@ try {
     await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
     console.log('browser test: remember stale_tab_not_over_kit_seal ok (a tab without a passkey whose keys are out of date changes the node, then says another tab changed this device\'s keys and seals nothing over the new keys)');
 
+    // ---- unreadable_seal_not_sealed_over: a stored seal this version cannot read (another version may have written it) is
+    // not sealed over by a passphrase change: the node changes, then this tab says another tab changed this device's keys,
+    // and that seal stays ----
+    await R.eval('localStorage.setItem("evd.labs.changePassphrase", "on"); true');
+    const ownSeal2 = await R.eval('localStorage.getItem("evd.device")');
+    const unreadable = JSON.stringify({ v: 9, account: seal.account, note: 'a format this version does not know' });
+    await R.eval(`localStorage.setItem('evd.device', ${JSON.stringify(unreadable)}); true`);
+    await changeR(PR, PR2);
+    await statusHas(R, 'Your node has the new passphrase', 'an unreadable seal: the node changes, then it stops');
+    assert.equal(await R.text('#status'), 'Your node has the new passphrase, but this device\'s keys were changed in another tab at the same time, so this device still unlocks with its current passphrase. Reload this page, then open Change passphrase again and type the same passphrases to finish.');
+    assert.equal(await R.eval('localStorage.getItem("evd.device")'), unreadable, 'the seal it cannot read is kept');
+    await R.eval(`localStorage.setItem('evd.device', ${JSON.stringify(ownSeal2)}); true`);
+    await changeR(PR, PR2);
+    await statusHas(R, 'This device now unlocks with it too.', 'with its own seal back the same passphrases finish it');
+    await changeR(PR2, PR);
+    await statusHas(R, 'Passphrase changed.', 'changed back (unreadable seal)');
+    await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
+    console.log('browser test: remember unreadable_seal_not_sealed_over ok (a stored seal this version cannot read: the node changes, the tab says another tab changed this device\'s keys, and that seal stays)');
+
     // ---- the move to v2 never loses the only working key: a browser-only drive, switch off ----
     const M = await newDevice('M');
     await M.view(1000, 760);
