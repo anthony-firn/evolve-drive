@@ -9,7 +9,7 @@ use x25519_dalek::{PublicKey as BoxPublic, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Hex (de)serialization for fixed-size secrets. The text and bytes made on the way are wiped.
-mod hex_bytes {
+pub(crate) mod hex_bytes {
     use serde::{Deserialize, Deserializer, Serializer};
     use zeroize::Zeroizing;
     pub fn serialize<S: Serializer, const N: usize>(v: &[u8; N], s: S) -> Result<S::Ok, S::Error> {

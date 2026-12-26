@@ -14,7 +14,7 @@ pub mod pair;
 pub mod sheet;
 pub mod totp;
 
-pub use drive::{DeviceKey, DeviceSeal, Drive, Entry, KeyringUpdate, Registration};
+pub use drive::{DeviceKey, DeviceSeal, Drive, Entry, KeyringUpdate, PassShare, PasskeySlot, Registration, SlotShare};
 pub use error::{Error, Result};
 /// For the programs built on this crate (memory that holds a code or a key is wiped when dropped).
 pub use zeroize;

@@ -3,7 +3,7 @@
 
 use evolve_drive_core as core;
 use evolve_drive_core::keys::{KdfParams, Sealed};
-use evolve_drive_core::{DeviceKey, DeviceSeal};
+use evolve_drive_core::{DeviceKey, DeviceSeal, PassShare, SlotShare};
 use wasm_bindgen::prelude::*;
 
 fn js<T>(r: core::Result<T>) -> Result<T, JsError> {
@@ -50,6 +50,31 @@ pub struct Pairing {
 #[wasm_bindgen]
 pub struct Approval {
     a: core::Approval,
+}
+
+/// B, from one tap of a passkey (`Tap.open`), kept here so a mistyped passphrase needs no second tap. Wiped when freed.
+#[wasm_bindgen]
+pub struct Tap {
+    b: SlotShare,
+}
+
+fn seal_of(json: &str) -> Result<DeviceSeal, JsError> {
+    serde_json::from_str(json).map_err(|_| JsError::new("unreadable device keys"))
+}
+/// The 32-byte PRF output from the page, zeroed there and here whatever happens.
+fn prf_of(prf: &mut [u8]) -> Result<core::zeroize::Zeroizing<[u8; 32]>, JsError> {
+    let k = js(DeviceKey::take(prf))?;
+    Ok(core::zeroize::Zeroizing::new(k.0))
+}
+
+#[wasm_bindgen]
+impl Tap {
+    /// Opens the slot of `credential_id` in device seal v3 with the PRF output the authenticator gave for its salt.
+    /// `prf` (32 bytes) is zeroed first thing, in this module's memory and in the caller's array.
+    pub fn open(seal_json: &str, credential_id: &[u8], prf: &mut [u8]) -> Result<Tap, JsError> {
+        let prf = prf_of(prf)?;
+        Ok(Tap { b: js(seal_of(seal_json)?.open_slot(credential_id, &prf))? })
+    }
 }
 
 #[wasm_bindgen]
@@ -134,19 +159,31 @@ impl Engine {
         Ok(Engine { d: js(core::Drive::unlock(&sealed, passphrase, secret_key))?, registration: None, recovered: None })
     }
 
-    /// Opens device seal v2 (`localStorage` `evd.device`) with the passphrase alone.
+    /// Opens device seal v2 (`localStorage` `evd.device`) with the passphrase alone (v3 also needs a tap: `unlockWithTap`).
     #[wasm_bindgen(js_name = unlockV2)]
     pub fn unlock_v2(seal_json: &str, passphrase: &str) -> Result<Engine, JsError> {
-        let seal: DeviceSeal = serde_json::from_str(seal_json).map_err(|_| JsError::new("unreadable device keys"))?;
-        Ok(Engine { d: js(core::Drive::unlock_v2(&seal, passphrase))?, registration: None, recovered: None })
+        Ok(Engine { d: js(core::Drive::unlock_v2(&seal_of(seal_json)?, passphrase))?, registration: None, recovered: None })
     }
 
-    /// Opens device seal v2 with its device key D (a remembered sign-in) instead of the passphrase. `device_key` (32
-    /// bytes) is zeroed first thing, in this module's memory and in the caller's array.
+    /// Opens device seal v2 or v3 with its device key D (a remembered sign-in) instead of the passphrase. `device_key`
+    /// (32 bytes) is zeroed first thing, in this module's memory and in the caller's array.
     pub fn resume(seal_json: &str, device_key: &mut [u8]) -> Result<Engine, JsError> {
         let key = js(DeviceKey::take(device_key))?;
-        let seal: DeviceSeal = serde_json::from_str(seal_json).map_err(|_| JsError::new("unreadable device keys"))?;
-        Ok(Engine { d: js(core::Drive::resume(&seal, key))?, registration: None, recovered: None })
+        Ok(Engine { d: js(core::Drive::resume(&seal_of(seal_json)?, key))?, registration: None, recovered: None })
+    }
+
+    /// Opens device seal v3 (a passkey is enrolled) with the passphrase and one tap.
+    #[wasm_bindgen(js_name = unlockWithTap)]
+    pub fn unlock_with_tap(seal_json: &str, passphrase: &str, tap: &Tap) -> Result<Engine, JsError> {
+        Ok(Engine { d: js(core::Drive::unlock_with_tap(&seal_of(seal_json)?, passphrase, &tap.b))?, registration: None, recovered: None })
+    }
+
+    /// Opens device seal v3 with the passphrase share P from a tap record and one tap ("Open with a tap instead of the
+    /// passphrase"). `pass_share` (32 bytes) is zeroed first thing, here and in the caller's array.
+    #[wasm_bindgen(js_name = resumeWithTap)]
+    pub fn resume_with_tap(seal_json: &str, pass_share: &mut [u8], tap: &Tap) -> Result<Engine, JsError> {
+        let p = js(PassShare::take(pass_share))?;
+        Ok(Engine { d: js(core::Drive::resume_with_tap(&seal_of(seal_json)?, p, &tap.b))?, registration: None, recovered: None })
     }
 
     /// Sign in with the Emergency Kit: the sealed keyring comes from the node.
@@ -172,10 +209,42 @@ impl Engine {
         Ok(json(&js(self.d.seal_state(passphrase, KdfParams::DEFAULT))?))
     }
     /// Device seal v2 for `localStorage` `evd.device`: this device's keys and the Secret Key, under `passphrase`
-    /// (Argon2id, 64 MiB, 3 passes). Also keeps its device key D for `deviceKey`.
+    /// (Argon2id, 64 MiB, 3 passes). Also keeps its device key D for `deviceKey`. `current`, the seal stored now, is
+    /// given for a passphrase change: a device with a passkey keeps its passkeys (v3; core `reseal_device`).
     #[wasm_bindgen(js_name = sealDevice)]
-    pub fn seal_device(&mut self, passphrase: &str) -> Result<String, JsError> {
-        Ok(json(&js(self.d.seal_device(passphrase, KdfParams::DEFAULT))?))
+    pub fn seal_device(&mut self, passphrase: &str, current: Option<String>) -> Result<String, JsError> {
+        // an unreadable stored seal is sealed over as before, unless this device has a passkey (seal_device refuses)
+        let current = opt(current).and_then(|c| serde_json::from_str::<DeviceSeal>(&c).ok());
+        Ok(json(&js(match current {
+            Some(c) => self.d.reseal_device(&c, passphrase, KdfParams::DEFAULT),
+            None => self.d.seal_device(passphrase, KdfParams::DEFAULT),
+        })?))
+    }
+    /// P (32 bytes), the passphrase share, once known in this session: for a tap record. Copied from its own memory
+    /// straight into a JS array; the page zeroes it right after.
+    #[wasm_bindgen(js_name = passShare)]
+    pub fn pass_share(&self) -> Option<js_sys::Uint8Array> {
+        self.d.pass_share().map(|p| js_sys::Uint8Array::from(&p.0[..]))
+    }
+    /// Checks `passphrase` against this device and keeps P (a drive opened with D alone, before its last passkey goes).
+    #[wasm_bindgen(js_name = learnPassShare)]
+    pub fn learn_pass_share(&mut self, seal_json: &str, passphrase: &str) -> Result<(), JsError> {
+        js(self.d.learn_pass_share(&seal_of(seal_json)?, passphrase))
+    }
+    /// Adds a passkey to the stored seal `seal_json`: its relying party id, credential id, PRF input `salt` (32 bytes)
+    /// and the PRF output `prf` both taps agreed on (zeroed first thing). Returns the seal to store (v3).
+    #[wasm_bindgen(js_name = addPasskeySlot)]
+    pub fn add_passkey_slot(&mut self, seal_json: &str, rp_id: &str, credential_id: &[u8], salt: &[u8], prf: &mut [u8], added: f64) -> Result<String, JsError> {
+        let prf = prf_of(prf)?;
+        let salt: [u8; 32] = salt.try_into().map_err(|_| JsError::new("a passkey salt is 32 bytes"))?;
+        let added = if added.is_finite() && added >= 0.0 && added <= MAX_SAFE_INTEGER { added as u64 } else { 0 };
+        Ok(json(&js(self.d.add_passkey(&seal_of(seal_json)?, rp_id, credential_id, &salt, &prf, added))?))
+    }
+    /// Removes a passkey from the stored seal. Fails with "passphrase needed" for the last one when P is not known
+    /// (`learnPassShare` first). Returns the seal to store (v2 after the last one).
+    #[wasm_bindgen(js_name = removePasskeySlot)]
+    pub fn remove_passkey_slot(&mut self, seal_json: &str, credential_id: &[u8]) -> Result<String, JsError> {
+        Ok(json(&js(self.d.remove_passkey(&seal_of(seal_json)?, credential_id))?))
     }
     /// D (32 bytes), once this engine was opened or sealed with device seal v2, for the page to wrap under its
     /// non-extractable key. The page zeroes the array right after. Copied from the key's own memory (zeroed when the
