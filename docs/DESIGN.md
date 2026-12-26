@@ -380,8 +380,11 @@ the idle limit and Until I close the browser). The kept record then holds P inst
 idle limit and the browser closing: open tabs lock as chosen, and each new load (refresh, new tab, restart, after Lock)
 shows "Tap your passkey to open Drive." with **Open Drive** and **Use my passphrase**. The tab that locks writes the
 record again after the lock time and tells the other tabs. A disk copy or a hostile script gets P only: with this
-device's v3 seal nothing without the tap, and with any v2 copy of it nothing at all (see Keys). Log out deletes it, and
-asks for the passphrase and a tap again.
+device's v3 seal nothing without the tap, and with any v2 copy of it nothing at all (see Keys). But P checks the
+passphrase: whoever copies the browser profile (the record and W) can test passphrase guesses offline, stretching each
+guess under the seal's salt and comparing, at the cost of one Argon2id run per guess, as with a v2 seal. A v3 seal with
+no tap record does not allow this: checking a guess against it means opening the seal, which needs B too. Log out
+deletes the record, and asks for the passphrase and a tap again.
 
 *Lost passkey.* The lock screen says "Lost your passkey? Use your Emergency Kit. Your files are safe; this device gets
 new keys." and opens the Kit sign-in with the account (and node) filled in. On a node: the Kit opens the keyring, this
