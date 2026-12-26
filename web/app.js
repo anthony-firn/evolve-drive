@@ -1641,6 +1641,9 @@ async function changePassphrase() {
   try {
     await resealUnder(newPass);
     dropOldState(engine); // stored and read back: a v1 state from before would still open with the old passphrase
+    // Drive locked, or this device was removed, while the sign-in was kept again: the seal is stored all the same, and the
+    // lock or start screen stays (said once the removal is heard)
+    if (ep !== epoch) { await settled(); const gone = removed(); say(gone ? REMOVED_MID : done, gone); return; }
   } catch (e) {
     // another tab changed this device's keys: still changing them after the tries, or under a new device key (a first
     // passkey, the last one removed, another passphrase change), which this tab's keys no longer open until a reload
