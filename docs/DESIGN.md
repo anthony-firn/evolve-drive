@@ -347,10 +347,13 @@ an unlock, as the page keeps no passphrase.
 user id per passkey, algorithms -8, -7, -257, resident key discouraged, user verification required (hmac-secret gives
 other outputs without it), the device's passkeys excluded, attestation none, and the PRF input. Then always one `get()`
 with the same input (two taps at most): if `create()` gave a PRF output and the `get()` gives another, it is refused,
-and nothing is stored before both agree. The first passkey asks for the passphrase before the taps (see above), makes B
-and seals v3 under a new salt; the next ones add a slot and ask for no passphrase. A stale tab cannot overwrite a newer
-seal: the stored seal must open with the keys in memory, and the page stores only if it is still the one it read. A v1
-device (plain Secret Key beside it) moves to v2 first (unlock once).
+and nothing is stored before both agree. Each get() must carry the UV flag (bit 2 of the flags byte of
+`authenticatorData`): the authenticator verified the person, not only that the page asked. The first passkey asks for the
+passphrase before the taps (see above), makes B and seals v3 under a new salt; the next ones add a slot and ask for no
+passphrase. The message then says what opens the device: with nothing kept, the passphrase and the passkey; with a
+sign-in kept without "Open with a tap", that sign-in until Drive locks; with "Open with a tap", one tap. A stale tab
+cannot overwrite a newer seal: the stored seal must open with the keys in memory, and the page stores only if it is
+still the one it read. A v1 device (plain Secret Key beside it) moves to v2 first (unlock once).
 
 *Unlocking.* The lock screen says "This device also needs one of its passkeys: your browser asks for it after Unlock."
 The passkey is asked first (allowCredentials: the device's slots), then the passphrase is stretched; a wrong passphrase
@@ -360,7 +363,8 @@ answered" and "That passkey does not open this device" leave it locked.
 
 *Removing one.* Removes its slot and rewrites the seal with the same B and sealed state (rotating B adds nothing: an old
 copy was already open to that passkey and the passphrase), then tells the passkey manager where the browser can
-(`signalUnknownCredential`), else asks the person to delete it there. The last one: "This device will open with the
+(`signalUnknownCredential`), else asks the person to delete it there. Remove this device and the Emergency Kit sign-in
+tell it the same for the passkeys of the seal they remove or replace. The last one: "This device will open with the
 passphrase alone. Remove this passkey?", then the passphrase (always), then a v2 seal from the passphrase under a new
 salt. With "Open with a tap" on, the setting goes off with it and the kept record becomes one of the new D (or none).
 
@@ -378,7 +382,8 @@ new keys." and opens the Kit sign-in with the account (and node) filled in. On a
 device registers new keys and seals v2; the old entry stays in the device list to revoke. A browser-only drive: the
 keyring kept in this browser, sealed under the Kit, opens with the Secret Key and the Kit passphrase, the device seals
 v2 again, and the registration kept for "Move to a node" names the new device keys (the node takes only the device that
-signs).
+signs): the seal is stored first, and put back if the registration cannot be written. Either way "Open with a tap" is
+turned off (new keys have no passkey; it would come back by itself with a later one).
 
 *Limits.* A script on Drive's own address can ask for the tap while the person is there; the passkey proves a tap, not
 which page asked, hence the rule on where. Nothing anchors the seal: whoever can write this browser's storage, or puts

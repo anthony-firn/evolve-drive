@@ -146,20 +146,27 @@ async function doSync() {
 }
 
 // ---- storage ----
-// The Secret Key is never stored in the clear: it is inside the device seal, which the passphrase opens.
-function saveDevice(passphrase) {
+// The Secret Key is never stored in the clear: it is inside the device seal, which the passphrase opens. `sealed`: a seal of
+// `engine` already made (and stored) for `passphrase`.
+function saveDevice(passphrase, sealed = engine.sealDevice(passphrase)) {
   localStorage.setItem(LS.node, node);
   localStorage.setItem(LS.mode, mode);
-  localStorage.setItem(LS.device, engine.sealDevice(passphrase));
+  localStorage.setItem(LS.device, sealed);
   localStorage.removeItem(LS.secret);
   localStorage.removeItem(LS.state);
+  tapOff(); // new keys, no passkey
 }
+// "Open with a tap" goes with the last passkey (and with new keys): it would come back by itself with a later one.
+function tapOff() { const s = auth.settings(); if (s.tap) auth.saveSettings({ ...s, tap: false }); }
+// Passkeys that a removed or replaced seal named open nothing now: the passkey manager is told where the browser can.
+const forgetPasskeys = (old) => { for (const s of old) if (s.rp_id === location.hostname) passkey.forget(s.rp_id, s.id); };
 // Only this app's own keys: the page may share an origin with other tools. Also ends a remembered sign-in, and the other
 // tabs end their session (they hold the keys being removed): with the switch on, a full lock (tabs that are frozen or kept
 // for Back check its time when shown again); with it off, the "removed" message only.
 const forgetDevice = async () => {
-  const on = auth.labsOn();
+  const on = auth.labsOn(), old = passkey.slots(localStorage.getItem(LS.device));
   for (const k of Object.values(LS)) localStorage.removeItem(k);
+  forgetPasskeys(old);
   auth.stopIdle();
   const locked = on ? auth.lockAll().catch(() => {}) : null;
   auth.tell('removed');
@@ -765,7 +772,9 @@ function recoverScreen({ lost = false } = {}) {
       const d = JSON.parse(engine.recoveredDeviceJson());
       await kitCall('POST', `/v1/accounts/${acc}/devices`, d);
       kitHeld = null;
+      const old = passkey.slots(localStorage.getItem(LS.device)); // a seal with passkeys this replaces
       saveDevice(pass);
+      forgetPasskeys(old);
       say('');
       await driveScreen();
       if (lost) say('Signed in with your Emergency Kit. This device has new keys: under Devices, revoke its old entry.');
@@ -790,13 +799,25 @@ function localKitScreen() {
       const reg = await store.registration();
       if (!reg || !reg.sealed_keyring) throw new Error('This browser holds no keyring for this drive, so the Emergency Kit cannot open it here.');
       const e = Engine.recover(acc, JSON.stringify(reg.sealed_keyring), pass, secret);
-      try { // the new device keys go in the registration "Move to a node" sends, which must name the device that signs
+      // The new seal is stored first, then the registration "Move to a node" sends (it must name the device that signs).
+      // If that write fails the seal from before is put back: this browser never holds keys its registration does not
+      // name, nor names keys it does not hold, and the Kit can be used again.
+      const before = localStorage.getItem(LS.device), old = passkey.slots(before);
+      let s = null;
+      try {
+        s = e.sealDevice(pass);
+        localStorage.setItem(LS.device, s);
+        if (localStorage.getItem(LS.device) !== s) throw new Error('The browser did not keep the new keys.');
         const dev = JSON.parse(e.recoveredDeviceJson());
         await store.put('meta', 'registration', { ...reg, device_pub: dev.device_pub, cert: dev.cert });
-      } catch (err) { e.free(); throw err; }
+      } catch (err) {
+        if (s && before && localStorage.getItem(LS.device) === s) localStorage.setItem(LS.device, before);
+        e.free(); throw err;
+      }
       engine = e;
       local = store;
-      saveDevice(pass);
+      saveDevice(pass, s);
+      forgetPasskeys(old);
       say('');
       await opened(true);
       say('Signed in with your Emergency Kit. This device has new keys.');
@@ -815,7 +836,8 @@ async function storeSeal(next, from) {
 async function addPasskey() {
   if (localStorage.getItem(LS.secret)) throw new Error('This device\'s keys are still being moved to the new format. Lock Drive and unlock it once, then add a passkey.');
   const host = location.hostname;
-  if (!hasPasskey()) {
+  const first = !hasPasskey();
+  if (first) {
     // the first passkey seals this device's keys under a new salt, so the passphrase is stretched again (core prepare_reseal)
     const pass = await passkey.askPassphrase(h, 'Adding a passkey locks this device\'s keys again, so Drive needs your passphrase once.');
     if (pass == null) return 'Nothing was changed.';
@@ -827,10 +849,12 @@ async function addPasskey() {
   const from = localStorage.getItem(LS.device); // read again after the taps
   let next;
   try { next = engine.addPasskeySlot(from, host, r.id, r.salt, r.prf, Date.now()); } finally { r.prf.fill(0); }
+  if (first) tapOff(); // a choice left from before (an older seal put back) does not come back by itself
   await storeSeal(next, from);
   // the device state of an earlier version would open without the passkey once its Secret Key is typed: it goes now
   localStorage.removeItem(LS.state);
-  return passkey.added(mode === 'local');
+  const e = auth.labsOn() ? await rememberMode() : null;
+  return passkey.added(mode === 'local', !e || e.unknown || !e.store ? '' : e.tap ? 'tap' : 'kept');
 }
 async function removePasskey(id) {
   const from = localStorage.getItem(LS.device);
@@ -845,9 +869,8 @@ async function removePasskey(id) {
     engine.prepareReseal(from, pass);
   }
   const next = engine.removePasskeySlot(from, idBytes);
-  // with no passkey left, "Open with a tap" goes too (it would come back silently with a passkey added later)
-  if (last && auth.settings().tap) auth.saveSettings({ ...auth.settings(), tap: false });
   await storeSeal(next, from);
+  if (last) tapOff(); // after the seal is stored: a seal that could not be stored leaves the setting as it was
   const told = await passkey.forget(list.find((s) => s.id === id).rp_id, id);
   return `Passkey removed. ${last ? 'This device opens with your passphrase alone.' : 'It no longer opens Drive on this device.'}${told ? '' : ' If your passkey manager still lists it, you can delete it there.'}`;
 }

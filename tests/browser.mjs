@@ -1177,9 +1177,16 @@ try {
         window.__wa.get++;
         if (window.__getFails) return Promise.reject(new DOMException('no passkey', 'NotAllowedError'));
         const r = window.__replay; // what the same passkey answers in another tab (see the second tab below)
-        if (r) return Promise.resolve({ rawId: un(r.id), getClientExtensionResults: () => ({ prf: { results: { first: un(r.prf) } } }) });
+        const flags = new Uint8Array(37); flags[32] = 0x05; // user present and verified
+        if (r) return Promise.resolve({ rawId: un(r.id), response: { authenticatorData: flags.buffer }, getClientExtensionResults: () => ({ prf: { results: { first: un(r.prf) } } }) });
         return og(o);
       };
+      const adGet = Object.getOwnPropertyDescriptor(AuthenticatorAssertionResponse.prototype, 'authenticatorData').get;
+      Object.defineProperty(AuthenticatorAssertionResponse.prototype, 'authenticatorData', { configurable: true, get() {
+        const d = adGet.call(this);
+        if (!window.__noUV) return d;
+        const c = new Uint8Array(d.slice(0)); c[32] &= ~0x04; return c.buffer; // the authenticator did not verify the person
+      } });
       const ge = PublicKeyCredential.prototype.getClientExtensionResults;
       const hex = (b) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');
       PublicKeyCredential.prototype.getClientExtensionResults = function () {
@@ -1202,6 +1209,8 @@ try {
     };
     const presence = (d, id, enabled) => cdp.send('WebAuthn.setAutomaticPresenceSimulation', { authenticatorId: id, enabled }, d.session);
     const credIds = async (d, id) => (await cdp.send('WebAuthn.getCredentials', { authenticatorId: id }, d.session)).credentials.map((c) => Buffer.from(c.credentialId, 'base64').toString('hex'));
+    // the page tells the passkey manager without waiting: the virtual authenticator deletes the passkey shortly after
+    const credGone = async (d, id, cred, what) => { for (let i = 0; i < 50 && (await credIds(d, id)).includes(cred); i++) await new Promise((r) => setTimeout(r, 100)); assert.ok(!(await credIds(d, id)).includes(cred), what); };
     // the whole page, not only the window (the Passkeys section is below the device list)
     const full = async (d, file) => {
       const { cssContentSize: c } = await cdp.send('Page.getLayoutMetrics', {}, d.session);
@@ -1342,6 +1351,12 @@ try {
     await K.click('#btn-unlock');
     await statusHas(K, 'That passkey does not open this device', 'another key');
     assert.ok(await K.eval('!!document.getElementById("btn-unlock")'), 'locked with another key');
+    await K.eval('window.__atGet = null; window.__noUV = true; true'); // the right passkey, but it did not verify the person
+    await quiet(K);
+    await K.click('#btn-unlock');
+    await statusHas(K, 'did not check that it is you', 'no user verification');
+    assert.ok(await K.eval('!!document.getElementById("btn-unlock")'), 'locked without user verification');
+    await K.eval('window.__noUV = false; true');
     await K.eval('window.__atGet = null; true');
     const g0 = (await wa(K)).get;
     await K.fill('#pass', 'passkey passphrase two'); await K.click('#btn-unlock');
@@ -1353,7 +1368,7 @@ try {
     assert.equal((await wa(K)).get, g0 + 1, 'the mistyped passphrase cost no second tap');
     await seen(K);
     await K.click('#btn-sync'); await statusHas(K, 'Synced.', 'syncs after a passkey unlock (the same device keys)');
-    console.log('browser test: passkey unlock_needs_both ok (the passphrase alone refused by the engine; no passkey, or another key from it, stays locked; the right passkey with a wrong passphrase stays locked and the retry needs no second tap; both open it and it syncs)');
+    console.log('browser test: passkey unlock_needs_both ok (the passphrase alone refused by the engine; no passkey, another key from it, or the right one without user verification stays locked; the right passkey with a wrong passphrase stays locked and the retry needs no second tap; both open it and it syncs)');
 
     // ---- v1_state_beside_v3_seal: a device state from an earlier version, with its plain Secret Key, beside the seal ----
     // (an older version can write one there). The passphrase must not open the device past the passkey through it, nothing
@@ -1482,6 +1497,7 @@ try {
     await devicesOf(KR);
     await KR.click('#btn-passkey-add');
     await statusHas(KR, 'Passkey added.', 'a second passkey');
+    assert.equal(await KR.text('#status'), 'Passkey added. With "Open with a tap", one tap of it opens Drive on this device. Your Emergency Kit still opens your drive on a new device.');
     await seen(KR);
     const s2 = await sealOf(KR);
     const id2 = (await credIds(KR, a2))[0];
@@ -1568,10 +1584,17 @@ try {
     await KR.click('#btn-passkey-add');
     await passDialog(KR, PK, 'a passkey again');
     await statusHas(KR, 'Passkey added.', 'a passkey again');
+    assert.equal(await KR.text('#status'), 'Passkey added. This browser keeps you signed in until Drive locks; after that this device needs your passphrase and this passkey. Your Emergency Kit still opens your drive on a new device.', 'the message for a sign-in kept without Open with a tap');
     await seen(KR);
+    const lostId = (await sealOf(KR)).slots[0].id;
+    assert.ok((await credIds(KR, a1R)).includes(lostId));
+    // with Open with a tap on, so the Kit must turn it off (it would come back by itself with a later passkey)
+    await quiet(KR);
+    await KR.click('#remember-tap');
+    await statusHas(KR, 'Saved.', 'Open with a tap on before the Kit');
     await back(KR);
     await newFolder(KR, 'Before The Kit');
-    await KR.click('#btn-lock'); await locked(KR, 'locked, the passkey then lost');
+    await KR.click('#btn-lock'); await tapScreen(KR, 'locked, the passkey then lost');
     await KR.eval('window.__getFails = true; true');
     await KR.click('#btn-passkey-kit');
     await KR.waitFor(`document.getElementById("rec-account") && document.getElementById("rec-account").value === ${JSON.stringify(kKit.account)}`, 'the Kit screen, account filled in');
@@ -1584,13 +1607,15 @@ try {
     await statusHas(KR, 'Signed in with your Emergency Kit. This device has new keys', 'says so');
     await KR.waitFor(inFolder('Before The Kit'), 'the files are there');
     assert.equal((await sealOf(KR)).v, 2, 'new keys, sealed under the passphrase');
+    assert.notEqual(JSON.parse(await KR.eval('localStorage.getItem("evd.remember")')).tap, true, 'the Kit turned Open with a tap off');
+    await credGone(KR, a1R, lostId, 'the Kit told the passkey manager the old passkey is unused');
     await KR.click('#btn-devices');
     await KR.waitFor('document.querySelectorAll("#devices tr.dev").length === 2', 'the old entry listed beside the new one');
     await back(KR);
     await KR.eval('window.__getFails = false; true');
     // a browser-only drive: the keyring kept in this browser, opened with the Kit
     const L = await pkDevice('PKL');
-    await addAuth(L);
+    const aL = await addAuth(L);
     await L.open(lh + '/');
     await L.waitFor('document.getElementById("btn-start-local")', 'welcome (passkey, local)');
     await L.click('#btn-start-local');
@@ -1619,6 +1644,7 @@ try {
     await L.waitFor('document.getElementById("rec-secret") && !document.getElementById("node")', 'local: the Kit screen (no node)');
     const localReg = () => L.eval(`(async () => { const { LocalStore } = await import(new URL('localstore.js', location.href).href); const st = await LocalStore.open(localStorage.getItem('evd.localAccount')); try { return (await st.registration()).device_pub; } finally { st.db.close(); } })()`);
     const regBefore = await localReg();
+    const lostL = (await sealOf(L)).slots[0].id;
     await L.fill('#rec-secret', lSecret); await L.fill('#rec-pass', 'passkey local passphrasf'); await L.click('#btn-recover-go');
     await L.waitFor('document.getElementById("status").className === "error"', 'local: a wrong passphrase is refused');
     await L.fill('#rec-pass', PKL); await L.click('#btn-recover-go');
@@ -1627,11 +1653,26 @@ try {
     assert.equal((await sealOf(L)).v, 2, 'local: new keys under the passphrase');
     const regAfter = await localReg();
     assert.ok(/^[0-9a-f]{64}$/.test(regAfter) && regAfter !== regBefore, 'local: the registration "Move to a node" sends names the new device');
+    await credGone(L, aL, lostL, 'local: the Kit told the passkey manager the old passkey is unused');
     if (shots) await full(L, join(shots, 'passkey-kit-recovered-local.png'));
     await L.reload();
     await unlockWith(L, PKL, 'local: the passphrase alone opens it after the Kit');
     await L.waitFor(inFolder('Local Before The Kit'), 'local: the files after a reload');
-    console.log('browser test: passkey lost_passkey_kit_recovery_node_and_local ok (node: the Kit screen filled in from the lock screen, files there, new keys, the old entry listed; browser-only: the keyring kept in this browser opens with the Kit, a wrong passphrase refused, files there after a reload)');
+    // Remove this device tells the passkey manager about the passkeys its seal named
+    await L.click('#btn-signin');
+    await L.waitFor('document.getElementById("btn-passkey-add")', 'local: the Sign-in screen again');
+    await L.click('#btn-passkey-add');
+    await passDialog(L, PKL, 'local: a passkey before Remove this device');
+    await statusHas(L, 'Passkey added.', 'local: a passkey before Remove this device');
+    await seen(L);
+    const goneL = (await sealOf(L)).slots[0].id;
+    await L.click('#btn-signin-back'); await unlocked(L, 'local: back at the drive');
+    await L.click('#btn-lock'); await locked(L, 'local: Lock before Remove this device');
+    await L.eval('window.confirm = () => true; true');
+    await L.click('#btn-forget');
+    await L.waitFor('document.getElementById("btn-start-local")', 'local: removed');
+    await credGone(L, aL, goneL, 'Remove this device told the passkey manager the passkey is unused');
+    console.log('browser test: passkey lost_passkey_kit_recovery_node_and_local ok (node: the Kit screen filled in from the lock screen, files there, new keys, the old entry listed; browser-only: the keyring kept in this browser opens with the Kit, a wrong passphrase refused, files there after a reload; the Kit turns Open with a tap off, and the Kit and Remove this device tell the passkey manager the old passkeys are unused)');
 
     // ---- shared_origin_hides_passkeys: a static copy as on www.evolvetech.dev, and one on 127.0.0.1 listing no host ----
     const wwwK = await staticCopy('["drive.evolvetech.dev"]');

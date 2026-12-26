@@ -26,7 +26,8 @@ export const supported = () => typeof PublicKeyCredential === 'function' && !!na
 /** What a passkey does here. `host`: the relying party, the whole host (any page on it can ask for the same tap). */
 export const what = (host) => `With a passkey (a security key, or the passkeys on your phone or computer), this device opens only with your passphrase and a tap of your passkey. Someone who copies this browser's files from then on, or learns your passphrase, cannot open your drive here without it, and a fake page elsewhere cannot use it: a passkey answers only to pages on ${host}.`;
 export const limits = (local) => `A passkey does not protect a device that is already unlocked, or one that stays signed in without "Open with a tap". Copies of this browser's files made before you added it still open with your passphrase alone, and removing a passkey does not take it out of such copies. If your passkey is this computer's own (opened with its PIN or fingerprint), "Open with a tap" lets this computer and that PIN or fingerprint open Drive. Your Emergency Kit and your passphrase still open your drive without it, so a lost passkey never loses your files${local ? '' : ' (on a new device; authenticator codes can stop that)'}. Your other devices keep their own way in.`;
-export const added = (local) => `Passkey added. This device now needs your passphrase and this passkey. Your Emergency Kit still opens your drive${local ? '' : ' on a new device'}.`;
+/** After a passkey was added. `kept`: '' (nothing kept: the next unlock asks for both), 'kept' (a sign-in kept with the device key, until Drive locks) or 'tap' (Open with a tap). */
+export const added = (local, kept = '') => `Passkey added. ${kept === 'tap' ? 'With "Open with a tap", one tap of it opens Drive on this device.' : kept ? 'This browser keeps you signed in until Drive locks; after that this device needs your passphrase and this passkey.' : 'This device now needs your passphrase and this passkey.'} Your Emergency Kit still opens your drive${local ? '' : ' on a new device'}.`;
 export const refused = (local) => `This browser or passkey can't add a key to your unlock. Use ${local ? 'a longer passphrase' : 'authenticator codes, or a longer passphrase'}.`;
 export const LOST = 'Lost your passkey? Use your Emergency Kit. Your files are safe; this device gets new keys.';
 export const ASKS = 'This device also needs one of its passkeys: your browser asks for it after Unlock.';
@@ -92,7 +93,11 @@ export async function tap(list, rpId, signal, local = false) {
     if (e && e.name === 'NotAllowedError') throw fail('No passkey answered. Tap one of the passkeys you added on this device, or use your Emergency Kit.', e);
     throw fail(said(e, local), e);
   }
-  const r = a && a.getClientExtensionResults().prf;
+  // the authenticator must say it verified the person (flag UV, bit 2 of authenticatorData's flags byte), not only that the
+  // page asked it to
+  const ad = a && a.response && a.response.authenticatorData;
+  if (!(ad instanceof ArrayBuffer) || ad.byteLength < 37 || !(new Uint8Array(ad)[32] & 0x04)) throw fail('That passkey did not check that it is you (no PIN or fingerprint), so it cannot open Drive here. Use your Emergency Kit.');
+  const r = a.getClientExtensionResults().prf;
   if (!r || !r.results || !(r.results.first instanceof ArrayBuffer)) throw fail('That passkey gave no key, so it cannot open Drive here. Use your Emergency Kit.');
   return { id: new Uint8Array(a.rawId), prf: new Uint8Array(r.results.first) };
 }
