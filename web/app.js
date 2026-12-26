@@ -334,7 +334,7 @@ const hasPasskey = () => passkey.slots(localStorage.getItem(LS.device)).length >
 // the Passkeys section: with the Labs switch on, and on a device that has one (so it can always be removed)
 const passkeysShown = () => passkey.labsOn() || hasPasskey();
 // A tab that missed a lock (frozen, discarded, kept for Back) locks when it is shown again.
-function recheck() { if (engine && auth.labsOn() && auth.lockedSince(openedAt)) guarded(() => lockNow(false, 'Locked in another tab.')); }
+function recheck() { if (engine && auth.labsOn() && auth.lockedSince(openedAt)) guarded(() => lockNow(false, 'Locked in another tab.', { notMine: true })); }
 document.addEventListener('visibilitychange', recheck);
 document.addEventListener('resume', recheck); // after the browser froze the tab
 addEventListener('pageshow', (ev) => { if (ev.persisted) recheck(); });
@@ -432,10 +432,10 @@ function dropKeys(seal) {
 /**
  * Lock with Remember on. `here`: this tab decided, so the lock is stamped, the records and cookie go and the other tabs
  * are told, before anything else; otherwise another tab did that already. Then the keys leave memory, and changes not
- * yet sent are kept (sealed by the engine before it is freed) for the next unlock. `why`, said on the lock screen, is
- * given exactly for the locks the person did not start here (another tab, a time without use).
+ * yet sent are kept (sealed by the engine before it is freed) for the next unlock. `why` is said on the lock screen.
+ * `out`: Log out. `notMine`: the person did not start this lock here (another tab, a time without use), see unlockScreen.
  */
-async function lockNow(here, why = '', out = false) {
+async function lockNow(here, why = '', { out = false, notMine = false } = {}) {
   // "Open with a tap": the record holds only P, so it outlives the lock. The tab that locks keeps it again after the lock
   // time and tells the other tabs, which then offer the tap (not for Log out).
   const tap = here && !out && engine && auth.labsOn() && auth.settings().tap && passkey.labsOn() && hasPasskey() ? { account: engine.accountId(), share: engine.passShare() } : null;
@@ -444,7 +444,7 @@ async function lockNow(here, why = '', out = false) {
   dropKeys(auth.labsOn() ? (e) => {
     try { if (e.hasUnsent()) kept = { account: e.accountId(), bytes: e.exportCache() }; } catch { lost = true; }
   } : null);
-  unlockScreen(null, { notMine: !!why });
+  unlockScreen(null, { notMine });
   say(why);
   await gone;
   if (tap && tap.share) {
@@ -460,7 +460,7 @@ async function lockNow(here, why = '', out = false) {
   if (kept) await auth.keepPending(kept.account, kept.bytes).catch(() => { lost = true; });
   if (lost) say('Some changes had not been sent yet and could not be kept for the next unlock.', true);
 }
-const idleLock = () => guarded(() => lockNow(true, 'Locked after a time without use.'));
+const idleLock = () => guarded(() => lockNow(true, 'Locked after a time without use.', { notMine: true }));
 // Log out, from the drive or the lock screen. With codes (Labs) the node is told too, so it asks this device for a code
 // next time: signed from the drive, with the logout token from the lock screen (registerOut). A Log out it does not hear
 // now is sent first at the next unlock.
@@ -471,7 +471,7 @@ async function logOut() {
     localStorage.setItem(LS.endSession, engine ? engine.accountId() : 'next');
     told = engine ? await endSessionLeft() : await endWithToken();
   }
-  if (engine) await lockNow(true, '', true); else await auth.lockAll().catch(() => {});
+  if (engine) await lockNow(true, '', { out: true }); else await auth.lockAll().catch(() => {});
   await auth.wipe();
   say([auth.labsOn() ? 'Logged out. This browser no longer keeps you signed in.' : 'Logged out.',
     told === 'ended' ? 'Your node will ask this device for a code next time.' : told === 'kept' ? 'Your node will ask this device for a code after the next unlock.' : ''].join(' ').trim());
@@ -549,7 +549,7 @@ function listen() {
       if (here() && !activeSheet && document.getElementById('btn-lock') && !document.querySelector('[data-editing], .menu, .shade')) render();
     } else if (!auth.labsOn()) {
       // switch off: lock messages and lock times are ignored (another app on a shared address can send them)
-    } else if (t === 'lock') { if (engine) await lockNow(false, 'Locked in another tab.'); else auth.forgetTab(); }
+    } else if (t === 'lock') { if (engine) await lockNow(false, 'Locked in another tab.', { notMine: true }); else auth.forgetTab(); }
     else if (t === 'unlocked') { if (!engine && document.getElementById('btn-unlock')) await resumeSaved(); }
   }));
 }
