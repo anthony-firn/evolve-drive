@@ -444,6 +444,23 @@ try {
     await W.click('#btn-pair-new'); await W.waitFor('document.getElementById("pair-code")', 'pairing code (Enter)');
     const wCode = await W.text('#pair-code');
     await U.click('#btn-add-device'); await U.waitFor('document.getElementById("approve-code")', 'Add a device (Enter)');
+    // Continue loses the focus while it is disabled and gets it back after: that is not use for "Lock after a time
+    // without use" (its idle timer, started here by hand; a use is written down within a quarter of the limit)
+    await typeIn(U, 'approve-code', 'ABCD-EFGH-JKLM'); await U.press('Tab');
+    assert.equal(await focusOf(U), 'btn-approve-lookup');
+    await U.eval(`(() => { const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { if (/\\/v2\\/pair\\//.test(String(url))) await new Promise((r) => setTimeout(r, 1500)); return real(url, opts); };
+      addEventListener('keydown', () => { window.__lastKey = Date.now(); }, true);
+      return import('./auth.js').then((a) => { a.watchIdle(20000, () => {}); return true; }); })()`);
+    await sleep(5200); // past a quarter of the limit: the Enter below is written down at once
+    await U.press('Enter');
+    await U.waitFor('document.getElementById("status").className === "error"', 'a code nobody waits with is refused');
+    assert.equal(await focusOf(U), 'btn-approve-lookup', 'Continue has the focus again');
+    await sleep(5500);
+    const used = await U.eval(`Number(localStorage.getItem('evd.active')) - window.__lastKey`);
+    assert.ok(used < 1000, `the focus given back to Continue is not counted as use (written ${used} ms after the Enter)`);
+    await U.eval(`import('./auth.js').then((a) => { a.stopIdle(); localStorage.removeItem('evd.active'); window.fetch = window.__realFetch; return true; })`);
+    await U.fill('#approve-code', '');
     await typeIn(U, 'approve-code', wCode); await U.press('Enter');
     await W.waitFor('document.getElementById("pair-pass")', 'Enter on Add a device sends the code');
     await typeIn(W, 'pair-pass', 'paired passphrase one'); await W.press('Enter');

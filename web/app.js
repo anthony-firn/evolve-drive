@@ -272,7 +272,8 @@ const form = (submit, ...kids) => {
     if (b) b.disabled = true;
     try { await submit(); } finally {
       busy = false;
-      if (b) { b.disabled = false; if (had && b.isConnected && document.activeElement === document.body) b.focus(); } // a disabled button loses the focus
+      // a disabled button loses the focus: it gets it back, which is not someone using the page (auto-lock)
+      if (b) { b.disabled = false; if (had && b.isConnected && document.activeElement === document.body) auth.withoutUse(() => b.focus()); }
     }
   } }, ...kids);
   return f;
