@@ -873,11 +873,14 @@ function localKitScreen() {
 // Writes a new seal only if the stored one is still the one it was made from (another tab may have changed it), reads it
 // back, and only then has the engine take on its keys and keeps the sign-in again (the device key changes with the first
 // and the last passkey, and with a new passphrase). A seal not stored changes nothing: the engine still holds the stored
-// seal's keys. This tab sees another tab's write only between tasks, so it waits for one first: a write made while it
-// was busy (stretching a passphrase) is seen. The errors say which failed (`elsewhere`, `notKept`).
+// seal's keys. Another tab's write reaches this tab's copy of storage as a task, and a task already waiting can run after
+// timers (seen in Chrome: a write made while this tab was busy stretching a passphrase was still not seen after a
+// setTimeout 0), so it first waits until this tab is idle, all such tasks done (or 50 ms where the browser cannot say).
+// The errors say which failed (`elsewhere`, `notKept`).
+const settled = () => new Promise((ok) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(() => ok(), { timeout: 200 }) : setTimeout(ok, 50)));
 async function storeSeal(next, from) {
   const ep = epoch;
-  await new Promise((ok) => setTimeout(ok, 0));
+  await settled();
   if (ep !== epoch) throw new Error('Locked.'); // guarded() says nothing for work a lock stopped
   if (!from || localStorage.getItem(LS.device) !== from) throw Object.assign(new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.'), { elsewhere: true });
   localStorage.setItem(LS.device, next);
