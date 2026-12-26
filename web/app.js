@@ -225,10 +225,11 @@ function dropPlainKeyIfHeld(e, sk) {
 // A device state from an earlier version beside a seal with a passkey (an older version can write one there) opens with
 // the passphrase and its plain Secret Key alone. It is never opened or moved there, and goes, with that key, once a tap
 // unlock shows the seal holds the same Secret Key, or once a passphrase change is stored on this device (it would still
-// open with the old passphrase). One holding another Secret Key is not this device's: it stays.
-function dropOldState(e) {
+// open with the old passphrase). One holding another Secret Key is not this device's: it stays. `token`: this drive's
+// recovery token (read while the engine is open).
+function dropOldState(token) {
   const sk = localStorage.getItem(LS.secret);
-  try { if (sk && recoveryTokenFor(sk) === e.recoveryToken()) { localStorage.removeItem(LS.state); localStorage.removeItem(LS.secret); } } catch { /* not a key: left alone */ }
+  try { if (sk && token && recoveryTokenFor(sk) === token) { localStorage.removeItem(LS.state); localStorage.removeItem(LS.secret); } } catch { /* not a key: left alone */ }
 }
 
 // ---- node address ----
@@ -716,7 +717,7 @@ function unlockScreen(held = null) {
         // a wrong passphrase keeps the tap for the next try, TAP_TRIES times at most (and not in a hidden tab: holdTap)
         try { engine = Engine.unlockWithTap(sealed, pass, t); } catch (err) { if (t !== heldTap) holdTap(t); if (++tapMisses >= TAP_TRIES) dropTap(); throw err; }
         if (t === heldTap) dropTap(); else t.free();
-        dropOldState(engine);
+        dropOldState(engine.recoveryToken());
       }
       // "Unlocking..." stays while the drive opens (its first sync waits for the node), so a disabled Unlock is explained
       await opened(true);
@@ -771,7 +772,7 @@ async function tapOpen() {
     if (!engine) { handed = true; unlockScreen(tap); say('Type your passphrase to open Drive.'); return; } // the tap is kept for it
   } finally { if (!handed) tap.free(); }
   if (auth.lockedSince(t0)) { dropKeys(); unlockScreen(); return; } // a lock that landed meanwhile wins
-  dropOldState(engine);
+  dropOldState(engine.recoveryToken());
   say('');
   await opened(false, t0, true); // the tap counts as use
 }
@@ -1633,14 +1634,14 @@ async function changePassphrase() {
   if (newPass.trim().length < 8) throw new Error(`Use a new passphrase of at least 8 characters. ${NOTHING}`);
   if (newPass === oldPass) throw new Error(`The new passphrase is the same as the current one. ${NOTHING}`);
   say('Changing the passphrase (this takes a moment)...');
-  const ep = epoch;
+  const ep = epoch, token = engine.recoveryToken(); // a lock frees the engine
   const already = await replaceKeyring(oldPass, newPass);
   const done = already
     ? 'Your node already had the new passphrase (an earlier change reached it). This device now unlocks with it too.'
     : 'Passphrase changed. Use the new one with your Emergency Kit and to unlock this device.';
   try {
     await resealUnder(newPass);
-    dropOldState(engine); // stored and read back: a v1 state from before would still open with the old passphrase
+    dropOldState(token); // stored and read back: a v1 state from before would still open with the old passphrase
     // Drive locked, or this device was removed, while the sign-in was kept again: the seal is stored all the same, and the
     // lock or start screen stays (said once the removal is heard)
     if (ep !== epoch) { await settled(); const gone = removed(); say(gone ? REMOVED_MID : done, gone); return; }
@@ -1655,7 +1656,11 @@ async function changePassphrase() {
       return;
     }
     // Drive locked meanwhile, here or in another tab: the lock screen says whether this device took the new passphrase
-    if (ep !== epoch) { say(e && e.kept ? done : LOCKED_MID, !(e && e.kept)); return; }
+    if (ep !== epoch) {
+      if (e && e.kept) dropOldState(token); // stored, then locked before it was read back: it is this device's seal now
+      say(e && e.kept ? done : LOCKED_MID, !(e && e.kept));
+      return;
+    }
     if (e && (e.elsewhere || msg === STALE)) throw new Error(CHANGED_ELSEWHERE);
     if (e && (e.notKept || e.name === 'QuotaExceededError')) throw new Error(NOT_KEPT);
     throw new Error(`Your node has the new passphrase, but this device could not seal its keys under it (${msg}), so it still unlocks with its current passphrase. Open Change passphrase again and type the same passphrases to finish.`);

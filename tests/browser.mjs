@@ -802,6 +802,55 @@ try {
     await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
     console.log('browser test: remember first_seal_by_passphrase_change ok (no seal beside a v1 state: Change passphrase stores a v2 seal of this account, the v1 state and the plain key go, the old passphrase opens nothing, the new one opens it)');
 
+    // ---- first_seal_locked_after_write: the same device, and Drive locked in another tab just after Change passphrase
+    // stored its first seal: the v1 state and the plain key still go, so the old passphrase opens nothing (it would open
+    // the v1 state, whose move to v2 then sealed this device back under the old passphrase) ----
+    await R.eval(`(async () => {
+      const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href);
+      const e = m.Engine.unlockV2(localStorage.getItem('evd.device'), ${JSON.stringify(PR)});
+      localStorage.setItem('evd.secretKey', e.secretKey()); localStorage.setItem('evd.sealedState', e.sealState(${JSON.stringify(PR)}));
+      localStorage.removeItem('evd.device'); e.free(); localStorage.setItem('evd.labs.changePassphrase', 'on'); return true; })()`);
+    await R.reload();
+    await locked(R, 'the old layout once more');
+    await R.eval(`(() => { const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (this === localStorage && k === 'evd.device') { Storage.prototype.setItem = set; return; } return set.call(this, k, v); }; return true; })()`);
+    await unlock(R, PR, 'unlocked, the move to v2 not kept (locked after the write)');
+    assert.deepEqual(await R.eval('["evd.device", "evd.sealedState", "evd.secretKey"].map((k) => !!localStorage.getItem(k))'), [false, true, true], 'no seal, the v1 state and the plain key (locked after the write)');
+    await R.eval('localStorage.setItem("evd.labs.remember", "on"); true'); // so a lock in another tab reaches this one
+    const R7 = await newDevice('R7', R.ctx);
+    await R7.view(1000, 760);
+    await R7.open(baseR + '/');
+    await locked(R7, 'the other tab: lock screen (locked after the write)');
+    await R7.eval(`(() => { addEventListener('storage', function on(ev) { if (ev.key !== 'test.race' || !ev.newValue) return; removeEventListener('storage', on); import(new URL('auth.js', location.href).href).then((a) => a.lockAll()); }); return true; })()`);
+    await R.eval(`(() => {
+      const real = window.__realFetch = window.fetch;
+      window.fetch = async (url, opts) => { const r = await real(url, opts); if (/\\/keyring$/.test(String(url)) && opts && opts.method === 'PUT') window.__armed = true; return r; };
+      const set = window.__realSet = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (k, v) {
+        const r = set.call(this, k, v);
+        if (this === localStorage && k === 'evd.device' && window.__armed) {
+          window.__armed = false;
+          set.call(localStorage, 'test.race', String(Date.now())); // the other tab locks now, while this tab waits after its write
+          const until = Date.now() + 1500; while (Date.now() < until) { /* busy */ }
+        }
+        return r;
+      };
+      return true; })()`);
+    await changeR(PR, PR2);
+    await locked(R, 'locked just after the first seal was stored');
+    await statusHas(R, 'Passphrase changed.', 'the lock screen says the change was kept (old layout)');
+    await R.eval('Storage.prototype.setItem = window.__realSet; window.fetch = window.__realFetch; localStorage.removeItem("test.race"); true');
+    assert.deepEqual(await R.eval('["evd.sealedState", "evd.secretKey"].map((k) => localStorage.getItem(k))'), [null, null], 'the v1 state and the plain key gone (locked after the write)');
+    await R.fill('#pass', PR); await R.click('#btn-unlock');
+    await R.waitFor('document.getElementById("status").className === "error"', 'the old passphrase is refused (locked after the write)');
+    assert.ok(await R.eval('!!document.getElementById("btn-unlock")'), 'still locked');
+    await unlock(R, PR2, 'the new passphrase opens it (locked after the write)');
+    await R7.close();
+    await R.eval(`(async () => { localStorage.removeItem('evd.labs.remember'); const a = await import(new URL('auth.js', location.href).href); a.stopIdle(); await a.wipe(); return true; })()`);
+    await changeR(PR2, PR);
+    await statusHas(R, 'Passphrase changed.', 'changed back (locked after the write)');
+    await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
+    console.log('browser test: remember first_seal_locked_after_write ok (locked in another tab just after the first seal was stored: the v1 state and the plain key go, the old passphrase is refused, the new one opens)');
+
     // ---- stale_tab_not_over_kit_seal: a tab whose keys are out of date does not seal them over the new device keys
     // another tab's Emergency Kit sign-in stored (both v2, no passkey: only the core's check of its own seal stops it) ----
     await R.eval('localStorage.setItem("evd.labs.changePassphrase", "on"); true');
