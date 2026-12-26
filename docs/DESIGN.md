@@ -211,8 +211,9 @@ never unlocked again keeps its plain copy, since the passphrase is needed to sea
 With a passkey (a `v: 3` seal, see Passkeys) none of this runs: the unlock takes the passkey and never opens or moves v1,
 since moving it would seal v2 over the passkey (and the core refuses to: a drive opened from v1 cannot open the v3 seal it
 would replace). v1 and its plain key go once a tap unlock shows the seal holds the same Secret Key (same recovery token);
-v1 holding another Secret Key stays. An older version can write v1 there; until then that copy opens with the passphrase
-alone, which the page cannot prevent (see Passkeys, Limits).
+v1 holding another Secret Key stays. An older version can write v1 there; until it goes, that copy opens with the
+passphrase alone in an older version or with offline tools (not in this one), which the page cannot prevent (see
+Passkeys, Limits).
 
 **Rolling back below this version is one-way.** The v1 state stays, but once the plain Secret Key is gone it no longer
 opens: a version from before this one shows the lock screen and cannot unlock until it is updated again (or the device
@@ -396,9 +397,11 @@ turned off (new keys have no passkey; it would come back by itself with a later 
 
 *Limits.* A script on Drive's own address can ask for the tap while the person is there; the passkey proves a tap, not
 which page asked, hence the rule on where. Nothing anchors the seal: whoever can write this browser's storage, or puts
-back an old copy of it, can replace the v3 seal with an older v2 seal (from before the first passkey) or add a v1 state
-with its plain Secret Key, and the device then opens with the passphrase alone. Drive cannot detect that rollback: no
-counter or record outside the browser says which seal is current. The PRF output reaches the page's memory as bytes the
+back an old copy of it, can replace the v3 seal with an older v2 seal (from before the first passkey), and the device
+then opens with the passphrase alone. A v1 state with its plain Secret Key put beside the v3 seal does not open in this
+version (the unlock takes the passkey and never opens v1 there); with the passphrase alone it opens only if the v3 seal
+is removed too, in an older version of the app, or with offline tools. Drive cannot detect that rollback: no counter or
+record outside the browser says which seal is current. The PRF output reaches the page's memory as bytes the
 page zeroes; it is never stored or logged. Platform authenticators synced to other devices (iCloud Keychain, Google
 Password Manager) carry the passkey with the account they sync with: the factor is then that account plus the device. A
 platform passkey on this same computer, with "Open with a tap", makes the second factor the computer itself plus its PIN
