@@ -577,7 +577,7 @@ try {
     await U.click('#btn-lock'); await U.waitFor('document.getElementById("btn-unlock")', 'locked (Undo)');
     assert.equal(await U.eval(`document.getElementById('btn-undo-move')`), null, 'no Undo on the lock screen');
     assert.equal(await U.text('#status'), '', 'the message about the move is gone');
-    assert.doesNotMatch(await U.eval('document.body.innerText'), /note\.txt|from the other tab/, 'no file or folder name on the lock screen');
+    assert.doesNotMatch(await U.eval('document.body.innerText'), /note\.txt|from the other tab/i, 'no file or folder name on the lock screen');
     console.log('browser test: ux move ok ("Moved note.txt to <folder>." with Undo, reached with Shift+Tab and pressed with Enter; it moves the file back and says so; a lock removes it)');
 
     // ---- plain words first, the technical term after them in small text ----
