@@ -876,13 +876,15 @@ function localKitScreen() {
 // seal's keys. Another tab's write reaches this tab's copy of storage as a task, and a task already waiting can run after
 // timers (seen in Chrome: a write made while this tab was busy stretching a passphrase was still not seen after a
 // setTimeout 0), so it first waits until this tab is idle, all such tasks done (or 50 ms where the browser cannot say).
-// The errors say which failed (`elsewhere`, `notKept`).
+// No seal stored is the seal to replace only beside a v1 state (a device whose move to v2 did not finish); otherwise the
+// device was removed. The errors say which failed (`elsewhere`, `notKept`).
 const settled = () => new Promise((ok) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(() => ok(), { timeout: 200 }) : setTimeout(ok, 50)));
+const removed = () => !localStorage.getItem(LS.device) && !localStorage.getItem(LS.state); // Remove this device
 async function storeSeal(next, from) {
   const ep = epoch;
   await settled();
   if (ep !== epoch) throw new Error('Locked.'); // guarded() says nothing for work a lock stopped
-  if (!from || localStorage.getItem(LS.device) !== from) throw Object.assign(new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.'), { elsewhere: true });
+  if (localStorage.getItem(LS.device) !== from || removed()) throw Object.assign(new Error('This device\'s keys were changed in another tab. Nothing was changed here: try again.'), { elsewhere: true });
   localStorage.setItem(LS.device, next);
   if (localStorage.getItem(LS.device) !== next) throw Object.assign(new Error('The browser did not keep the new keys.'), { notKept: true });
   engine.adoptSeal(next);

@@ -766,6 +766,36 @@ try {
     await R.click('#btn-sync'); await statusHas(R, 'Synced.', 'syncs after the v2 unlock');
     console.log('browser test: remember secret_key_not_in_clear_after_migration ok (old layout moved at the first unlock, read back, plain Secret Key gone from storage, page and console, same account, still syncs)');
 
+    // ---- first_seal_by_passphrase_change: a device whose move to v2 did not finish (the v1 state and the plain key, no
+    // seal) gets its first v2 seal from Change passphrase: no seal is the one to replace beside a v1 state ----
+    const PR2 = 'remember passphrase two';
+    await R.eval(`(async () => {
+      const m = await import(new URL('pkg/evolve_drive_wasm.js', location.href).href);
+      const e = m.Engine.unlockV2(localStorage.getItem('evd.device'), ${JSON.stringify(PR)});
+      localStorage.setItem('evd.secretKey', e.secretKey()); localStorage.setItem('evd.sealedState', e.sealState(${JSON.stringify(PR)}));
+      localStorage.removeItem('evd.device'); e.free(); localStorage.setItem('evd.labs.changePassphrase', 'on'); return true; })()`);
+    await R.reload();
+    await locked(R, 'the old layout again');
+    // the move at this unlock is not kept: the browser drops the seal's write once
+    await R.eval(`(() => { const set = Storage.prototype.setItem; Storage.prototype.setItem = function (k, v) { if (this === localStorage && k === 'evd.device') { Storage.prototype.setItem = set; return; } return set.call(this, k, v); }; return true; })()`);
+    await unlock(R, PR, 'unlocked, the move to v2 not kept');
+    assert.deepEqual(await R.eval('["evd.device", "evd.sealedState", "evd.secretKey"].map((k) => !!localStorage.getItem(k))'), [false, true, true], 'no seal, the v1 state and the plain key');
+    const changeR = async (cur, next) => {
+      await R.eval('document.getElementById("status").textContent = ""; true');
+      if (!(await R.eval('!!document.getElementById("cp-old")'))) { await R.click('#btn-change-pass'); await R.waitFor('document.getElementById("cp-old")', 'Change passphrase (remember)'); }
+      await R.fill('#cp-old', cur); await R.fill('#cp-new', next); await R.fill('#cp-new2', next); await R.click('#btn-cp-go');
+    };
+    await changeR(PR, PR2);
+    await statusHas(R, 'Passphrase changed.', 'Change passphrase stores the first seal');
+    const firstSeal = JSON.parse(await R.eval('localStorage.getItem("evd.device")'));
+    assert.deepEqual([firstSeal.v, firstSeal.account, await R.eval('localStorage.getItem("evd.secretKey")')], [2, seal.account, null], 'a v2 seal of this account, the plain key gone');
+    await R.reload();
+    await unlock(R, PR2, 'the new passphrase opens the stored seal');
+    await changeR(PR2, PR);
+    await statusHas(R, 'Passphrase changed.', 'changed back');
+    await R.eval('localStorage.removeItem("evd.labs.changePassphrase"); true');
+    console.log('browser test: remember first_seal_by_passphrase_change ok (no seal beside a v1 state: Change passphrase stores a v2 seal of this account, the plain key goes, the new passphrase opens it)');
+
     // ---- the move to v2 never loses the only working key: a browser-only drive, switch off ----
     const M = await newDevice('M');
     await M.view(1000, 760);
