@@ -768,6 +768,19 @@ try {
     assert.equal(await axKept(), false, 'which was built again for it');
     assert.ok(await G.eval(`document.querySelectorAll('#grid .axgrid [role=gridcell]').length <= 450`), 'the copy is a window around the active cell');
     console.log('browser test: ux grid copy kept ok (a move inside it and scrolling keep the copy and change only the active cell; a new value rebuilds it; at most 30 rows by 15 columns)');
+
+    // ---- Devices drawn again late, after Back was pressed, does not come back over the drive ----
+    await W.click('#btn-devices'); await W.waitFor('document.getElementById("labs-passkey")', 'Devices (late redraw)');
+    await W.eval(`(() => { const real = window.__realFetch = window.fetch;
+      window.fetch = async (u, o) => { if (/\\/devices$/.test(String(u))) await new Promise((r) => setTimeout(r, 1500)); return real(u, o); }; return true; })()`);
+    await W.click('#labs-passkey'); // drawn again once the device list comes, 1.5 s late
+    await W.click('#btn-devices-back');
+    await W.waitFor('document.getElementById("file-input")', 'back at the drive (late redraw)');
+    await sleep(2500);
+    assert.equal(await W.eval('!!document.getElementById("btn-devices-back")'), false, 'the late redraw does not bring Devices back');
+    assert.equal(await W.eval('!!document.getElementById("file-input")'), true, 'the drive stays');
+    await W.eval(`window.fetch = window.__realFetch; localStorage.removeItem('evd.labs.passkey'); true`);
+    console.log('browser test: ux Devices late redraw ok (a switch\'s redraw that ends after Back leaves the drive on screen)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 

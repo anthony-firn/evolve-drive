@@ -1609,7 +1609,7 @@ function showDevices() {
   clearInterval(pollTimer);
   closeSheet();
   pushRoute('#/'); // Back in the browser returns to where you were
-  return guarded(() => devicesScreen({ h, show, say, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice,
+  return guarded(() => devicesScreen({ h, show, say, sameScreen, engine: () => engine, call, acct, sync, back: () => driveScreen(), rename: renameThisDevice,
     labs: { on: labsPass, set: (on) => (on ? localStorage.setItem(LS.labsPass, 'on') : localStorage.removeItem(LS.labsPass)) }, remember: rememberApi(), codes: codesApi(),
     passkey: { on: passkey.labsOn, set: passkey.setLabs, shown: passkeysShown, section: passkeySection } }));
 }

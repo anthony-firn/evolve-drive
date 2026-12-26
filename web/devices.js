@@ -35,7 +35,8 @@ export function ago(secs, now = Date.now() / 1000) {
 }
 
 /**
- * Draws the screen. `api`: { h, show, say, engine(), call(method, path), acct(), sync(), back(), rename(), labs, remember }.
+ * Draws the screen. `api`: { h, show, say, sameScreen(), engine(), call(method, path), acct(), sync(), back(), rename(), labs,
+ * remember }.
  * `rename(label)` asks for and stores this device's own label. `labs`: { on(), set(on) } for the "Change passphrase"
  * test feature, kept on this device only. `remember`: { set(on), apply(settings) } for the "stay signed in" test feature.
  * `codes`: { on(), set(on), section(others), letIn(device, name) } for the "authenticator codes" test feature (`others`:
@@ -45,7 +46,11 @@ export function ago(secs, now = Date.now() / 1000) {
 export async function devicesScreen(api) {
   const { h, show, say } = api;
   let confirming = null; // the key whose Revoke is waiting for a second click
+  // Each drawing waits for the node and the sections first. One that ends after the screen changed (Back was pressed,
+  // Drive locked, the drive list came back) draws nothing, so a late drawing never brings Devices back.
+  let left = false, drawn = null;
   const draw = async () => {
+    const here = api.sameScreen();
     await api.sync(); // labels arrive with the drive
     const eng = api.engine();
     const me = eng.devicePub();
@@ -77,7 +82,8 @@ export async function devicesScreen(api) {
     const signIn = api.remember && rememberOn() ? await signInSection(api) : '';
     const codes = api.codes && api.codes.on() ? await api.codes.section(list.filter((d) => d.device !== me).map((d) => deviceName(d.device, labels))) : '';
     const keys = api.passkey && api.passkey.shown() ? await api.passkey.section() : '';
-    show(h('section', {},
+    if (left || !here() || (drawn && !drawn.isConnected)) return;
+    show(drawn = h('section', {},
       h('h2', {}, 'Devices'),
       h('p', {}, 'These devices can open your drive. Names are kept inside your encrypted drive; the node only knows each device by its key.'),
       h('table', { id: 'devices' }, h('tbody', {}, rows)),
@@ -96,7 +102,7 @@ export async function devicesScreen(api) {
       api.passkey ? h('p', { class: 'muted' }, h('label', {}, h('input', { type: 'checkbox', id: 'labs-passkey', checked: api.passkey.on(),
         onchange: (ev) => { api.passkey.set(ev.target.checked); draw().catch((e) => say(String(e.message || e), true)); } }),
         ' Labs: unlock with a passkey as well as your passphrase (still being tested; this browser only; a passkey you add keeps being asked for until you remove it)')) : '',
-      h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => api.back() }, 'Back'))));
+      h('div', {}, h('button', { id: 'btn-devices-back', onclick: () => { left = true; api.back(); } }, 'Back'))));
   };
   const doRevoke = async (key, name) => {
     confirming = null;
