@@ -2110,34 +2110,45 @@ try {
     const release = (d) => d.eval(`(() => { Storage.prototype.getItem = window.__realGet; window.fetch = window.__realFetch; localStorage.removeItem('test.race'); return true; })()`);
     const onRace = (d, act) => d.eval(`(() => { addEventListener('storage', function on(ev) { if (ev.key !== 'test.race' || !ev.newValue) return; removeEventListener('storage', on); window.confirm = () => true; ${act} }); return true; })()`);
     const slotIds = async (d) => ((await sealOf(d)).slots || []).map((x) => x.id);
+    // the browser makes a passkey only in the tab in front ("the page does not have focus"): the other tab came to the
+    // front when it opened
+    const front = (d) => cdp.send('Page.bringToFront', {}, d.session);
     // each tab: Lock in one locks both; then each opens with its passphrase (and a tap), not the tap record
     const viaPassphrase = async (d, pass, what) => { await tapScreen(d, `${what}: the tap screen`); await d.click('#btn-passkey-pass'); await unlockWith(d, pass, what); };
     const races = [];
+    let a4 = null, a5 = null; // the authenticators the new passkeys are made on
     const race = async (what, act, cur, next) => {
+      await front(KR);
       await onRace(KR, act);
       await holdAfterRead(B);
       await changeIn(B, cur, next);
       await statusHas(KR, `Passkey ${what}.`, `the first tab: a passkey ${what} during the change`);
       races.push({ what, want: await slotIds(KR) });
+      for (const a of [a1R, a4, a5]) if (a) await presence(KR, a, a === a1R); // the first passkey answers the taps below
       await statusHas(B, 'Passphrase changed.', `the other tab changed the passphrase (a passkey ${what} meanwhile)`);
       races.at(-1).got = await slotIds(B);
       await release(B);
       await B.click('#btn-lock');
+      await front(KR);
       await viaPassphrase(KR, next, `the new passphrase opens the first tab (a passkey ${what})`);
       await viaPassphrase(B, next, `the new passphrase opens the other tab (a passkey ${what})`);
     };
-    // a second passkey first, so one can be removed without the passphrase
+    // a second passkey first, so one can be removed without the passphrase. Each new passkey is made on a new
+    // authenticator while the others do not answer, as in second_authenticator_then_remove (a2, after the steps above,
+    // refuses to make one: "The operation either timed out or was not allowed")
+    await front(KR);
     await devicesOf(KR);
-    await presence(KR, a1R, false); await presence(KR, a2, true);
+    a4 = await addAuth(KR);
+    await presence(KR, a1R, false);
     await KR.click('#btn-passkey-add');
     await statusHas(KR, 'Passkey added.', 'a second passkey before the races');
-    await presence(KR, a1R, true); await presence(KR, a2, false);
+    await presence(KR, a1R, true); await presence(KR, a4, false);
     const extra = (await slotIds(KR))[1];
     await race('removed', `document.querySelector('#passkey-list .pk[data-id="${extra}"] .pk-remove').click();`, PK, PKN);
     await devicesOf(KR);
-    await presence(KR, a1R, false); await presence(KR, a2, true);
+    a5 = await addAuth(KR);
+    await presence(KR, a1R, false); await presence(KR, a4, false);
     await race('added', `document.getElementById('btn-passkey-add').click();`, PKN, PK);
-    await presence(KR, a1R, true); await presence(KR, a2, false);
     await seen(KR);
     assert.deepEqual(races.map((r) => [r.what, r.got]), races.map((r) => [r.what, r.want]), 'the passkeys the first tab left are the ones stored after the other tab\'s change');
     assert.deepEqual(races.map((r) => r.want.length), [1, 2], 'one removed, then one added');
@@ -2148,6 +2159,7 @@ try {
     await statusHas(KR, 'Passkey removed.', 'the added passkey removed again');
     await back(KR);
     assert.deepEqual(await slotIds(KR), [lostId]);
+    for (const a of [a4, a5]) await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: a }, KR.session);
     await B.close();
     console.log('browser test: passkey passphrase_change_two_tabs ok (a passkey removed in one tab while the other changed the passphrase stays removed, one added stays; the new passphrase opens both tabs)');
 
