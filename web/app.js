@@ -879,7 +879,9 @@ function localKitScreen() {
 // setTimeout 0), so it first waits until this tab is idle, all such tasks done (or 50 ms where the browser cannot say).
 // No seal stored is the seal to replace only beside a v1 state (a device whose move to v2 did not finish); otherwise the
 // device was removed. After the write it waits again and reads back: another tab may have written at the same moment,
-// and the seal written last is the one kept. The errors say which failed (`elsewhere`, `notKept`).
+// and the seal written last is the one kept. Remove this device in another tab just before the write leaves this seal
+// behind: Remove deletes the node address (browser-only: the mode), which no seal write puts back, so its loss means the
+// device was removed, and the seal this tab wrote goes too. The errors say which failed (`elsewhere`, `notKept`, `removed`).
 const settled = () => new Promise((ok) => (typeof requestIdleCallback === 'function' ? requestIdleCallback(() => ok(), { timeout: 200 }) : setTimeout(ok, 50)));
 const removed = () => !localStorage.getItem(LS.device) && !localStorage.getItem(LS.state); // Remove this device
 async function storeSeal(next, from) {
@@ -888,9 +890,15 @@ async function storeSeal(next, from) {
   await settled();
   if (ep !== epoch) throw new Error('Locked.'); // guarded() says nothing for work a lock stopped
   if (localStorage.getItem(LS.device) !== from || removed()) throw changed();
+  const mark = mode === 'local' ? LS.mode : LS.node, marked = localStorage.getItem(mark) !== null;
   localStorage.setItem(LS.device, next);
   if (localStorage.getItem(LS.device) !== next) throw Object.assign(new Error('The browser did not keep the new keys.'), { notKept: true });
   await settled();
+  if (marked && localStorage.getItem(mark) === null) {
+    if (localStorage.getItem(LS.device) === next) localStorage.removeItem(LS.device);
+    removedElsewhere(); // now that no keys are left: the keys leave memory, and the start screen says so
+    throw Object.assign(new Error('This device was removed.'), { removed: true });
+  }
   if (ep !== epoch) throw new Error('Locked.');
   if (localStorage.getItem(LS.device) !== next) throw changed(); // another tab's seal came after this one: it is kept
   engine.adoptSeal(next);

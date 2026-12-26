@@ -2396,6 +2396,7 @@ try {
     await credGone(L, aL, goneL, 'Remove this device told the passkey manager the passkey is unused');
     console.log('browser test: passkey lost_passkey_kit_recovery_node_and_local ok (node: the Kit screen filled in from the lock screen, files there, new keys, the old entry listed; browser-only: the keyring kept in this browser opens with the Kit, a wrong passphrase refused, files there after a reload; the Kit turns Open with a tap off, and the Kit and Remove this device tell the passkey manager the old passkeys are unused)');
 
+    const keptKR = await KR.eval('JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter((k) => k.startsWith("evd.")).map((k) => [k, localStorage.getItem(k)])))');
     // ---- passphrase_change_device_removed: this device removed in another tab during the change (its keys deleted there,
     // as Remove this device deletes them): the start screen says the node already has the new passphrase ----
     const X = await pkDevice('PKX', KR.ctx);
@@ -2410,6 +2411,44 @@ try {
     await release(KR);
     await X.close();
     console.log('browser test: passkey passphrase_change_device_removed ok (removed in another tab during the change: the start screen says the node has the new passphrase)');
+
+    // ---- passphrase_change_removed_before_write: Remove this device in another tab lands just before this tab writes its
+    // new seal, so that write outlives the removal: the seal it wrote is taken back, and the device stays removed with no
+    // sign-in kept. First this device's keys from before the last test are put back (the node has the new passphrase) ----
+    await KR.eval(`(() => { const kept = ${keptKR}; for (const [k, v] of Object.entries(kept)) if (localStorage.getItem(k) === null) localStorage.setItem(k, v); return true; })()`);
+    await KR.reload();
+    await KR.waitFor('document.getElementById("btn-unlock") || document.getElementById("file-input")', 'the keys put back');
+    if (await KR.eval('!!document.getElementById("btn-unlock")')) await unlockWith(KR, PK, 'the keys put back open');
+    const Y = await pkDevice('PKY', KR.ctx);
+    await Y.open(lh + '/');
+    await Y.waitFor('document.getElementById("btn-unlock") || document.getElementById("btn-passkey-tap") || document.getElementById("file-input")', 'the other tab loaded (removed before the write)');
+    // the other tab, as Remove this device does it: the keys deleted, a lock and "removed" told, the sign-ins wiped
+    await onRace(Y, `for (const k of Object.keys(localStorage)) if (k.startsWith('evd.')) localStorage.removeItem(k);
+      import(new URL('auth.js', location.href).href).then(async (a) => { const l = a.lockAll().catch(() => {}); a.tell('removed'); await l; await a.wipe(); window.__wiped = true; });`);
+    // this tab: its compare passed; its write waits until the other tab has removed the device (1.5 s), then writes
+    await KR.eval(`(() => {
+      const set = window.__realSet = Storage.prototype.setItem; window.__armed = true;
+      Storage.prototype.setItem = function (k, v) {
+        if (this === localStorage && k === 'evd.device' && window.__armed) {
+          window.__armed = false;
+          set.call(localStorage, 'test.race', String(Date.now()));
+          const until = Date.now() + 1500; while (Date.now() < until) { /* busy */ }
+        }
+        return set.call(this, k, v);
+      };
+      return true; })()`);
+    await changeIn(KR, PK, PKN);
+    await KR.waitFor('document.getElementById("btn-start-local")', 'the start screen (removed just before the write)');
+    await statusHas(KR, 'Your node has the new passphrase', 'says what the node has (removed just before the write)');
+    assert.equal(await KR.text('#status'), 'This device was removed in another tab during the passphrase change. Your node has the new passphrase: use it with your Emergency Kit from now on.');
+    await KR.eval('Storage.prototype.setItem = window.__realSet; localStorage.removeItem("test.race"); true');
+    await Y.waitFor('window.__wiped', 'the other tab wiped the sign-ins');
+    assert.deepEqual(await KR.eval(`(async () => [localStorage.getItem('evd.device'), localStorage.getItem('evd.node'), (await indexedDB.databases()).some((d) => d.name === 'evd-session')])()`),
+      [null, null, false], 'no seal, no node address, no sign-in kept');
+    await KR.reload();
+    await KR.waitFor('document.getElementById("btn-start-local")', 'after a reload: still removed');
+    await Y.close();
+    console.log('browser test: passkey passphrase_change_removed_before_write ok (Remove in another tab just before this tab\'s write: the seal it wrote is taken back, the start screen says the node has the new passphrase, no sign-in kept, still removed after a reload)');
 
     // ---- shared_origin_hides_passkeys: a static copy as on www.evolvetech.dev, and one on 127.0.0.1 listing no host ----
     const wwwK = await staticCopy('["drive.evolvetech.dev"]');
