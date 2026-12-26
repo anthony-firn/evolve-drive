@@ -950,7 +950,8 @@ flat `row,col` map with the id based model above.
   not for years of heavy use. Nothing is cached locally except the sealed keys (and, with "stay signed in" on, sealed
   changes not yet sent when Drive locked).
 - Whole files pass through browser memory on download (chunks are encrypted one at a time on upload).
-- No garbage collection of blobs, no history or undo UI, no search, no previews.
+- No garbage collection of blobs, no history UI, no search, no previews. The drive list has one undo: the Undo shown
+  right after a move, which moves the item back (spreadsheets have their own undo, above).
 - The node is for one person: **registration needs a setup code** (generated on first start into the data folder and
   printed in the log, or set by flag or environment) and a default of **one account**. Quota counts at least one 4 KiB
   block per stored object, there is a cap of 100,000 objects per account and a minimum update size, so tiny objects
