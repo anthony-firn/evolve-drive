@@ -713,8 +713,9 @@ function unlockScreen(held = null) {
         if (t === heldTap) dropTap(); else t.free();
         dropOldState(engine);
       }
-      say('');
+      // "Unlocking..." stays while the drive opens (its first sync waits for the node), so a disabled Unlock is explained
       await opened(true);
+      if ($status.textContent === 'Unlocking...') say('');
     }),
       h('label', { for: 'pass' }, 'Passphrase'),
       h('input', { id: 'pass', type: 'password', autocomplete: 'current-password' }),

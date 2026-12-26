@@ -409,11 +409,14 @@ try {
       return true; })()`);
     await U.fill('#pass', ''); await typeIn(U, 'pass', PU); await U.press('Enter');
     const waiting = await U.eval('document.getElementById("btn-unlock")?.disabled');
+    const saying = await U.text('#status');
     await U.press('Enter');
     await U.waitFor('document.getElementById("file-input")', 'Enter on the lock screen unlocks');
     await sleep(800);
     assert.equal(await U.eval('window.__unlocking'), 1, 'two quick Enters unlock once');
     assert.equal(waiting, true, 'Unlock is disabled while the first try runs');
+    assert.equal(saying, 'Unlocking...', 'and the status line says why while the drive opens');
+    assert.equal(await U.text('#status'), '', 'the message goes once the drive is open');
     await U.eval('window.fetch = window.__realFetch; true');
     // Change passphrase (Labs): two different new passphrases are refused, nothing changes
     await U.eval(`localStorage.setItem('evd.labs.changePassphrase', 'on'); true`);
