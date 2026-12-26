@@ -252,7 +252,11 @@ async function probeNode(url) {
 
 // ---- screens ----
 // Said next to every passphrase field that protects this device.
-const DEVICE_NOTE = 'This device keeps your Secret Key locked inside its keys, so on this device your passphrase alone protects your files: make it a strong one.';
+const DEVICE_NOTE = 'On this device your passphrase alone protects your files, so make it a strong one: the device keeps your Secret Key (the long key on your Emergency Kit) locked inside its keys.';
+// Plain words first, the technical term after them in small text (a node's own pages and logs use it). Inside a button
+// the term goes on a second line (class twoline).
+const term = (plain, technical) => [plain, ' ', h('small', { class: 'term' }, technical)];
+const SETUP_LABEL = () => term('Setup code, from whoever set up your storage server', '(setup code of the node)');
 // A screen's fields in a real form, so Enter in any of them presses its main button. `submit` runs on the submit event
 // only: the main button is type="submit" (the first in the form), every other button in it type="button". It never
 // navigates: preventDefault, method="dialog" outside a dialog, and the page policy's form-action 'none'.
@@ -533,14 +537,14 @@ function signInScreen() {
 // The node address field. Starts empty unless a node answers on this page's own address.
 function nodeField() {
   const input = h('input', { id: 'node', type: 'text', value: node, placeholder: 'https://drive.example.org', autocomplete: 'off', spellcheck: 'false' });
-  const note = h('p', { class: 'muted', id: 'node-note' }, 'Your own node, as https://... (or http://localhost:8787 if it runs on this computer; browsers block plain http to other machines).');
+  const note = h('p', { class: 'muted', id: 'node-note' }, 'Its web address, as https://... (or http://localhost:8787 if it runs on this computer; browsers block plain http to other machines).');
   nodeFilled = Promise.resolve();
   if (!node && location.protocol.startsWith('http')) {
     nodeFilled = probeNode(location.origin).then((info) => {
-      if (info && !input.value) { input.value = location.origin; note.textContent = 'This page is served by a node, so its address is filled in.'; }
+      if (info && !input.value) { input.value = location.origin; note.textContent = 'This page comes from a storage server, so its address is filled in.'; }
     });
   }
-  return h('div', {}, h('label', { for: 'node' }, 'Your node'), input, note);
+  return h('div', {}, h('label', { for: 'node' }, term('Address of your storage server', '(your node)')), input, note);
 }
 // The address field of a node served by this page is filled in once the node has answered. An action that reads the
 // field waits for that, so a quick click on "Create" or "Add this device" does not find it empty.
@@ -553,7 +557,7 @@ function welcomeScreen() {
   mode = 'node';
   landOnSheet = false; // a New spreadsheet started and abandoned must not follow the node path
   show(h('section', {},
-    h('p', {}, 'Encrypted files and spreadsheets, synced between your own devices. Everything is encrypted in this page before it is stored; whoever stores it only ever sees ciphertext.'),
+    h('p', {}, 'Your files and spreadsheets, kept in sync between your own devices. Everything is encrypted in this page before it is stored, so whoever stores it sees only scrambled data (ciphertext).'),
     // two equal paths, asked as questions: a starting button that looks like the main one sends people who already
     // have a drive into a new, separate one
     h('div', { class: 'choices' },
@@ -562,11 +566,11 @@ function welcomeScreen() {
         h('div', { class: 'choicebtns' },
           h('button', { id: 'btn-start-local', onclick: () => localScreen() }, 'Start in this browser (no setup)'),
           h('button', { id: 'btn-new-sheet', onclick: () => localScreen({ sheet: true }) }, icon('sheet'), 'New spreadsheet')),
-        h('p', { class: 'muted' }, 'Try it now. This starts a new drive that lives only in this browser, encrypted. Other devices cannot join until you move it to a node. "New spreadsheet" does the same and opens a blank spreadsheet (Evolve Grid) straight away.')),
+        h('p', { class: 'muted' }, 'Try it now. This starts a new drive that lives only in this browser, encrypted. Other devices cannot join until you move it to a storage server (a node). "New spreadsheet" does the same and opens a blank spreadsheet (Evolve Grid) straight away.')),
       h('div', { class: 'choice', id: 'choice-have' },
         h('h2', {}, 'Already have a drive?'),
-        h('div', { class: 'choicebtns' }, h('button', { id: 'btn-connect-node', onclick: nodeScreen }, 'Connect to your node')),
-        h('p', { class: 'muted' }, 'Sign in to it on this device. Or run your own storage node (',
+        h('div', { class: 'choicebtns' }, h('button', { id: 'btn-connect-node', class: 'twoline', onclick: nodeScreen }, term('Use your storage server', 'Connect to your node'))),
+        h('p', { class: 'muted' }, 'Sign in to it on this device. Or set up your own storage server (',
           h('a', { href: 'https://github.com/anthony-firn/evolve-drive#run-your-own-node', target: '_blank', rel: 'noopener noreferrer' }, 'setup guide'),
           ') and start a drive there, to use it from all your devices.')))));
 }
@@ -586,13 +590,13 @@ function localScreen({ sheet = false } = {}) {
 function nodeScreen() {
   landOnSheet = false;
   show(h('section', {},
-    h('h2', {}, 'Connect to your node'),
+    h('h2', {}, term('Use your storage server', '(your node)')),
     form(() => guarded(createAccount),
       nodeField(),
       h('h3', {}, 'New here'),
-      h('label', { for: 'setup-code' }, 'Setup code of the node'),
+      h('label', { for: 'setup-code' }, SETUP_LABEL()),
       h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
-      h('p', { class: 'muted' }, 'The node prints it in its log when it first starts (and keeps it in its data folder as setup-code). It is asked once, to create the drive.'),
+      h('p', { class: 'muted' }, 'Asked once, to create your drive. If you set up the server yourself: the node prints the code in its log when it first starts, and keeps it in its data folder as setup-code.'),
       h('label', { for: 'pass' }, 'Choose a passphrase (8 or more characters)'),
       h('input', { id: 'pass', type: 'password', autocomplete: 'new-password' }),
       h('p', { class: 'muted', id: 'device-note' }, DEVICE_NOTE),
@@ -661,7 +665,7 @@ function kitScreen() {
     h('button', { id: 'btn-kit-continue', onclick: () => { if (document.getElementById('kit-saved').checked) { URL.revokeObjectURL(url); const sheet = landOnSheet; landOnSheet = false; driveScreen({ newSheet: sheet }); } else say('Tick the box once you have saved the kit.', true); } }, 'Continue')));
 }
 
-const lockedLine = () => h('p', {}, mode === 'local' ? 'Locked. Stored in this browser only.' : ['Locked. Node: ', h('code', {}, node)]);
+const lockedLine = () => h('p', {}, mode === 'local' ? 'Locked. Stored in this browser only.' : ['Locked. Storage server ', h('small', { class: 'term' }, '(node)'), ': ', h('code', {}, node)]);
 // On the lock screen of a device with a passkey: the way in without it.
 const lostLine = () => h('p', { class: 'muted', id: 'passkey-lost' }, passkey.LOST, ' ',
   h('button', { id: 'btn-passkey-kit', class: 'link', onclick: () => (mode === 'local' ? localKitScreen() : recoverScreen({ lost: true })) }, 'Use my Emergency Kit'));
@@ -703,7 +707,7 @@ function unlockScreen(held = null) {
       h('button', { id: 'btn-forget', type: 'button', onclick: () => {
         const msg = mode === 'local'
           ? 'Remove this device\'s keys? The encrypted drive stays in this browser, but you will not be able to open it without the keys. Only do this if you have your Emergency Kit.'
-          : 'Remove this device\'s keys? Your files stay on the node. If this device was lost or stolen, treat your whole account as compromised: it still holds your keys, and key rotation does not exist yet.';
+          : 'Remove this device\'s keys? Your files stay on your storage server (node). If this device was ever lost or stolen, its keys may have been copied, and removing them here does not undo that: start a new drive and copy your files into it, because Drive cannot change the keys of an existing drive yet (no key rotation).';
         if (confirm(msg)) { forgetDevice().catch(() => {}); node = ''; welcomeScreen(); }
       } }, 'Remove this device'),
       showLogOut() ? h('button', { id: 'btn-logout-locked', type: 'button', onclick: () => guarded(logOut) }, 'Log out') : '')),
@@ -754,7 +758,8 @@ function recoverScreen({ lost = false } = {}) {
   if (lost) try { account = JSON.parse(localStorage.getItem(LS.device)).account; } catch { /* typed */ }
   show(h('section', {},
     h('h2', {}, lost ? 'Use your Emergency Kit' : 'Sign in with the Emergency Kit'),
-    lost ? h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the Secret Key from your Emergency Kit and the passphrase that goes with it.') : '',
+    lost ? h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the long key from your Emergency Kit (its Secret Key) and the passphrase that goes with it.')
+      : h('p', { class: 'muted', id: 'kit-intro' }, 'Type the account and the long key from your Emergency Kit (the page you saved when you made your drive), and your passphrase.'),
     form(() => guarded(async () => {
       await readNode();
       const acc = document.getElementById('rec-account').value.trim();
@@ -793,8 +798,8 @@ function recoverScreen({ lost = false } = {}) {
       if (held.code) { afterCode(held.code); registerOut(); }
     }),
       nodeField(),
-      h('label', { for: 'rec-account' }, 'Account'), h('input', { id: 'rec-account', type: 'text', value: account }),
-      h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text' }),
+      h('label', { for: 'rec-account' }, term('Account', '(on your Emergency Kit)')), h('input', { id: 'rec-account', type: 'text', value: account }),
+      h('label', { for: 'rec-secret' }, term('The long key on your Emergency Kit', '(Secret Key)')), h('input', { id: 'rec-secret', type: 'text' }),
       h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password' }),
       h('div', {}, h('button', { id: 'btn-recover-go', type: 'submit' }, 'Sign in'), h('button', { id: 'btn-recover-back', type: 'button', onclick: () => { kitHeld = null; if (lost) unlockScreen(); else nodeScreen(); } }, 'Back')))));
 }
@@ -803,7 +808,7 @@ function recoverScreen({ lost = false } = {}) {
 function localKitScreen() {
   show(h('section', {},
     h('h2', {}, 'Use your Emergency Kit'),
-    h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the Secret Key from your Emergency Kit and your passphrase.'),
+    h('p', { id: 'passkey-kit-intro' }, 'Your files are safe; this device gets new keys. Type the long key from your Emergency Kit (its Secret Key) and your passphrase.'),
     form(() => guarded(async () => {
       const secret = document.getElementById('rec-secret').value, pass = document.getElementById('rec-pass').value;
       let acc = localStorage.getItem(LS.local) || '';
@@ -837,7 +842,7 @@ function localKitScreen() {
       await opened(true);
       say('Signed in with your Emergency Kit. This device has new keys.');
     }),
-      h('label', { for: 'rec-secret' }, 'Secret Key'), h('input', { id: 'rec-secret', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
+      h('label', { for: 'rec-secret' }, term('The long key on your Emergency Kit', '(Secret Key)')), h('input', { id: 'rec-secret', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
       h('label', { for: 'rec-pass' }, 'Passphrase'), h('input', { id: 'rec-pass', type: 'password', autocomplete: 'current-password' }),
       h('div', {}, h('button', { id: 'btn-recover-go', type: 'submit' }, 'Sign in'), h('button', { id: 'btn-recover-back', type: 'button', onclick: () => unlockScreen() }, 'Back')))));
 }
@@ -1641,10 +1646,10 @@ function approveScreen() {
   clearInterval(pollTimer);
   show(h('section', {},
     h('h2', {}, 'Add a device'),
-    h('p', {}, 'On the new device choose "Connect to your node", then "Add this device with a code", and type the code it shows here. Only that code lets it in; it is checked on both devices before anything is shared.'),
+    h('p', {}, 'On the new device choose "Use your storage server", then "Add this device with a code", and type the code it shows here. Only that code lets it in; it is checked on both devices before anything is shared.'),
     form(() => guarded(approveLookup),
       h('label', { for: 'approve-code' }, 'Code'), h('input', { id: 'approve-code', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'ABCD-EFGH-JKLM' }),
-      h('p', { class: 'muted' }, 'A lost or stolen device keeps the keys it already has. Treat it as compromising the whole account until key rotation exists (not built yet).'),
+      h('p', { class: 'muted', id: 'approve-lost' }, 'If a device you add is ever lost or stolen, it still holds the keys to your whole drive, and revoking it does not take them back. Then start a new drive and copy your files into it: Drive cannot change the keys of an existing drive yet (no key rotation).'),
       h('div', { id: 'approve-result' }),
       h('div', {}, h('button', { id: 'btn-approve-lookup', type: 'submit' }, 'Continue'), h('button', { type: 'button', onclick: () => driveScreen() }, 'Back')))));
 }
@@ -1699,7 +1704,7 @@ function moveScreen() {
     h('p', {}, 'Copies this encrypted drive (keys sealed as before, every file and every change, in order) to your node, then uses the node from now on. Nothing is decrypted on the way.'),
     form(() => guarded(moveToNode),
       nodeField(),
-      h('label', { for: 'setup-code' }, 'Setup code of the node'),
+      h('label', { for: 'setup-code' }, SETUP_LABEL()),
       h('input', { id: 'setup-code', type: 'text', autocomplete: 'off', spellcheck: 'false' }),
       h('p', { id: 'move-progress', class: 'muted' }),
       h('div', {}, h('button', { id: 'btn-move-go', type: 'submit' }, 'Move'), h('button', { type: 'button', onclick: () => driveScreen() }, 'Back')))));

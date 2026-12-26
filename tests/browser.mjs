@@ -469,6 +469,32 @@ try {
     await U.click('#btn-lock'); await U.waitFor('document.getElementById("btn-unlock")', 'locked (Undo)');
     assert.equal(await U.eval(`document.getElementById('btn-undo-move')`), null, 'no Undo on the lock screen');
     console.log('browser test: ux move ok ("Moved note.txt to <folder>." with Undo, reached with Shift+Tab and pressed with Enter; it moves the file back and says so; a lock removes it)');
+
+    // ---- plain words first, the technical term after them in small text ----
+    const plainAndTerm = (d, sel) => d.eval(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); const t = e.querySelector('small.term');
+      return [[...e.childNodes].filter((n) => n !== t).map((n) => n.textContent).join('').trim(), t ? t.textContent : null]; })()`);
+    await N.view(1000, 760);
+    assert.deepEqual(await plainAndTerm(N, '#btn-connect-node'), ['Use your storage server', 'Connect to your node']);
+    assert.ok(await N.eval(`(() => { const b = document.getElementById('btn-connect-node'), r = document.createRange(); r.selectNodeContents(b.firstChild);
+      return b.querySelector('small.term').getBoundingClientRect().top >= r.getBoundingClientRect().bottom - 1; })()`), 'the term on its own line in the button');
+    assert.doesNotMatch(await N.text('section > p'), /only ever sees ciphertext/);
+    await N.click('#btn-connect-node'); await N.waitFor('document.getElementById("setup-code")', 'node screen (words)');
+    assert.deepEqual(await plainAndTerm(N, 'section h2'), ['Use your storage server', '(your node)']);
+    assert.deepEqual(await plainAndTerm(N, 'label[for="node"]'), ['Address of your storage server', '(your node)']);
+    assert.deepEqual(await plainAndTerm(N, 'label[for="setup-code"]'), ['Setup code, from whoever set up your storage server', '(setup code of the node)']);
+    await N.click('#btn-recover'); await N.waitFor('document.getElementById("rec-secret")', 'Emergency Kit screen (words)');
+    assert.deepEqual(await plainAndTerm(N, 'label[for="rec-account"]'), ['Account', '(on your Emergency Kit)']);
+    assert.deepEqual(await plainAndTerm(N, 'label[for="rec-secret"]'), ['The long key on your Emergency Kit', '(Secret Key)']);
+    assert.match(await N.text('#kit-intro'), /^Type the account and the long key from your Emergency Kit/);
+    // the lock screen names the storage server; the lost-device warning is a plain next step, not "compromised"
+    assert.equal(await U.text('section > p'), `Locked. Storage server (node): ${baseU}`);
+    await U.fill('#pass', PU); await U.click('#btn-unlock'); await U.waitFor('document.getElementById("btn-add-device")', 'unlocked (words)');
+    await U.click('#btn-add-device'); await U.waitFor('document.getElementById("approve-lost")', 'Add a device (words)');
+    const lost = await U.text('#approve-lost');
+    assert.doesNotMatch(lost, /compromis|not built/);
+    assert.match(lost, /lost or stolen, it still holds the keys to your whole drive, and revoking it does not take them back\. Then start a new drive and copy your files into it/);
+    assert.match(await U.text('section > p'), /^On the new device choose "Use your storage server", then "Add this device with a code"/);
+    console.log('browser test: ux plain words ok (storage server, setup code, the long key on the Emergency Kit lead; node and Secret Key follow in small text; the lost-device warning says what to do)');
   }
   if (process.env.ONLY === 'ux') throw ONLY_DONE;
 
@@ -3808,7 +3834,7 @@ try {
   await B.waitFor('document.getElementById("btn-start-local")', 'welcome after removing');
   assert.equal(await B.eval(`localStorage.getItem('other.tool')`), 'keep me', 'other tools on this origin keep their data');
   assert.deepEqual(await B.eval(`Object.keys(localStorage).filter((k) => k.startsWith('evd.') && k !== 'evd.pollMs')`), []);
-  assert.match(await B.eval('window.__confirmText'), /compromised/);
+  assert.match(await B.eval('window.__confirmText'), /lost or stolen, its keys may have been copied, and removing them here does not undo that: start a new drive/);
 
   // the production policy (default-src 'none', Trusted Types required) produced no violations anywhere
   const all = devices.flatMap((d) => d.logs.map((l) => `${d.name}: ${l}`));
