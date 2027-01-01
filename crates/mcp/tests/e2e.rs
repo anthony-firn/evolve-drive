@@ -494,8 +494,9 @@ fn a_node_with_codes_asks_and_the_code_command_answers() {
         // on a terminal what is typed is not shown, and Ctrl+C while it waits gives the echo back
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let (mut m, mut sl) = (0, 0);
-        // SAFETY: openpty with two out-parameters owned here and no name, settings or size.
-        assert_eq!(unsafe { libc::openpty(&mut m, &mut sl, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) }, 0);
+        // SAFETY: openpty with two out-parameters owned here and no name, settings or size. null_mut for all three:
+        // macOS declares the settings and size *mut, Linux *const (a *mut coerces to it).
+        assert_eq!(unsafe { libc::openpty(&mut m, &mut sl, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
         // SAFETY: both descriptors were just opened by openpty and are owned by nothing else.
         let (_master, tty) = unsafe { (OwnedFd::from_raw_fd(m), OwnedFd::from_raw_fd(sl)) };
         let echo = |fd: &OwnedFd| {
