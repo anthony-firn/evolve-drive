@@ -21,13 +21,32 @@ fn fake_node(reply: impl Fn(&str) -> String + Send + 'static) -> String {
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
-            let mut buf = [0u8; 8192];
-            let n = s.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let req = read_request(&mut s);
             let _ = s.write_all(reply(req.lines().next().unwrap_or("")).as_bytes());
         }
     });
     url
+}
+
+/// The whole request, body included. Closing with bytes left unread sends a reset, and on macOS the client then fails
+/// with "Invalid argument" (ureq sets a read timeout before each read of the reply) instead of giving the reply's status.
+fn read_request(s: &mut std::net::TcpStream) -> String {
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+    loop {
+        let n = s.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let body = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse::<usize>().ok());
+            if buf.len() >= end + 4 + body.unwrap_or(0) {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn http(status: &str, extra: &str, body: &str) -> String {
